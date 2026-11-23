@@ -19,7 +19,7 @@ import pandas as pd
 import streamlit as st
 
 from eqbtst import (arb, config, data, fno, index_fno, index_mgmt, ledger, live, mtf, paper, paper_hz,
-                    scalp, screen, sector_tilt)
+                    scalp, screen, sector_structure, sector_tilt)
 
 st.set_page_config(page_title="Equity BTST Board", layout="wide", page_icon="📊")
 
@@ -183,6 +183,8 @@ LIVE_COLS = {
     "time": st.column_config.TextColumn("time", help="The candle the signal is on, as open→close (e.g. 13:15-15:15 = the 2h candle spanning 13:15 to 15:15). IMPORTANT: an intraday signal only CONFIRMS at the candle's CLOSE — during a live session the current candle is still forming and the signal can repaint until it closes. Live snapshot = scan time; replay = last bar at/before your cut."),
     "sector": st.column_config.TextColumn("sector", help="Canonical sector — used for the concentration cap (≤2 names/sector, so many longs in one sector aren't one macro bet)."),
     "sector tilt": st.column_config.TextColumn("sector tilt", width="medium", help=sector_tilt.HELP),
+    "sec pick": st.column_config.TextColumn("sec pick", help="🏭 SECTOR-BASED SELECTION only. Which picked sector put this name on the list, and its rank: ↑1..↑4 = the top UP sectors, ↓1..↓4 = the top DOWN sectors, read on the SAME two frames and SAME structure rules as the names (an equal-weight synthetic sector index). A LONG can only come from an ↑ sector, a SHORT only from a ↓ sector. UNVALIDATED context — the measured sector call is `sector tilt`."),
+    "vs sec%": st.column_config.NumberColumn("vs sec%", help="🏭 Leadership inside the sector: this name's % move over the HIGHER frame's 20-bar window MINUS its sector index's move over the same window. Positive = it is LEADING its sector (what a long in an ↑ sector wants); negative = LAGGING (what a short in a ↓ sector wants). Daily-based frames include today's live move.", format="%+.2f"),
     "ltp": st.column_config.NumberColumn("ltp", help="Last-traded price (Fyers) — LIVE, refreshed every 5s from one batch quote, on the live-snapshot board AND on the structure-scan tabs. In the TIMEFRAME tables a two-tier refresh runs: the price and everything cheap that hangs off it (day%, RS%, bar_clr, vs_vwap%, entry/stop/T1/T2, and the LONG/AVOID verdict itself) all re-derive on the live price every 5s. Only the CANDLE-derived columns (structure, RSI, tone) stay as-of the last scan — they need ~70 /history calls and only change when a BAR CLOSES anyway (on 4h, twice a day). Their age is stamped above the table; ↻ refresh to re-pull the candles.", format="%.2f"),
     "day%": st.column_config.NumberColumn("day%", help="Return vs previous close. The signal wants demand in control (≥ +1%).", format="%.2f"),
     "s15m": st.column_config.TextColumn("15m", help="Structure on 15-MINUTE bars (Kaufman efficiency over the last ~20 bars ≈ 5 hours). The fastest, noisiest frame — repaints until each 15m bar closes. Computed from one 15-min fetch (~20 days), NOT a separate API call per timeframe."),
@@ -464,6 +466,161 @@ def render_tilt_help():
     not a stateful widget, so the same label may appear in more than one lane."""
     with st.expander("🧭 What the **sector tilt** column means (and what it does NOT mean)"):
         st.markdown(sector_tilt.HELP_FULL)
+
+
+def _render_sector_panel(read: dict, P: dict) -> None:
+    """🏭 The sector table behind Sector-based selection: every sector's own HTF x LTF read,
+    which four went UP / DOWN and -- for every one that did not -- WHY not. A picked list with
+    no visible reasoning cannot be argued with, and arguing with it is the point."""
+    htf, ltf = P["htf"], P["ltf"]
+    t = read["table"].copy()
+    up, dn = read["up"], read["down"]
+    # DCM's measured 1-2 week tilt, beside -- never merged into -- this read.
+    try:
+        _tl, _ = sector_tilt.sector_tilt(_ASOF_LIVE)
+        t["DCM tilt"] = [sector_tilt.badge(_tl.loc[s] if s in _tl.index else None)
+                         for s in t["sector"]]
+    except Exception:                                               # noqa: BLE001
+        t["DCM tilt"] = "—"
+    t["setup"] = [f"{mtf.TAG_ICON.get(x, '')} {x}".strip() for x in t["setup"].astype(str)]
+    for c in (f"s_{htf}", f"s_{ltf}"):
+        if c in t.columns:
+            t[c] = t[c].map(_struct_label)
+    t["L / S of n"] = [f"{a} / {b} of {n}" for a, b, n in zip(t["n_long"], t["n_short"],
+                                                               t["names"])]
+    view = t.rename(columns={f"s_{htf}": f"{htf} (HTF)", f"s_{ltf}": f"{ltf} (LTF)",
+                             "rs_htf": f"RS {htf}%", "rs_ltf": f"RS {ltf}%",
+                             "fresh": "readable"})
+    view = view.rename(columns={"today%": "day%"})
+    _sr = read.get("lens") == "sr"
+    if _sr:
+        view = view.rename(columns={"sr_conf": "level (both frames)", "conf_gap": "at (ATR)",
+                                    "sup_gap": "floor (ATR)", "res_gap": "ceiling (ATR)",
+                                    "big_wall": "one frame up"})
+        for c in ("at (ATR)", "floor (ATR)", "ceiling (ATR)"):
+            if c in view.columns:
+                view[c] = pd.to_numeric(view[c], errors="coerce").replace([np.inf], np.nan)
+    _lvl = (("level (both frames)", "at (ATR)", "floor (ATR)", "ceiling (ATR)", "one frame up")
+            if _sr else ())
+    cols = [c for c in ("pick", "tier", "sector", *_lvl, "side", "setup", "caution",
+                        f"{htf} (HTF)",
+                        f"{ltf} (LTF)", "loc", f"RS {htf}%", f"RS {ltf}%", "day%", "L / S of n",
+                        "readable", "score", "DCM tilt", "why") if c in view.columns]
+    _rel = set(read.get("rel") or [])
+    _nm = lambda xs: ", ".join(x + ("*" if x in _rel else "") for x in xs) or "none"  # noqa: E731
+    _hdr = ((f"🏭🧲 Sector S/R read on {ltf} × {htf} — at SUPPORT ↑ {_nm(up)}  ·  "
+             f"at RESISTANCE ↓ {_nm(dn)}" + ("   (* = near a level, not on one)" if _rel else ""))
+            if _sr else
+            (f"🏭 Sector read on {ltf} × {htf} — ↑ {_nm(up)}  ·  ↓ {_nm(dn)}"
+             + ("   (* = relative fill)" if _rel else "")))
+    with st.expander(_hdr, expanded=True):
+        _nu = len(read.get("up_confirmed", up))
+        _nd = len(read.get("down_confirmed", dn))
+        if _sr:
+            st.caption(
+                f"🧲 **S/R lens** — each sector index gets the SAME level read a stock gets: "
+                f"touch-counted walls on the {htf} and {ltf}, the two frames must mark the same "
+                "level (your tolerance slider + level-kind choice), on the SAME side of price, and "
+                f"price must be AT it (≤ {config.SR_CONF_NEAR_ATR:g} ATR of the {ltf}). ↑ = "
+                f"standing on such a FLOOR ({len(read.get('up_confirmed', []))}), ↓ = under such a "
+                f"CEILING ({len(read.get('down_confirmed', []))}); the stronger sector leads ↑, "
+                "the weaker leads ↓. Empty slots = `near level`: the closest "
+                f"{ltf} floor/ceiling within {sector_structure.SR_FILL_MAX_ATR:g} ATR (frames do "
+                "NOT agree) — never further, so a side can show fewer than 4. Stocks: LONG tab = "
+                "names at support from ↑ sectors, SHORT tab = at resistance from ↓ sectors.")
+            _ch = read.get("sr_chance") or {}
+            if _ch.get("n") and _ch.get("chance") == _ch.get("chance"):
+                _r, _c, _n = _ch["real"], _ch["chance"], _ch["n"]
+                _msg = (f"**{_r} of {_n}** sectors stand on a level both frames agree on; with "
+                        f"each sector's {htf} levels swapped for another sector's (rescaled), "
+                        f"**~{_c:.1f}** would by pure chance.")
+                if _r >= max(2.0, 1.5 * _c):
+                    st.success("🎯 " + _msg + " The agreement here is more than chance.")
+                elif _r > _c:
+                    st.info("⚖️ " + _msg + " Only a little better than chance — treat the "
+                            "at-level picks as a list of nearby levels, not confirmed ones.")
+                else:
+                    st.warning("⚠️ " + _msg + " **No better than chance** at this tolerance and "
+                               "horizon: the two frames are agreeing about nothing in "
+                               "particular. Tighten the slider, or use a slower horizon.")
+        elif _rel:
+            st.caption(
+                f"Confirmed trends: ↑ {_nu} · ↓ {_nd} (own setup takes the side AND breadth "
+                f"agrees). The other slots up to {sector_structure.TOP_N} are RELATIVE fills "
+                "(`tier` = relative, `rel` in pick): ↑ = strongest remaining sector whose setup "
+                "isn't SHORT, ↓ = weakest remaining whose setup isn't LONG. On an up day a ↓ fill "
+                "is a laggard, not a falling sector. Stocks from any pick still need their OWN "
+                "setup on that side.")
+        for n_ in read.get("notes", []):
+            st.warning("⚠ " + n_)
+        st.dataframe(
+            view[cols], use_container_width=True, hide_index=True,
+            column_config={
+                "pick": st.column_config.TextColumn("pick", help="↑1-↑4 = top UP sectors, "
+                                                    "↓1-↓4 = top DOWN sectors; `rel` = relative "
+                                                    "fill. Blank = not picked (see `why`)."),
+                "tier": st.column_config.TextColumn("tier", help=(
+                    "✓ trend = the sector's own HTF x LTF setup takes that side AND more of its "
+                    "names agree. relative = slot filled by relative-strength rank only.")),
+                "setup": st.column_config.TextColumn("setup", width="medium", help=(
+                    "The sector index's own HTF x LTF setup tag — the SAME synthesize() a stock "
+                    "gets. `thin` = too few readable names to build an index.")),
+                "loc": st.column_config.NumberColumn("loc", format="%.2f", help=(
+                    "Where the sector index sits in its higher-frame 20-bar box: 0 = floor, "
+                    "1 = ceiling.")),
+                f"RS {htf}%": st.column_config.NumberColumn(f"RS {htf}%", format="%+.2f", help=(
+                    f"Sector index % move over the last 20 {htf} bars MINUS the whole "
+                    "universe's equal-weight move over the same bars. 50% of the score.")),
+                f"RS {ltf}%": st.column_config.NumberColumn(f"RS {ltf}%", format="%+.2f", help=(
+                    f"Same over the last 20 {ltf} bars. 25% of the score.")),
+                "day%": st.column_config.NumberColumn("day%", format="%+.2f", help=(
+                    "Median day% of the sector's names (vs the broker's previous close — "
+                    "off-hours that is the LAST session's move).")),
+                "caution": st.column_config.TextColumn("caution", width="medium", help=(
+                    "When the board's OWN evidence argues against acting on this pick's side: "
+                    "↑ EXTENDED = late/chase; ↓ with a tag measured anti-predictive on shorts = "
+                    "read as an avoid/exit list. Shown, never silently applied — the pick "
+                    "follows the same rules a stock does.")),
+                "L / S of n": st.column_config.TextColumn("L / S of n", help=(
+                    "How many of the sector's names are LONG / SHORT on this horizon, of all "
+                    "scanned. Net breadth is 25% of the score, and an UP pick needs more LONG "
+                    "than SHORT (mirror for DOWN).")),
+                "readable": st.column_config.NumberColumn("readable", help=(
+                    "Names whose bars were usable for the index (fresh intraday cache / EOD "
+                    "archive). Below 3 the sector is `thin` and not ranked.")),
+                "score": st.column_config.NumberColumn("score", format="%.2f", help=(
+                    "0.50·rank(RS HTF) + 0.25·rank(RS LTF) + 0.25·rank(breadth), percentile "
+                    "ranks across ranked sectors. Up picks = highest, down picks = lowest — "
+                    "among sectors whose own side already qualifies.")),
+                "DCM tilt": st.column_config.TextColumn("DCM tilt", width="medium",
+                                                        help=sector_tilt.HELP),
+                "why": st.column_config.TextColumn("why", width="large"),
+                "level (both frames)": st.column_config.TextColumn(
+                    "level (both frames)", width="medium", help=(
+                        "The level both frames agree on, from the stock S/R code itself: "
+                        "🛡️ SHELF (price turned there) / 🔄 FLIP (old ceiling now floor, or vice "
+                        "versa) / ➖ MIXED, the index price, ×touches and the pivot split.")),
+                "at (ATR)": st.column_config.NumberColumn("at (ATR)", format="%.2f", help=(
+                    f"Distance from that level in {ltf} ATR. ≤ {config.SR_CONF_NEAR_ATR:g} = "
+                    "standing on it.")),
+                "floor (ATR)": st.column_config.NumberColumn("floor (ATR)", format="%.2f", help=(
+                    f"Nearest {ltf} support under the index, in {ltf} ATR (single frame).")),
+                "ceiling (ATR)": st.column_config.NumberColumn(
+                    "ceiling (ATR)", format="%.2f", help=(
+                        f"Nearest {ltf} resistance over the index, in {ltf} ATR (single frame).")),
+                "one frame up": st.column_config.TextColumn("one frame up", help=(
+                    "The nearest defended wall one frame ABOVE the pair (context, like the "
+                    "Upper-TF S/R column on stocks).")),
+            })
+        _m = read.get("market") or {}
+        st.caption(
+            f"Benchmark = equal-weight index of all {read.get('n_sectors', 0)} sectors' names: "
+            f"{htf} {_struct_label(_m.get(f's_{htf}', 'n/a'))}, {ltf} "
+            f"{_struct_label(_m.get(f's_{ltf}', 'n/a'))}. Sector charts are built from the "
+            "bars the scan already pulled (zero fetch) and pinned with it — ↻ re-scan refreshes "
+            "them. ⚠ UNVALIDATED: intraday multi-frame structure has no measured edge here, and "
+            "short setups measured anti-predictive. When this read and `DCM tilt` disagree, the "
+            "tilt is the one that was measured.")
 
 
 DELIV_HELP_FULL = """
@@ -1978,6 +2135,30 @@ if tf == "Intraday":
                             "so filtering stays instant."):
             st.session_state["uni_nonce"] += 1     # only this bumps the nonce → only this re-scans
             live._UNISCAN_CACHE.clear()            # also drop the module memo so it truly re-fetches
+        # 🏭 SECTOR-BASED SELECTION — a different QUESTION, not another filter knob: first find
+        # which SECTORS are trending (same structure rules, same two frames as the names), then
+        # draw LONGS only from the top-4 up sectors and SHORTS only from the top-4 down sectors.
+        # Drawn here (under ↻) by request; read further down where the list is built.
+        sector_sel = rsc2.toggle(
+            "🏭 Sector based selection", value=False, key="sector_sel",
+            help=("**Pick the sectors first, then the stocks.**\n\n"
+                  "Every sector gets its own chart — an **equal-weight index of its F&O names** "
+                  "(each name's bar as a ratio to its own previous close, averaged, chained; one "
+                  "bad print is clipped so it cannot move a sector). That chart is read with the "
+                  "**exact same rules** as a stock, on the **same two frames** your Trade horizon "
+                  "uses (e.g. Swing = 4h trigger / 1D confirm): breakout / trend / coil / range, "
+                  "WHERE price sits in the higher-frame box, and the same setup tag and side.\n\n"
+                  "**Top 4 UP** = sectors whose own setup reads LONG *and* more of their names "
+                  "are LONG than SHORT, ranked by relative strength vs the whole universe "
+                  "(higher-frame window 50%, lower-frame 25%) and breadth (25%). **Top 4 DOWN** "
+                  "= the mirror. **Never padded** — if only 2 sectors are really trending up, "
+                  "you get 2.\n\n"
+                  "Then the lists: **LONG only from ↑ sectors, SHORT only from ↓ sectors**, and "
+                  "every other filter you set still applies. Two new columns: `sec pick` (which "
+                  "sector, its rank) and `vs sec%` (is the name LEADING its sector?).\n\n"
+                  "⚡ No extra fetch — built from the bars the scan already pulled.\n\n"
+                  "⚠ UNVALIDATED context, like the rest of this lane. The measured sector call is "
+                  "the DCM 1-2 week `sector tilt`, shown beside each sector for comparison."))
         try:
             with st.spinner("Scanning the full F&O universe on 6 timeframes (concurrent fetch, "
                             "~30s cold; instant once pinned)…"):
@@ -2673,7 +2854,7 @@ if tf == "Intraday":
             _census = live.add_setup(sc["board"], ltf=_P["ltf"], htf=_P["htf"],
                                      conf_tol_bps=_conf_tol, conf_kind=_conf_kind,
                                      conf_any_side=_conf_f)[
-                ["setup", "setup_read", "turn₹L", "symbol", "dir"]].copy()
+                ["setup", "setup_read", "turn₹L", "symbol", "side", "sector", "dir"]].copy()
             # WHOLE-UNIVERSE MODE: the S/R read is the ONLY thing allowed to decide the list.
             # The question is "which names ANYWHERE are standing on a level both frames of my
             # horizon agree on", and any other filter still running makes the answer a silent
@@ -2978,7 +3159,48 @@ if tf == "Intraday":
             _shadow, _, _, _ = _quality_filter(_shadow, _setup_f_req, _room_f_req)
             _shadow = _mtf_filter(_deliv_filter(_shadow))
             _sr_new = int(len(filtered) - len(_shadow))
-        active = (_htf_on or _ltf_on or _setup_on or _room_on or _conf_on
+
+        # ── 🏭 SECTOR-BASED SELECTION ─────────────────────────────────────────────────────
+        # The sector read is built from the FULL scan (sc["board"]), never from the price-band
+        # cut list: a sizing cap must not decide which SECTOR is leading -- the same rule the
+        # census follows. Breadth comes from the census (the full scan after add_setup). The
+        # GATE then runs LAST, on whatever the other filters left, so every control still bites.
+        # Whole-universe S/R mode is "the S/R read alone decides the list" -- the gate stands
+        # down there and the funnel says so, exactly like every other filter that mode ignores.
+        _sec_read, _sec_on, _n_pre_sec = None, False, len(filtered)
+        if sector_sel:
+            if not _P:
+                st.warning("🏭 **Sector based selection needs a Trade horizon** (Intraday / BTST "
+                           "/ Swing / Positional) — the sector read uses that horizon's two "
+                           "frames, and a stock only has a LONG/SHORT side under one. It is "
+                           "OFF while the horizon is ⚙ Custom.")
+            elif _sr_universe:
+                st.caption("🏭 Sector based selection is **standing down**: 🌐 Whole universe "
+                           "S/R mode lets the S/R read alone decide the list.")
+            else:
+                with st.spinner("Reading every sector on "
+                                f"{_P['ltf']} × {_P['htf']} (no fetch — scan bars)…"):
+                    try:
+                        # 🧲 S/R toggle ON -> the SECTORS are chosen by the S/R rules too
+                        # (same walls / tolerance / level-kind as the stocks), so the LONG tab
+                        # = names at support from sectors at support, SHORT = at resistance
+                        # from sectors at resistance.
+                        _sec_read = sector_structure.cached_read(
+                            sc["board"], _census, _P["htf"], _P["ltf"], _sa,
+                            live_bar=live.market_open(), sr=bool(_conf_f),
+                            conf_tol_bps=_conf_tol, conf_kind=_conf_kind)
+                    except Exception as _se:                       # noqa: BLE001
+                        _sec_read = {"ok": False, "error": f"{type(_se).__name__}: {_se}"}
+                if _sec_read.get("ok"):
+                    filtered = sector_structure.gate(filtered, _sec_read)
+                    _sec_on = True
+                    _render_sector_panel(_sec_read, _P)
+                else:
+                    # NOT a silent no-op: the user asked for sector selection and cannot get it.
+                    # Fall back to the unchanged list and say why, loudly.
+                    st.error(f"🏭 **Sector read unavailable** — {_sec_read.get('error')}. The "
+                             "list below is NOT sector-filtered.")
+        active = (_htf_on or _ltf_on or _setup_on or _room_on or _conf_on or _sec_on
                   or (min_wtd > 0) or (min_vs > 0))
         # `deliv 5wk` sits immediately after `side`: once you know WHICH WAY a setup points, the
         # next question is whether anyone is actually accumulating into it, and that read is
@@ -3329,7 +3551,8 @@ if tf == "Intraday":
                 ("setup quality", _setup_f_req != "All"),
                 ("upper-TF", _room_f_req != "All"),
                 ("delivery", (min_wtd or 0) > 0 or (min_vs or 0) > 0),
-                ("structure", bool(_htf_on or _ltf_on))) if on]
+                ("structure", bool(_htf_on or _ltf_on)),
+                ("sector selection", bool(sector_sel))) if on]
             _funnel.append("**whole universe** — S/R only"
                            + (f" (ignoring {', '.join(_ign)})" if _ign else ""))
         elif _n_band is not None and _n_band < sc["n_scanned"]:
@@ -3348,13 +3571,23 @@ if tf == "Intraday":
             _legs = " · ".join(
                 ([f"HTF {f_htf}={_struct_label(f_hst)}"] if _htf_on else [])
                 + ([f"LTF {f_ltf}={_struct_label(f_lst)}"] if _ltf_on else []))
-            _funnel.append(f"structure ({_legs}) → **{len(filtered)}**")
+            _funnel.append(f"structure ({_legs}) → **"
+                           f"{_n_pre_sec if _sec_on else len(filtered)}**")
+        if _sec_on:
+            _funnel.append(f"🏭{'🧲' if _sec_read.get('lens') == 'sr' else ''} sector "
+                           f"(↑{len(_sec_read['up'])} / ↓{len(_sec_read['down'])}) "
+                           f"→ **{len(filtered)}**")
         st.caption("🔎 funnel:  " + "  →  ".join(_funnel))
         if filtered.empty:
             _conf_toggle()
             st.info("No name survives this combination right now. That is an answer, not an error "
                     "— read the funnel above to see WHICH stage emptied it, then loosen that leg "
                     "(a slider to 0, or a structure box to 'Any').")
+            if _sec_on and not (_sec_read["up"] or _sec_read["down"]):
+                st.caption("🏭 **No sector qualifies on either side right now** — no sector's "
+                           "own setup takes a side with its breadth agreeing. In a sideways tape "
+                           "that is the honest answer. Open the sector table above to see each "
+                           "sector's read, or switch the toggle off.")
             if _conf_on and _setup_on:
                 # These two filters PULL AGAINST EACH OTHER, and that is structural, not a bug.
                 # A name parked on a level both frames agree on is, almost by definition, a name
@@ -3402,6 +3635,12 @@ if tf == "Intraday":
         # and the funnel would still claim the universe had been searched.
         if not _sr_universe:
             enr = price_filter(enr, "ltp")
+        # enrich_mtf rebuilds each row from a fixed column list, so the 🏭 columns would be
+        # dropped there; re-attach them by symbol (they are scan-pinned, not price-derived).
+        if _sec_on and not enr.empty and "sec pick" in filtered.columns:
+            enr = enr.drop(columns=["sec pick", "vs sec%"], errors="ignore").merge(
+                filtered[["symbol", "sec pick", "vs sec%"]].drop_duplicates("symbol"),
+                on="symbol", how="left")
         # The F&O labels are EOD and do not move on a 5s price tick, so they are attached ONCE
         # here rather than inside the refresh fragment -- everything downstream (including
         # live.refresh_prices) inherits them.
@@ -3474,19 +3713,20 @@ if tf == "Intraday":
                     _at = cols.index("symbol") + 1 if "symbol" in cols else 0
                     cols = cols[:_at] + _sr + cols[_at:]
             if "setup" in cols:
-                move = [c for c in ("entered", "ltp", "day%", "sector", "sector tilt")
+                move = [c for c in ("entered", "ltp", "day%", "sector", "sec pick", "vs sec%",
+                                    "sector tilt")
                         if c in cols]
                 cols = [c for c in cols if c not in move]
                 i = cols.index("setup") + 1
                 cols = cols[:i] + move + cols[i:]
             return cols
 
-        long_cols = _day_by_setup(["symbol", *_sc, "entered", "at", "since%", "at_bars", "time", "bar", "sector", "sector tilt", "ltp",
+        long_cols = _day_by_setup(["symbol", *_sc, "entered", "at", "since%", "at_bars", "time", "bar", "sector", "sec pick", "vs sec%", "sector tilt", "ltp",
                      "day%", "wtd_deliv7", "deliv_vs_100d",
                      "s15m", "s1h", "s2h", "s4h", "s1D", "s1W",
                      "bar_clr", "character", "vs_vwap%", "rsi7", "rsi14", "tone", "RS%",
                      "entry", "stop", "t1", "t2", "atr%", "action", "turn₹L", "side"])
-        sell_cols_tf = _day_by_setup(["symbol", *_sc, "entered", "at", "since%", "at_bars", "time", "bar", "sector", "sector tilt", "ltp",
+        sell_cols_tf = _day_by_setup(["symbol", *_sc, "entered", "at", "since%", "at_bars", "time", "bar", "sector", "sec pick", "vs sec%", "sector tilt", "ltp",
                         "day%", "wtd_deliv7", "deliv_vs_100d",
                         "s15m", "s1h", "s2h", "s4h", "s1D", "s1W",
                         "bar_clr", "character", "vs_vwap%", "rsi7", "rsi14", "tone", "RS%",
@@ -3543,6 +3783,30 @@ if tf == "Intraday":
                                     else bb[bb["action"] == "LONG"])
                 _sh_n = _conf_order(bb[bb["side"] == "SHORT"] if _has_side
                                     else bb[bb["sell"].isin(["SHORT", "WEAK"])])
+            if _sec_on and _by_level:
+                # 🧲 SPLITS ON THE LEVEL, NOT ON `side` -- so a no-side name the sector gate kept
+                # (from a ↓ sector) could land on the LONG tab just by standing on a floor.
+                # The sector rule is "LONG only from ↑ sectors, SHORT only from ↓": re-impose it.
+                _lo_n = _lo_n[_lo_n["sector"].isin(_sec_read["up"])]
+                _sh_n = _sh_n[_sh_n["sector"].isin(_sec_read["down"])]
+                # best-ranked sector first; the level order (_conf_order) survives inside it
+                if "sec pick" in bb.columns:
+                    _lo_n = _lo_n.sort_values("sec pick", kind="mergesort")
+                    _sh_n = _sh_n.sort_values("sec pick", kind="mergesort")
+            if _sec_on and not _by_level and "vs sec%" in bb.columns:
+                # 🏭 SECTOR MODE ORDER: best-ranked sector first; inside it the board's MEASURED
+                # per-hold tag rank (long_rank / short_rank -- e.g. RANGE-TOP BREAK beats
+                # EXTENDED, which has no measured long edge); only then leadership vs the
+                # sector (longs: leaders first, shorts: laggards first). Sorting on leadership
+                # alone floated "late" EXTENDED names over the measured best tag.
+                if not _lo_n.empty:
+                    _lo_n = _lo_n.assign(_r=[mtf.long_rank(x, preset) for x in _lo_n["setup"]]) \
+                        .sort_values(["sec pick", "_r", "vs sec%"], ascending=[True, True, False],
+                                     na_position="last").drop(columns="_r")
+                if not _sh_n.empty:
+                    _sh_n = _sh_n.assign(_r=[mtf.short_rank(x, preset) for x in _sh_n["setup"]]) \
+                        .sort_values(["sec pick", "_r", "vs sec%"], ascending=[True, True, True],
+                                     na_position="last").drop(columns="_r")
             _no_n = _conf_order(bb[~bb.index.isin(_lo_n.index.union(_sh_n.index))])
             _lbl_l = ("🟢 LONG · at SUPPORT" if _by_level
                       else f"🟢 LONG · {levels_tf} bars")

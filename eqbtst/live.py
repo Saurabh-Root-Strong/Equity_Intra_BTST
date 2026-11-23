@@ -286,11 +286,25 @@ def _calls_today() -> int:
         return int(_CALLS.get("calls") or 0) + _PENDING["calls"]
 
 
+def _is_throttle_msg(msg: str) -> bool:
+    """A PER-SECOND / PER-MINUTE rate reply -- not the daily cap.
+
+    Fyers sends BOTH with code -360: "...limit of 5 requests/second..." and "...limit of 5,000
+    requests/day...". Treating the first as the second (measured 2026-11-22: cap_first 00:05:11
+    after SEVEN calls) locked the board out of Fyers for the whole day -- every scan then ran
+    on NSE today-only candles, so 1h/2h/4h were n/a for all 267 names and the Intraday / BTST /
+    Swing horizons could not take a side on anything. A throttle clears in about a second."""
+    m = msg.lower()
+    return ("second" in m or "minute" in m or "/sec" in m or "/min" in m) and "/day" not in m
+
+
 def _note_quota(j) -> bool:
     """Record a daily-cap reply. True if `j` (a parsed Fyers JSON body) is one."""
     if not isinstance(j, dict):
         return False
     msg = str(j.get("message") or "")
+    if _is_throttle_msg(msg):
+        return False                     # rate throttle: _fyers_get backs off and retries
     if j.get("code") == -360 or "requests/day" in msg:
         with _calls_lock:
             _calls_roll()
@@ -321,7 +335,10 @@ def data_quota_exhausted() -> str | None:
     at = _cap_at()
     if at is None or at.date() != dt.date.today():
         return None
-    return _CALLS.get("cap_msg") or "Fyers daily data-call limit reached"
+    msg = _CALLS.get("cap_msg") or ""
+    if _is_throttle_msg(msg):
+        return None                      # a throttle recorded by the old classifier: not a cap
+    return msg or "Fyers daily data-call limit reached"
 
 
 def fyers_paused() -> str | None:
@@ -346,9 +363,27 @@ def _quota_skip() -> bool:
     board's own budget is spent."""
     at = _cap_at()
     if (at is not None and at.date() == dt.date.today()
-            and (dt.datetime.now() - at).total_seconds() < _QUOTA_RETRY_S):
+            and (dt.datetime.now() - at).total_seconds() < _QUOTA_RETRY_S
+            and not _is_throttle_msg(_CALLS.get("cap_msg") or "")):
         return True
     return _budget_spent()
+
+
+# ONE ISSUE-RATE CEILING FOR EVERY FYERS DATA CALL. /history had its own pacer (_hist_pace,
+# 0.33s) but /quotes did not, so a scan's quote batches plus the history pool -- plus the 5s
+# price fragments -- could stack past the plan's 5 requests/second. 0.22s = ~4.5/s worst case.
+_ALL_GAP = 0.22
+_ALL_LOCK = threading.Lock()
+_ALL_LAST = [0.0]
+_THROTTLE_BACKOFF = (1.2, 2.5)       # seconds; a per-second window clears in ~1s
+
+
+def _all_pace() -> None:
+    with _ALL_LOCK:
+        wait = _ALL_LAST[0] + _ALL_GAP - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _ALL_LAST[0] = time.time()
 
 
 def _fyers_get(url: str, params: dict, timeout: float, kind: str) -> dict:
@@ -356,12 +391,20 @@ def _fyers_get(url: str, params: dict, timeout: float, kind: str) -> dict:
     parsed JSON; raises FyersCapped when not sent or refused with the daily cap."""
     if _quota_skip():
         raise FyersCapped(data_quota_exhausted() or "eqbtst daily Fyers budget spent")
-    _count_call(kind)
-    r = requests.get(url, headers={"Authorization": _auth_header(), "version": "3"},
-                     params=params, timeout=timeout)
-    j = r.json()
-    if _note_quota(j):
-        raise FyersCapped(str(j.get("message") or "daily cap"))
+    for attempt in range(len(_THROTTLE_BACKOFF) + 1):
+        _all_pace()
+        _count_call(kind)
+        r = requests.get(url, headers={"Authorization": _auth_header(), "version": "3"},
+                         params=params, timeout=timeout)
+        j = r.json()
+        if _note_quota(j):
+            raise FyersCapped(str(j.get("message") or "daily cap"))
+        if (isinstance(j, dict) and j.get("s") != "ok"
+                and _is_throttle_msg(str(j.get("message") or ""))
+                and attempt < len(_THROTTLE_BACKOFF)):
+            time.sleep(_THROTTLE_BACKOFF[attempt])     # throttle, not a cap: back off, retry
+            continue
+        return j
     return j
 
 
@@ -1793,6 +1836,7 @@ def _fetch_tf_history(date, tf: str, lookback_days: int = 16) -> pd.DataFrame:
 # ── multi-timeframe structure (one cheap fetch, five resamples, archive for D/W) ──
 _MTF_FETCH_DAYS = 60           # calendar days of 15m history behind every resampled frame
 _MTF_CACHE: dict = {}          # (sym, date, bucket5) -> {tf: structure}
+_SCAN_BARS: dict = {}          # sym -> the adjusted 15m frame mtf_structure last judged it on
 _DAILY_HIST: dict = {}         # date -> {sym: daily OHLC frame}  (one archive read per day)
 
 
@@ -2239,6 +2283,12 @@ def mtf_structure(sym: str) -> dict:
             # is not fixed -- a 1:5 split lands whenever it lands. Adjusting at the source
             # costs one pass per name and makes sr_levels' own pass a verified no-op.
             f = indicators.adjust_corporate_actions(f)
+            # KEEP THE EXACT BARS THIS NAME WAS JUDGED ON, for the sector read
+            # (sector_structure builds equal-weight sector indices from them at zero fetch).
+            # One frame per symbol, overwritten each scan -- bounded by the universe (~270 x
+            # ~1,000 rows of OHLC), never accumulates across buckets.
+            _SCAN_BARS[sym] = f[[c for c in ("ts", "open", "high", "low", "close", "volume")
+                                if c in f.columns]].copy()
             _set("15m", f, forming=True)
             for lab, freq in (() if _today_only else
                               (("1h", "60min"), ("2h", "120min"), ("4h", "240min"))):
