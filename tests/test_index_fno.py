@@ -798,6 +798,40 @@ def test_bucket_map_6_4_6_around_atm():
     assert f.bucket_map([], 25000.0) == {}
 
 
+def test_drill_strikes_keeps_two_strikes_beyond_the_days_extreme():
+    # 23 Nov 2026: Nifty centre 25,900 (ladder 25,100-26,700), index fell to 25,356
+    ks = [float(k) for k in range(25100, 26701, 100)]
+    b = f.bucket_map(ks, 25900.0)
+    best = [float(k) for k in range(25600, 26201, 100)]
+    # two Best strikes still beyond the nearest one on both sides: unchanged
+    assert f.drill_strikes(b, "Best", [25900, 25760, 26040]) == (best, [])
+    # BEFORE the edge breaks: low nearest 25,700 leaves one strike under -> Better run added
+    s, add = f.drill_strikes(b, "Best", [25900, 25700])
+    assert add == [25400.0, 25500.0] and s == sorted(best + add)
+    _, add = f.drill_strikes(b, "Best", [25900, 25660])
+    assert add == [25400.0, 25500.0]
+    # midway 25,750: the outer (lower) strike counts as nearest -> fires
+    assert f.drill_strikes(b, "Best", [25750])[1] == [25400.0, 25500.0]
+    # just under the edge: same Better run
+    assert f.drill_strikes(b, "Best", [25900, 25590])[1] == [25400.0, 25500.0]
+    # the real day: low 25,356 -> nearest 25,400, two beyond = down to 25,200
+    _, add = f.drill_strikes(b, "Best", [25929, 25356, 25975])
+    assert add == [25200.0, 25300.0, 25400.0, 25500.0]
+    # high side mirrors: high nearest 26,100 -> 26,300 / 26,400; midway 26,050 -> higher strike
+    assert f.drill_strikes(b, "Best", [25900, 26100])[1] == [26300.0, 26400.0]
+    assert f.drill_strikes(b, "Best", [26050])[1] == [26300.0, 26400.0]
+    # sticky (the low counts after the bounce), both sides, NaN/None ignored
+    _, add = f.drill_strikes(b, "Best", [25900, 25356, 26260, None, float("nan")])
+    assert add == [25200.0, 25300.0, 25400.0, 25500.0, 26300.0, 26400.0, 26500.0]
+    # past the ladder: capped at its edge
+    _, add = f.drill_strikes(b, "Best", [24000])
+    assert add == [25100.0, 25200.0, 25300.0, 25400.0, 25500.0]
+    # other buckets and empty readings: untouched
+    assert f.drill_strikes(b, "Better", [24000])[1] == []
+    assert f.drill_strikes(b, "Best", [None])[1] == []
+    assert f.drill_strikes({}, "Best", [25000]) == ([], [])
+
+
 def test_bucket_table_and_series_add_up():
     rows = _session(20)
     df = f.frame(rows)
@@ -1537,3 +1571,80 @@ def test_wrong_side_samples_and_lines():
     head, lines, _ = f.wrong_side_lines("NIFTY", f.wrong_side(_ws_frame([25_300.0] * 5),
                                                                WS_KS), False)
     assert lines == [] and "none today" in head
+
+
+# ── day size from the opening range ─────────────────────────────────────────────────────
+OR_CAL = {
+    "normal": {"NIFTY": {"09:20": 0.20, "09:30": 0.30, "09:45": 0.40, "10:00": 0.45,
+                         "14:00": 0.80, "15:25": 1.00}},
+    "table": {k: dict(a=np.log(0.7), b=0.3, r50=0.0, r80=0.4, n=300, x_lo=np.log(0.3),
+                      x_hi=np.log(3.0), all50=0.7, all80=1.0)
+              for k in ("09:30", "09:45", "10:00", "14:00")},
+    "adr_n": 5, "days": 82, "first": "2026-06-22", "last": "2026-11-23",
+    "oos": {"by_time": {"09:45": dict(days=41, ic_day=0.45, cover50=0.37, cover80=0.77)}}}
+
+
+def test_or_predict_monotone_and_clamped():
+    lo = f.or_predict(OR_CAL, "NIFTY", "09:45", 0.2)       # half a normal 09:45
+    mid = f.or_predict(OR_CAL, "NIFTY", "09:45", 0.4)
+    hi = f.or_predict(OR_CAL, "NIFTY", "09:45", 0.8)
+    assert lo[0] == pytest.approx(0.5) and hi[0] == pytest.approx(2.0)
+    assert lo[1] < mid[1] < hi[1] and lo[2] < mid[2] < hi[2]
+    assert mid[1] == pytest.approx(0.7) and mid[2] == pytest.approx(0.7 * np.exp(0.4))
+    # a freak open is clamped to the 97.5% seen, not extrapolated
+    assert f.or_predict(OR_CAL, "NIFTY", "09:45", 40.0)[1] == pytest.approx(
+        f.or_predict(OR_CAL, "NIFTY", "09:45", 1.2)[1])
+    assert f.or_predict(OR_CAL, "NIFTY", "11:11", 0.4) is None          # no such time
+    assert f.or_predict(OR_CAL, "BANKNIFTY", "09:45", 0.4) is None
+
+
+def test_or_forward_interpolates_and_runs_down_to_the_close():
+    a = f.or_forward(OR_CAL, "NIFTY", "09:45", 0.4)
+    assert a[1] == pytest.approx(0.7)
+    # after the last calibrated mark the expected rest of day shrinks to 0 at 15:30
+    late = f.or_forward(OR_CAL, "NIFTY", "15:25", 1.0)
+    half = f.or_forward(OR_CAL, "NIFTY", "14:45", 0.8)
+    assert 0 < late[1] < half[1] < 0.7 and late[1] == pytest.approx(0.7 * 5 / 90)
+
+
+def _or_rows(path, start="09:15:20", o=25_000.0, day="2026-11-23"):
+    t0 = pd.Timestamp(f"{day} {start}")
+    return [dict(t=(t0 + pd.Timedelta(minutes=i)).isoformat(), u=u, o=o, e=day)
+            for i, u in enumerate(path)]
+
+
+def test_open_range_read_counts_the_open_and_waits_for_0920():
+    adr = dict(adr=1.0, n=5, last=dt.date(2026, 11, 20))
+    # the open (25,000) is the day's high: the readings alone would say 25 pts, not 100
+    rows = _or_rows([24_975.0] * 5 + [24_900.0] + [24_950.0] * 25)
+    rd = f.open_range_read("NIFTY", rows, OR_CAL, adr)
+    assert rd["rng"] == pytest.approx(100.0) and rd["hm"] == "09:45"
+    assert rd["rs"] == pytest.approx(0.4) and rd["ratio"] == pytest.approx(1.0)
+    assert rd["q50"] == pytest.approx(0.7 * 0.01 * 24_950.0) and not rd["late"]
+    assert f.open_range_read("NIFTY", rows[:4], OR_CAL, adr) is None    # before 09:20
+    late = f.open_range_read("NIFTY", _or_rows([24_950.0] * 20, start="09:26:00"), OR_CAL, adr)
+    assert late["late"]
+    assert f.open_range_read("NIFTY", rows, OR_CAL, None) is None
+    assert f.open_range_read("NIFTY", rows, None, adr) is None
+
+
+def test_day_size_lines_words_follow_threshold_and_flags():
+    adr = dict(adr=1.0, n=5, last=dt.date(2026, 11, 20))
+    rows = _or_rows([24_975.0] * 5 + [24_900.0] + [24_950.0] * 25)
+    rd = f.open_range_read("NIFTY", rows, OR_CAL, adr)
+    lines, cap = f.day_size_lines("NIFTY", rd, OR_CAL, adr, True, (12e5, 3e5), 0.5)
+    txt = "\n".join(lines)
+    assert "ordinary open" in txt and "Direction: not in this data" in txt
+    assert "calls +12.0L" in txt and "already moving" in txt          # -0.2% and calls heavier
+    assert "expiry day" in txt and "Gap at the open +0.50%" in txt
+    assert "covered 37%" in cap and "77%" in cap
+    # a +0.04% drift is not 'writers on the side it is moving'
+    rd2 = dict(rd, mv=0.04)
+    t2 = "\n".join(f.day_size_lines("NIFTY", rd2, OR_CAL, adr, False, (1e5, 2e5))[0])
+    assert "already moving" not in t2
+    # late in the day the words describe, they do not forecast; no forward line at 15:25
+    rd3 = dict(rd, hm="15:25", ratio=2.4)
+    t3 = "\n".join(f.day_size_lines("NIFTY", rd3, OR_CAL, adr, False)[0])
+    assert "a wild day so far" in t3 and "Rest of the day" not in t3
+    stale = dict(adr, last=dt.date(2026, 11, 10))
+    assert "may be stale" in "\n".join(f.day_size_lines("NIFTY", rd, OR_CAL, stale, False)[0])

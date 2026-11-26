@@ -960,6 +960,10 @@ def _loop(gen: float) -> None:
                 _heartbeat()
                 _maybe_heal()
                 _cycle()
+                # alerts that reach the user with the page closed (index_alerts): only the
+                # writer scans, rate-limited inside, and it never raises into capture
+                from . import index_alerts
+                index_alerts.tick()
         except Exception as exc:                             # noqa: BLE001
             _log_error("loop", f"{type(exc).__name__}: {exc}")
         time.sleep(3.0 + random.random())
@@ -1613,6 +1617,50 @@ def bucket_map(strikes: list, center) -> dict:
     return out
 
 
+DRILL_CUSHION = 2   # strikes the Best drill keeps beyond the strike nearest the day's extreme
+
+
+def drill_strikes(bmap: dict, pick: str, levels) -> tuple:
+    """(strikes, added) for the bucket drill-down. The buckets stay fixed at the 09:15 open
+    (bucket_map), but the Best drill-down always keeps DRILL_CUSHION ladder strikes beyond the
+    strike nearest the day's low (and high), adding them from Better / Good when Best runs out
+    (user, 23 Nov 2026: Nifty centre 25,900, Best 25,600-26,200, index 25,360 — the money was
+    in strikes the drill did not show; and near 25,700, one strike inside the edge, the drill
+    showed only 25,600 under the money).
+
+    So it fires BEFORE the edge breaks: a low nearest 25,700 adds 25,500 / 25,400; a low of
+    25,760 (nearest 25,800, two Best strikes below) adds nothing. When it fires, the whole
+    Better run on that side comes in at least. A low midway between two strikes counts the
+    outer one as nearest (more cushion). `levels` = the index readings so far (rewound with
+    the timer): the day's low / high decide it, so a strike once added stays for the session
+    — no flicker as the index wobbles near the edge. Both sides when the day reached both.
+    Never past the ladder (strikes outside it have no states). Other buckets: unchanged."""
+    ks = sorted(k for k, b in bmap.items() if b == pick)
+    if pick != "Best" or not ks:
+        return ks, []
+    lv = pd.to_numeric(pd.Series(list(levels) if levels is not None else [], dtype=object),
+                       errors="coerce")
+    lv = lv[np.isfinite(lv)]
+    if lv.empty:
+        return ks, []
+    lo, hi = float(lv.min()), float(lv.max())
+    ladder = sorted(bmap)
+    add = []
+    # low side: ties go to the LOWER strike; high side: to the HIGHER
+    i = ladder.index(min(ladder, key=lambda k: (abs(k - lo), k)))
+    floor_k = ladder[max(0, i - DRILL_CUSHION)]
+    if floor_k < ks[0]:
+        floor_k = min([floor_k] + [k for k in ladder if k < ks[0] and bmap[k] == "Better"])
+        add += [k for k in ladder if floor_k <= k < ks[0]]
+    j = ladder.index(min(ladder, key=lambda k: (abs(k - hi), -k)))
+    cap_k = ladder[min(len(ladder) - 1, j + DRILL_CUSHION)]
+    if cap_k > ks[-1]:
+        cap_k = max([cap_k] + [k for k in ladder if k > ks[-1] and bmap[k] == "Better"])
+        add += [k for k in ladder if ks[-1] < k <= cap_k]
+    add = sorted(set(add))
+    return sorted(set(ks) | set(add)), add
+
+
 def _lean(calls_add, puts_add) -> str:
     """Which side added more contracts today. Words, not arrows: index option writers
     dominate, so 'put side heavier' is usually read as support, but Tradebot's tests found
@@ -2203,6 +2251,178 @@ WS_HOLD = 10                        # minutes the pattern must hold before it is
 WS_FROM = dt.time(9, 30)            # NSE's change in OI is unsettled in the first minutes
 WS_GAP = 5                          # minutes without a reading that break a run (unseen)
 WS_CHAIN = 0.75                     # share of the ladder leaning one way = the whole chain
+
+
+# ── day size from the opening range (user, 23-26 Nov 2026) ───────────────────────────────
+# The one robust intraday read here: a wide first stretch is followed by a wide rest of day
+# (scripts/study_early_oi.py IC +0.4, t 7; option writing added nothing, direction none).
+# Calibrated by scripts/build_open_range_calib.py on Tradebot's 1-min archive, measured the
+# way this page can measure it (the open + ~1-min readings, no day high/low), in units of
+# the index's 5-session ADR from DCM (out of sample: day-IC +0.45..+0.59; the 80% line held
+# on 67-80% of unseen days — it runs a little narrow and the page says so).
+OR_FILE = "open_range_calib.json"
+_OR_CAL: dict = {}
+_ADR: dict = {}
+OR_ADR_TTL = 1800            # s: DCM syncs after the close; re-ask, don't pin a stale answer
+
+
+def or_calib() -> dict | None:
+    # beside the code, tracked: a small fitted model, not captured data (data/ is ignored)
+    p = Path(__file__).resolve().parent / OR_FILE
+    try:
+        sig = p.stat().st_mtime
+    except OSError:
+        return None
+    if _OR_CAL.get("sig") != sig:
+        try:
+            _OR_CAL.update(sig=sig, cal=json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return None
+    return _OR_CAL.get("cal")
+
+
+def or_predict(cal: dict, code: str, hm: str, rs: float):
+    """(ratio, q50, q80): the range so far `rs` (ADR units) at `hm` against a normal day at
+    that time, and the rest of day's high-low (ADR units) a typical / 1-in-5 day then made.
+    None when the calibration has no such time; q50/q80 None when `hm` has no curve."""
+    nm = ((cal or {}).get("normal") or {}).get(code, {}).get(hm)
+    if not nm:
+        return None
+    ratio = rs / nm
+    tb = (cal.get("table") or {}).get(hm)
+    if not tb:
+        return ratio, None, None
+    x = tb["x_lo"] if ratio <= 0 else min(max(float(np.log(ratio)), tb["x_lo"]), tb["x_hi"])
+    m = tb["a"] + tb["b"] * x
+    return ratio, float(np.exp(m + tb["r50"])), float(np.exp(m + tb["r80"]))
+
+
+def or_forward(cal: dict, code: str, hm: str, rs: float):
+    """or_predict at any minute: the rest-of-day quantiles interpolated in time between the
+    calibrated marks (09:30 ... 14:00), and run down to 0 at 15:30 after the last one."""
+    keys = sorted((cal or {}).get("table") or {})
+    norm = ((cal or {}).get("normal") or {}).get(code, {})
+    if not keys or not norm:
+        return None
+    nk = sorted(norm)
+    hm_n = max((k for k in nk if k <= hm), default=nk[0])   # nearest calibrated time at/before
+    base = or_predict(cal, code, hm_n, rs)
+    if base is None:
+        return None
+    ratio = base[0]
+    mins = lambda s: int(s[:2]) * 60 + int(s[3:5])          # noqa: E731
+    t = mins(hm)
+
+    def at(k):
+        p = or_predict(cal, code, k, ratio * norm.get(k, norm[hm_n]))
+        return (p[1], p[2]) if p and p[1] is not None else None
+
+    if t <= mins(keys[0]):
+        q = at(keys[0])
+    elif t >= mins(keys[-1]):
+        q0 = at(keys[-1])
+        w = max(0.0, (mins("15:30") - t) / (mins("15:30") - mins(keys[-1])))
+        q = (q0[0] * w, q0[1] * w) if q0 else None
+    else:
+        k1 = max(k for k in keys if mins(k) <= t)
+        k2 = min(k for k in keys if mins(k) > t)
+        a, b = at(k1), at(k2)
+        w = (t - mins(k1)) / (mins(k2) - mins(k1))
+        q = (a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w) if a and b else None
+    return (ratio, *q) if q else (ratio, None, None)
+
+
+def recent_adr(code: str, day: dt.date, n: int = 5) -> dict | None:
+    """The index's average daily high-low (% of close) over the `n` DCM sessions BEFORE
+    `day`: {adr, n, last}. None when DCM can't be read or has under 3 sessions."""
+    key = (code, day, n)
+    hit = _ADR.get(key)
+    if hit and time.time() - hit[1] < OR_ADR_TTL:
+        return hit[0]
+    try:
+        from . import data
+        with data._connect() as c:
+            got = c.execute(
+                "select trade_date, high_val, low_val, close_val from index_data "
+                "where index_name = ? and trade_date < ? and high_val > 0 and low_val > 0 "
+                "and close_val > 0 order by trade_date desc limit ?",
+                [DCM_INDEX_NAME[code], day, n + 5]).fetchall()
+    except Exception:                                        # noqa: BLE001 - locked / absent
+        return None
+    seen, vals, last = set(), [], None
+    for d, h, l_, c_ in got:
+        d = d if isinstance(d, dt.date) else dt.date.fromisoformat(str(d)[:10])
+        d = d.date() if isinstance(d, dt.datetime) else d
+        r = (h - l_) / c_ * 100
+        if d in seen or not 0 < r < 15:                      # duplicate row / junk print
+            continue
+        seen.add(d)
+        vals.append(r)
+        last = last or d
+        if len(vals) == n:
+            break
+    out = dict(adr=float(np.mean(vals)), n=len(vals), last=last) if len(vals) >= 3 else None
+    _ADR[key] = (out, time.time())
+    return out
+
+
+def open_range_read(code: str, rows: list, cal: dict | None, adr: dict | None) -> dict | None:
+    """The day's high-low since the open from the log rows (the open + every reading up to
+    the last one; rewound rows = that moment), against a normal day at that time, and what
+    the rest of day then typically adds. None before 09:20 or without inputs."""
+    if not rows or not cal or not adr or not adr.get("adr"):
+        return None
+    day = str(rows[-1].get("t", ""))[:10]
+    pts, o = [], None
+    for r in rows:
+        t = str(r.get("t", ""))
+        if t[:10] != day or not "09:15" <= t[11:16] <= "15:30":
+            continue
+        if r.get("u"):
+            pts.append((t, float(r["u"])))
+        if o is None and r.get("o"):
+            o = float(r["o"])
+    if not pts:
+        return None
+    o = o or pts[0][1]
+    us = [u for _, u in pts]
+    hi, lo = max(max(us), o), min(min(us), o)
+    t_last = pd.Timestamp(pts[-1][0])
+    if t_last.time() < dt.time(9, 20):
+        return None
+    hm = t_last.floor("5min").strftime("%H:%M")
+    rs = (hi - lo) / o * 100 / adr["adr"]
+    fw = or_forward(cal, code, hm, rs)
+    if fw is None:
+        return None
+    u = us[-1]
+    unit = adr["adr"] / 100 * u
+    return dict(hm=hm, t=t_last, o=o, hi=hi, lo=lo, u=u, rng=hi - lo,
+                rng_pct=(hi - lo) / o * 100, rs=rs, ratio=fw[0], adr=adr["adr"],
+                adr_pts=unit, q50=fw[1] * unit if fw[1] is not None else None,
+                q80=fw[2] * unit if fw[2] is not None else None,
+                late=pd.Timestamp(pts[0][0]).time() > dt.time(9, 20),
+                first=pd.Timestamp(pts[0][0]), mv=(u / o - 1) * 100)
+
+
+def or_word(ratio: float, hm: str = "09:45") -> str:
+    """Before 11:00 the range is the OPEN and the words forecast; later it is most of the day
+    and they only describe it (at 15:25 'a wild open' would be the wrong story)."""
+    if hm >= "11:00":
+        return ("a quiet day so far" if ratio < 0.75 else "an ordinary day so far"
+                if ratio < 1.25 else "a busy day so far" if ratio < 1.75 else
+                "a wild day so far")
+    return ("quiet open → a narrower day than usual is likely" if ratio < 0.75 else
+            "an ordinary open" if ratio < 1.25 else
+            "a busy open → a wider day than usual is likely" if ratio < 1.75 else
+            "a wild open → a wide day is likely")
+
+
+OR_FOLLOW = 0.10            # % from the open before 'writers on the side it is moving' is said
+
+
+def _lakh(x: float) -> str:
+    return f"{x / 1e5:+.1f}L"
 
 
 def _hours_left(t) -> float:
@@ -3113,7 +3333,7 @@ def _state_grid(st, d: pd.DataFrame, order: list, x_enc, n: int, y_w: int, heigh
 
 
 def _backward_grids(st, df: pd.DataFrame, ks: list, mins: int, by: str, center,
-                    order: list, pick: str, y_w: int) -> None:
+                    order: list, pick: str, y_w: int, klab=None) -> None:
     """The same CALLS / PUTS grids with the blocks COUNTED BACK from the latest reading:
     the newest column is always a full block ending now ('the last 15 minutes'), the
     earliest one is whatever is left after 09:15 (plus the overnight change). Labelled by
@@ -3127,7 +3347,8 @@ def _backward_grids(st, df: pd.DataFrame, ks: list, mins: int, by: str, center,
         return
     span = "1 hr" if mins == 60 else f"{mins} min"
     stb["word"] = stb["state"].map(PLAIN_STATE).fillna("")
-    stb["strike"] = [f"{k:,.0f}" + (" ★" if k == center else "") for k in stb["K"]]
+    klab = klab or (lambda k: f"{k:,.0f}" + (" ★" if k == center else ""))  # noqa: E731
+    stb["strike"] = [klab(k) for k in stb["K"]]
     stb["effect"] = np.where(stb["lean"] > 0, "helps the index UP",
                              np.where(stb["lean"] < 0, "pushes the index DOWN",
                                       "no clear effect"))
@@ -3212,24 +3433,8 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
             "change) is never judged; a block after a hole in the log is skipped. Live OI is "
             "provisional: 'half taken back next block' marks a print that reversed. Size is "
             "not direction — Tradebot's archive found an OI surge precedes SMALLER moves.")
-    # toast new ones while live (the page refreshes every 15 s)
-    try:
-        today = _now().date().isoformat()
-        if (str(latest.get("t", ""))[:10] == today and hasattr(st, "session_state")
-                and not st.session_state.get("if_view_now")):   # rewound: old news, no pop-up
-            key = f"if_alert_seen_{code}_{mins}"
-            seen = st.session_state.get(key)
-            keys = {(r["K"], r["side"], str(r["block"])) for _, r in al.iterrows()}
-            if seen is None:
-                st.session_state[key] = keys            # first draw: nothing is 'new'
-            else:
-                for ln, (_, r) in zip(lines, srt.iterrows()):
-                    if (r["K"], r["side"], str(r["block"])) not in seen and r["block"] >= \
-                            last_block - pd.Timedelta(minutes=mins):
-                        st.toast(ln.replace("**", "").split(" · :gray")[0], icon="⚡")
-                st.session_state[key] = seen | keys
-    except Exception:                                        # noqa: BLE001 - toast is a nicety
-        pass
+    # pop-ups come from the 🔔 strip (index_alerts: every alert kind, one record shared with
+    # the Windows notifications) — a second toast here would double the ⚡ ones
     return al
 
 
@@ -3288,6 +3493,110 @@ def _wrong_side(st, code: str, df: pd.DataFrame, strikes: list, expiry_day: bool
         "(Nifty 100-200 pts away: 17.9% vs 8.0%) only because the pattern turns up on days "
         "already moving toward the strike — writers cover as the index comes. A description "
         "of positioning, not a target. The scorecard below grades it live.")
+
+
+def day_size_lines(code: str, rd: dict, cal: dict, adr: dict, expiry_day: bool,
+                   writing: tuple | None = None, gap: float | None = None,
+                   then: dict | None = None) -> tuple:
+    """(lines, caption) for the day-size note. Pure."""
+    nm = DISPLAY.get(code, code)
+    out = [f"🌡 **Day size so far** — {nm} high-low since the open **{rd['rng']:,.0f} pts** "
+           f"({rd['rng_pct']:.2f}%) by {rd['hm']} = **{rd['ratio']:.1f}× a normal day at "
+           f"{rd['hm']}**: {or_word(rd['ratio'], rd['hm'])}."]
+    if rd.get("q50") is not None and rd["hm"] < "15:25":
+        out.append(f"Rest of the day from here: typically **{rd['q50']:,.0f} pts** high-low, "
+                   f"1 day in 5 **{rd['q80']:,.0f}+ pts**. **Direction: not in this data** — "
+                   "this says how far, not which way.")
+    if writing is not None:
+        c_, p_ = writing
+        heavy = "calls" if c_ > p_ else "puts" if p_ > c_ else None
+        follow = abs(rd["mv"]) >= OR_FOLLOW and (
+            (heavy == "calls" and rd["mv"] < 0) or (heavy == "puts" and rd["mv"] > 0))
+        out.append(f"Option OI added so far (strikes within 1.5%): calls {_lakh(c_)}, puts "
+                   f"{_lakh(p_)}, with {nm} {rd['mv']:+.2f}% from the open"
+                   + (" — writers selling on the side the index is already moving" if follow
+                      else "")
+                   + ". Tested on 94 days: it added nothing beyond the move so far.")
+    if gap is not None:
+        out.append(f"Gap at the open {gap:+.2f}% ({abs(gap) / rd['adr']:.1f} ADR) — the range "
+                   "counts from the open, so the gap is not in it.")
+    if then:
+        out.append(f"At {then['hm']} it read **{then['ratio']:.1f}×** → typical "
+                   f"{then['q50']:,.0f} pts, 1 in 5 {then['q80']:,.0f}+; the rest of the day "
+                   f"then made **{then['act']:,.0f} pts**.")
+    flags = []
+    if rd.get("late"):
+        flags.append(f"capture began {rd['first']:%H:%M} — a swing before that is missed, the "
+                     "range may be understated")
+    if expiry_day:
+        flags.append("expiry day of this contract (the calibration mixes expiry and other days)")
+    if not adr.get("n"):
+        flags.append("DCM unreadable — ADR from the calibration's typical value")
+    elif adr.get("last") and (rd["t"].date() - adr["last"]).days > 6:
+        flags.append(f"DCM's latest session is {adr['last']:%d %b} — the ADR may be stale")
+    if flags:
+        out.append(":orange[" + " · ".join(flags) + "]")
+    oos = (cal.get("oos") or {}).get("by_time") or {}
+    k = min(oos, key=lambda s: abs(int(s[:2]) * 60 + int(s[3:]) -
+                                   int(rd["hm"][:2]) * 60 - int(rd["hm"][3:]))) if oos else None
+    o = oos.get(k) or {}
+    cap = (f"How: the high-low since NSE's open from this page's ~1-min readings, against a "
+           f"normal day at the same time (median over {cal.get('days', '?')} days of Tradebot's "
+           f"1-min archive, {cal.get('first', '?')} to {cal.get('last', '?')}, four indices), in "
+           f"units of the last {adr.get('n') or cal.get('adr_n', 5)} sessions' average daily "
+           f"range (ADR {rd['adr']:.2f}% ≈ {rd['adr_pts']:,.0f} pts).")
+    if o:
+        cap += (f" Out of sample ({o['days']} later days, read near {k}): wider opens did make "
+                f"wider rest-of-days (rank {o['ic_day']:+.2f}), but the typical line covered "
+                f"{o['cover50']:.0%} of days and the 1-in-5 line {o['cover80']:.0%} (should be "
+                "50% / 80%) — read both as floors.")
+    return out, cap
+
+
+def _day_size(st, code: str, rows: list, latest: dict, day: dt.date, strikes: list) -> None:
+    cal = or_calib()
+    if not cal or not rows:
+        return
+    adr = recent_adr(code, day, int(cal.get("adr_n", 5)))
+    if adr is None:
+        fb = (cal.get("adr_fallback") or {}).get(code)
+        if not fb:
+            return
+        adr = dict(adr=float(fb), n=0, last=None)
+    rd = open_range_read(code, rows, cal, adr)
+    if rd is None:
+        st.caption("🌡 Day size: from 09:20 — the opening range against a normal day at the "
+                   "same time.")
+        return
+    writing = None
+    try:
+        ce, pe = row_sides(latest)
+        u = rd["u"]
+        near = [k for k in set(ce) & set(pe) if abs(k / u - 1) <= 0.015]
+        if near:
+            writing = (sum((ce[k] or {}).get("doi") or 0 for k in near),
+                       sum((pe[k] or {}).get("doi") or 0 for k in near))
+    except Exception:                                        # noqa: BLE001
+        writing = None
+    pc = prev_close(code, day)
+    gap = (rd["o"] / pc - 1) * 100 if pc else None
+    then = None
+    if rd["hm"] >= "15:25":
+        upto = [r for r in rows if str(r.get("t", ""))[11:19] <= "09:45:59"]
+        r0 = open_range_read(code, upto, cal, adr) if upto else None
+        if r0 and r0.get("q50") is not None:
+            aft = [float(r["u"]) for r in rows if r.get("u") and
+                   str(r.get("t", ""))[:10] == day.isoformat() and
+                   r0["t"].strftime("%H:%M:%S") <= str(r["t"])[11:19] <= "15:30:00"]
+            if aft:
+                then = dict(hm=r0["hm"], ratio=r0["ratio"], q50=r0["q50"], q80=r0["q80"],
+                            act=max(aft) - min(aft))
+    lines, cap = day_size_lines(code, rd, cal, adr,
+                                str(latest.get("e", ""))[:10] == day.isoformat(),
+                                writing, gap, then)
+    with st.container(border=True):
+        st.markdown("\n\n".join(lines))
+        st.caption(cap)
 
 
 def _rec_where(r: dict, today: dt.date) -> str:
@@ -3493,17 +3802,41 @@ def _expiry_twin(st, where, ctx: dict | None) -> None:
 
 
 def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap: dict,
-                  center, clicked: bool, fut_rows: list | None = None) -> None:
+                  center, clicked: bool, fut_rows: list | None = None,
+                  fixed: bool = True) -> None:
     """The strikes of one bucket, one by one: today's state per call and put, the state block
     by block through the session, each strike's call vs put OI change, and the bucket's
     bullish-minus-bearish contracts per block."""
     import altair as alt
-    ks = sorted(k for k, b in bmap.items() if b == pick)
+    lvls = (list(df["u"]) if df is not None and "u" in getattr(df, "columns", ()) else []) \
+        + [latest.get("u")]
+    # Live ATM re-centres the ladder on the index every refresh, so the index is always in
+    # Best and the day's range says nothing about this ladder: fixed (09:15) ladders only
+    ks, added = drill_strikes(bmap, pick, lvls if fixed else [])
     if not ks:
         return
+    base_n = len(ks) - len(added)
+    if added:
+        # the titles below name what is shown: 'Best + 3 toward the index'
+        pick = f"{pick} + {len(added)} toward the index"
     with st.container(border=True):
         st.markdown(f"#### 🔎 {pick} — {len(ks)} strikes, one by one"
                     + ("" if clicked else " · :gray[click a row in the table to open Better or Good]"))
+        if added:
+            dn = [k for k in added if k < min(k2 for k2 in ks if k2 not in added)]
+            up = [k for k in added if k not in dn]
+            where = " and ".join(
+                f"{'below' if side is dn else 'above'} ({_ranges(side, None).rsplit(' (', 1)[0]})"
+                for side in (dn, up) if side)
+            st.info(f"Today's range ({np.nanmin(pd.to_numeric(pd.Series(lvls), errors='coerce')):,.0f}–"
+                    f"{np.nanmax(pd.to_numeric(pd.Series(lvls), errors='coerce')):,.0f}) took the "
+                    f"index to within {DRILL_CUSHION} strikes of the Best edge, so "
+                    f"{len(added)} ladder strike{'s' if len(added) > 1 else ''} "
+                    f"{'are' if len(added) > 1 else 'is'} added {where}: the {base_n} Best "
+                    f"strikes plus these, always {DRILL_CUSHION} strikes beyond the one nearest "
+                    "the day's low / high. Buckets "
+                    "themselves stay fixed at the open (the table above and the PCR lines do "
+                    "not change); added strikes stay for the rest of the session.")
         c1, c2 = st.columns([1, 1])
         by = c1.segmented_control(
             "Judge by", list(DRILL_BY), default="premium", key=f"if_dby_{code}",
@@ -3617,9 +3950,17 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         al = unusual_blocks(stt_all, mins)
         flagged = set(zip(al["K"], al["side"], al["block"])) if not al.empty else set()
         stt["word"] = stt["state"].map(PLAIN_STATE).fillna("")
-        stt["strike"] = [f"{k:,.0f}" + (" ★" if k == center else "") for k in stt["K"]]
+        # ◀ on the strike nearest the index in EVERY view (grids, day totals, panels, table),
+        # so with strikes added toward the index the eye finds the money in each one (user,
+        # 23 Nov 2026); one label function, so the grid rows and their sort order never drift
+        _, tags = price_note(code, latest, ks, _view_now(st),
+                             bool(st.session_state.get("if_view_now"))
+                             if hasattr(st, "session_state") else False)
+        near_k = next(iter(tags), None)
+        klab = lambda k: f"{k:,.0f}" + (" ★" if k == center else "") + (" ◀" if k == near_k else "")  # noqa: E731
+        stt["strike"] = [klab(k) for k in stt["K"]]
         # lowest strike on top, like the line panels (user, 13 Nov 2026)
-        order = [f"{k:,.0f}" + (" ★" if k == center else "") for k in sorted(ks)]
+        order = [klab(k) for k in sorted(ks)]
         stt["panel"] = stt["side"].map({"CE": "CALLS", "PE": "PUTS"})
         span = "1 hr" if mins == 60 else f"{mins} min"
 
@@ -3654,7 +3995,7 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         st.markdown(f"**Who did what, block by block** — {pick}, {span} blocks from 09:15")
         x_enc = alt.X("blk:O", title=None, sort=blocks, scale=alt.Scale(domain=blocks),
                       axis=alt.Axis(labelAngle=0, labelFontSize=9, labelOverlap=True))
-        Y_W = 70                                       # same label gutter on all three charts
+        Y_W = 86          # same label gutter on all charts; fits "25,900 ★ ◀" (23 Nov 2026)
         u = df.groupby("t")["u"].first().dropna()
         ub = u.groupby(block_start(pd.Series(u.index), mins).values).last()
         mv = ub.diff()
@@ -3786,14 +4127,14 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
             f"= 13:15–{(dt.datetime(2000, 1, 1, 13, 15) + dt.timedelta(minutes=mins)):%H:%M}, "
             "the change between the last reading before 13:15 and the last reading in it. "
             "The 09:15 column counts from yesterday's close; the newest column is 'so far'.")
-        _backward_grids(st, df, ks, mins, by, center, order, pick, Y_W)
+        _backward_grids(st, df, ks, mins, by, center, order, pick, Y_W, klab)
 
         # 2) the day added up, per strike
         with st.expander(f"Day total per strike — who did what, added up ({pick})"):
             # 1) THE DAY IN ONE PICTURE: per strike and side, today's contracts split by who did it
             flow = day_flow(stt)
             if not flow.empty:
-                flow["strike"] = [f"{k:,.0f}" + (" ★" if k == center else "") for k in flow["K"]]
+                flow["strike"] = [klab(k) for k in flow["K"]]
                 flow["panel"] = flow["side"].map({"CE": "CALLS", "PE": "PUTS"})
                 net = (flow.groupby(["panel", "strike"])
                        .agg(total=("v", "sum"), net=("signed", "sum")).reset_index())
@@ -4136,7 +4477,7 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
 
 def _bucket_section(st, code: str, latest: dict, first: dict | None, df: pd.DataFrame,
                     strikes: list, center, lot: int | None, move_pct=None,
-                    fut_rows: list | None = None) -> dict:
+                    fut_rows: list | None = None, fixed: bool = True) -> dict:
     """Best / Better / Good: table + PCR through the session + calls vs puts per bucket."""
     import altair as alt
     bmap = bucket_map(strikes, center)
@@ -4187,7 +4528,7 @@ def _bucket_section(st, code: str, latest: dict, first: dict | None, df: pd.Data
     except Exception:                                        # noqa: BLE001 - no selection API
         sel = []
     pick = str(bt["Bucket"].iloc[sel[0]]) if sel and sel[0] < len(bt) else "Best"
-    _bucket_drill(st, code, pick, latest, df, bmap, center, bool(sel), fut_rows)
+    _bucket_drill(st, code, pick, latest, df, bmap, center, bool(sel), fut_rows, fixed)
 
     b1, b2 = st.columns([2, 1])
     bbase = b1.segmented_control(
@@ -4853,6 +5194,17 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
     st.markdown(
         f"Largest OI in the window: calls **{_fmt_n(h['ce_oi'])}**, puts **{_fmt_n(h['pe_oi'])}**"
         f" · most added today: calls **{_fmt_n(h['ce_add'])}**, puts **{_fmt_n(h['pe_add'])}**")
+    try:
+        _day_size(st, code, rows, latest, day, strikes)
+    except Exception as exc:                                 # noqa: BLE001 - never block the page
+        st.caption(f"🌡 Day size not shown: {type(exc).__name__}: {exc}")
+    try:
+        from . import index_alerts
+        index_alerts.render_strip(
+            st, code, day, latest, live and day == _now().date(),
+            bool(st.session_state.get("if_view_now")) if hasattr(st, "session_state") else False)
+    except Exception as exc:                                 # noqa: BLE001 - never block the page
+        st.caption(f"🔔 Alerts not shown: {type(exc).__name__}: {exc}")
 
     if latest.get("t", "")[11:16] > "15:30":
         st.caption("🕞 **After the bell.** The index value is NSE's official close (built from "
@@ -4903,7 +5255,7 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
 
     df = frame(rows)
     _bucket_section(st, code, latest, first, df, strikes, center, lot, h.get("move_pct"),
-                    fut_rows)
+                    fut_rows, fixed)
     st.subheader(f"Calls vs puts in these {len(strikes)} strikes through the session")
     base = st.segmented_control(
         "Count from", ["since yesterday's close", "since this morning's first reading"],
