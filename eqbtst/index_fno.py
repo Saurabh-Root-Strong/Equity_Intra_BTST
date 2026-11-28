@@ -3771,6 +3771,360 @@ def _fut_strip(st, code: str, fut_rows: list, mins: int, x_enc, blocks: list, n:
         "view.")
 
 
+# ── futures OI through the day: the line, coloured by who did what ──────────────────────
+FUT_PATH_COLORS = {"Long build-up": "#22b864", "Short covering": "#8fdcae",
+                   "Short build-up": "#e04848", "Long unwinding": "#f29a8c",
+                   "Roll": "#5b8def", "Quiet": "#8a93a3", "Unclear": "#8a93a3",
+                   "gap in the log": "#4a505a"}
+FUT_PATH_LABELS = 3       # biggest moves labelled per contract, at least 2 blocks apart
+FUT_THIN_OI = 2_000       # a contract under this many contracts is too thin to read
+FUT_CLOSE_SEEN = dt.time(15, 25)   # the view reaches the close: official OI may be shown
+_FUT_OFF: dict = {}       # (code, day) -> ({expiry: (oi_shares, chg_shares)}, fetched_at)
+_FUT_TRACK: dict = {}     # (code, day) -> [(rank, live_day, official_day)] for finished days
+
+
+def _kc(v) -> str:
+    """+12k / −1.2L / +340 for contract counts on a label."""
+    a = abs(v)
+    s = (f"{v / 1e5:+.1f}L" if a >= 1e5 else f"{v / 1e3:+.0f}k" if a >= 1e3 else f"{v:+.0f}")
+    return s.replace("-", "−")
+
+
+def fut_path(fb: pd.DataFrame, expiry: str, mins: int) -> pd.DataFrame:
+    """One futures contract's blocks as line segments. level = live OI change since
+    yesterday's close at the block's last reading (block changes sum to it); each segment
+    runs from the previous block's level to this one's and carries this block's state. A
+    jump over a hole in the log is its own kind; up to FUT_PATH_LABELS of the biggest
+    signal blocks get a 'LB +12k' label, at least 2 blocks apart."""
+    g = fb[fb["expiry"] == expiry].sort_values("block").copy()
+    if g.empty:
+        return g
+    g["t"] = pd.to_datetime(g["block"])
+    g["d_oi"] = pd.to_numeric(g["d_oi"], errors="coerce").fillna(0.0)
+    g["level"] = g["d_oi"].cumsum()
+    g["t0"] = g["t"].shift().fillna(g["t"] - pd.Timedelta(minutes=mins))
+    g["y0"] = g["level"].shift().fillna(0.0)
+    gap = (g["t"] - g["t0"]) > pd.Timedelta(minutes=mins)
+    g["kind"] = np.where(gap, "gap in the log", g["state"])
+    g["lab"] = ""
+    sig = g[g["kind"].isin(["Long build-up", "Short build-up", "Short covering",
+                            "Long unwinding"])]
+    if len(sig):
+        top = sig["d_oi"].abs().max()
+        picked = []
+        for ix, r in sig.assign(a=sig["d_oi"].abs()).sort_values("a", ascending=False).iterrows():
+            if len(picked) == FUT_PATH_LABELS or r["a"] < 0.25 * top:
+                break
+            if all(abs((r["t"] - q).total_seconds()) > 2 * mins * 60 for q in picked):
+                picked.append(r["t"])
+                g.at[ix, "lab"] = f"{FUT_STATE_SHORT[r['state']]} {_kc(r['d_oi'])}"
+    g["up"] = g["d_oi"] >= 0
+    return g
+
+
+def fut_official(code: str, day: dt.date) -> dict:
+    """{expiry iso: (open_interest, chg_in_oi)} for index futures from the evening bhavcopy,
+    in SHARES; {} until it is ingested. A found day is kept; a miss is asked again after
+    30 minutes (today's file lands in the evening)."""
+    key = (code, day)
+    hit = _FUT_OFF.get(key)
+    if hit and (hit[0] or time.time() - hit[1] < 1800):
+        return hit[0]
+    out = {}
+    try:
+        from . import data
+        with data._connect() as c:
+            d = c.execute("""select expiry_date e, open_interest oi, chg_in_oi doi
+                             from fno_bhavcopy where trade_date = ? and symbol = ?
+                             and instrument = 'FUTIDX'""", [day, code]).df()
+        for _, r in d.iterrows():
+            if pd.notna(r["oi"]):
+                out[pd.Timestamp(r["e"]).date().isoformat()] = (
+                    float(r["oi"]), float(r["doi"]) if pd.notna(r["doi"]) else np.nan)
+    except Exception:                                        # noqa: BLE001 - no DB = no marker
+        out = {}
+    _FUT_OFF[key] = (out, time.time())
+    return out
+
+
+def fut_lot(rows: list, off: dict, code: str) -> tuple:
+    """(lot, proven). Yesterday's close OI is known both ways: live (OI − change, contracts,
+    at the first reading) and official (OI − change, shares). Their ratio is the lot; every
+    contract with ≥ 100 contracts must give the same whole number, else the fallback."""
+    first = {}
+    for r in rows:
+        for e, v in (r.get("F") or {}).items():
+            if e not in first and v and len(v) >= 4 and v[2] is not None:
+                first[e] = (v[2], v[3] or 0.0)
+    lots = set()
+    for e, (oi, doi) in first.items():
+        prev_live = oi - doi
+        if e in off and prev_live >= 100 and pd.notna(off[e][1]):
+            x = (off[e][0] - off[e][1]) / prev_live
+            if abs(x - round(x)) > 0.003 * x:
+                return LOT_FALLBACK.get(code), False
+            lots.add(round(x))
+    if len(lots) == 1:
+        return lots.pop(), True
+    return LOT_FALLBACK.get(code), False
+
+
+def _fut_day_pairs(code: str, day: dt.date) -> list:
+    """[(rank, live_day, official_day)] in contracts, rank 0 = nearest expiry. Finished
+    days only (cached); [] when either side is missing."""
+    key = (code, day)
+    if key in _FUT_TRACK:
+        return _FUT_TRACK[key]
+    rows = fut_log(code, day)
+    off = fut_official(code, day) if rows else {}
+    out = []
+    if rows and off:
+        lot, _ = fut_lot(rows, off, code)
+        fb = fut_blocks(rows, 15, day)
+        for rank, e in enumerate(sorted(fb["expiry"].unique())[:2]):
+            if e in off and lot and pd.notna(off[e][1]):
+                out.append((rank, float(fb.loc[fb["expiry"] == e, "d_oi"].sum()),
+                            off[e][1] / lot))
+    if out or (dt.date.today() - day).days > 5:      # a recent miss may be a late bhavcopy
+        _FUT_TRACK[key] = out
+    return out
+
+
+def fut_track(code: str, before: dt.date, n: int = 20) -> dict:
+    """How the live day change has ended against the official one, per rank, over the last
+    `n` logged sessions before `before` (point-in-time: never the day on screen).
+    {rank: {n, agree, gap_med, live_med}}; gap = official − live."""
+    acc: dict = {}
+    days = [d for d in logged_days(code) if d < before][:n]
+    for d in days:
+        for rank, lv, of in _fut_day_pairs(code, d):
+            acc.setdefault(rank, []).append((lv, of))
+    out = {}
+    for rank, pr in acc.items():
+        a = np.array(pr, dtype=float)
+        out[rank] = dict(n=len(a), agree=int((np.sign(a[:, 0]) == np.sign(a[:, 1])).sum()),
+                         gap_med=float(np.median(a[:, 1] - a[:, 0])),
+                         live_med=float(np.median(np.abs(a[:, 0]))))
+    return out
+
+
+FUT_Y_W = 52              # both panels' y-axis width, so their clocks line up
+FUT_PX_H = 150            # price panel height (70 squashed a 1.5% day into a flat line)
+
+
+def _fut_price_panel(g: pd.DataFrame, xs, x_axis, prev_px, tip):
+    """The futures price under the OI line, on the same clock and y-axis width. Each block's
+    piece wears the OI line's colour, so 'price up + OI up = long build-up' reads straight
+    down the page. Scale fitted to the session's own range (the first block starts at its
+    own price, so an opening gap does not flatten the day); yesterday's close as a dashed
+    line only when it sits near that range; high / low / last printed on their points."""
+    import altair as alt
+    p = g.copy()
+    p["px0"] = p["px"].shift().fillna(p["px"].iloc[0])
+    lo, hi = float(p["px"].min()), float(p["px"].max())
+    rng = max(hi - lo, hi * 0.0005)                      # a flat day still gets some room
+    d_lo, d_hi = lo - rng * 0.12, hi + rng * 0.22         # headroom for the tags
+    show_prev = prev_px is not None and d_lo - rng * 0.5 <= prev_px <= d_hi + rng * 0.5
+    if show_prev:
+        d_lo, d_hi = min(d_lo, prev_px - rng * 0.05), max(d_hi, prev_px + rng * 0.05)
+    ysc = alt.Scale(domain=[d_lo, d_hi], nice=False, zero=False)
+    y_ax = alt.Axis(format=",.0f", labelFontSize=10, tickCount=4, minExtent=FUT_Y_W,
+                    maxExtent=FUT_Y_W, grid=True, gridOpacity=0.12)
+    x = alt.X("t:T", title=None, axis=x_axis, scale=xs)
+    i_hi, i_lo, i_last = p["px"].idxmax(), p["px"].idxmin(), p.index[-1]
+    p["tag"] = ""
+    p.loc[i_lo, "tag"] = f"low {p.loc[i_lo, 'px']:,.0f}"
+    p.loc[i_hi, "tag"] = f"high {p.loc[i_hi, 'px']:,.0f}"
+    if i_last not in (i_hi, i_lo):
+        p.loc[i_last, "tag"] = f"{p.loc[i_last, 'px']:,.0f}"
+    p["tag_up"] = p.index != i_lo
+    halo = alt.Chart().mark_rule(strokeWidth=6, color="#0e1117", opacity=0.8).encode(
+        x=alt.X("t0:T", title=None, axis=x_axis, scale=xs), x2="t:T",
+        y=alt.Y("px0:Q", title=None, scale=ysc, axis=y_ax), y2="px:Q")
+    seg = alt.Chart().mark_rule(strokeWidth=2.5, strokeCap="round").encode(
+        x=alt.X("t0:T", title=None, axis=x_axis, scale=xs), x2="t:T",
+        y=alt.Y("px0:Q", title=None, scale=ysc, axis=y_ax), y2="px:Q", tooltip=tip,
+        color=alt.Color("kind:N", legend=None,
+                        scale=alt.Scale(domain=list(FUT_PATH_COLORS),
+                                        range=list(FUT_PATH_COLORS.values()))),
+        strokeDash=alt.condition("datum.kind == 'gap in the log'", alt.value([4, 4]),
+                                 alt.value([1, 0])))
+    pts = (alt.Chart().transform_filter("datum.tag != ''")
+           .mark_circle(size=45, color="#ffd54f", stroke="#0e1117", strokeWidth=1)
+           .encode(x=x, y=alt.Y("px:Q", scale=ysc, axis=y_ax), tooltip=tip))
+    t_up = (alt.Chart().transform_filter("datum.tag != '' && datum.tag_up")
+            .mark_text(dy=-10, fontSize=11, fontWeight="bold", color="#ffd54f")
+            .encode(x=x, y=alt.Y("px:Q", scale=ysc, axis=y_ax), text="tag:N"))
+    t_dn = (alt.Chart().transform_filter("datum.tag != '' && !datum.tag_up")
+            .mark_text(dy=12, fontSize=11, fontWeight="bold", color="#ffd54f")
+            .encode(x=x, y=alt.Y("px:Q", scale=ysc, axis=y_ax), text="tag:N"))
+    layers = [halo, seg, pts, t_up, t_dn]
+    if show_prev:
+        pv = pd.DataFrame([dict(t=p["t"].iloc[0], px=prev_px,
+                                tag=f"prev close {prev_px:,.0f}")])
+        layers.insert(0, alt.Chart(pv).mark_rule(color="#8a93a3", strokeDash=[3, 3])
+                      .encode(y=alt.Y("px:Q", scale=ysc, axis=y_ax)))
+        layers.insert(1, alt.Chart(pv).mark_text(align="left", dx=2, dy=-6, fontSize=10,
+                                                 color="#8a93a3")
+                      .encode(x=x, y=alt.Y("px:Q", scale=ysc, axis=y_ax), text="tag:N"))
+    return alt.layer(*layers, data=p).properties(height=FUT_PX_H)
+
+
+def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date) -> None:
+    """INDEX FUTURES — OI through the day, one panel per contract (the two nearest): the
+    live OI change since yesterday as a line, each block's piece coloured by long build-up /
+    short build-up / short covering / long unwinding, the futures price under it, the
+    official close (once the bhavcopy is in and the view reaches the close) as a marker,
+    and how the live line has ended against the official one on earlier sessions."""
+    import altair as alt
+    if not fut_rows:
+        return
+    fb = fut_blocks(fut_rows, mins, day)
+    if fb.empty:
+        return
+    exps = sorted(fb["expiry"].unique())[:2]
+    last_t = max(pd.Timestamp(r["t"]) for r in fut_rows if r.get("t"))
+    at_close = last_t.time() >= FUT_CLOSE_SEEN
+    off = fut_official(code, day) if at_close else {}
+    lot, proven = fut_lot(fut_rows, off, code) if off else (None, False)
+    track = fut_track(code, day)
+    lo = pd.Timestamp(dt.datetime.combine(day, dt.time(9, 15))) - pd.Timedelta(minutes=mins)
+    hi = max(pd.to_datetime(fb["block"]).max(), lo + pd.Timedelta(hours=1))
+    dom = [alt.DateTime(year=x.year, month=x.month, date=x.day, hours=x.hour,
+                        minutes=x.minute) for x in (lo, hi)]
+    x_axis = alt.Axis(format="%H:%M", labelFontSize=10, labelAngle=0, labelColor="#c9ced6",
+                      grid=True, gridOpacity=0.12, tickSize=4,
+                      values=_clock_ticks(pd.to_datetime(fb["block"]), mins, 8) or alt.Undefined)
+    xs = alt.Scale(domain=dom)
+    cols = st.columns(len(exps))
+    for i, (e, col) in enumerate(zip(exps, cols)):
+        g = fut_path(fb, e, mins)
+        if g.empty:
+            continue
+        ed = dt.date.fromisoformat(e)
+        g["span"] = block_span(g["t"], mins, g["t"].min(), running_b).values
+        g["effect"] = np.where(g["lean"] > 0, "helps the index UP",
+                               np.where(g["lean"] < 0, "pushes the index DOWN", "—"))
+        last = g.iloc[-1]
+        oi_prev = last["oi"] - last["level"]
+        pct = last["level"] / oi_prev * 100 if oi_prev else np.nan
+        prev_px = next((v[1] for r in fut_rows for k, v in (r.get("F") or {}).items()
+                        if k == e and v and len(v) > 1 and v[1]), None)
+        px_pct = (last["px"] / prev_px - 1) * 100 if prev_px else np.nan
+        word = fut_word(px_pct if pd.notna(px_pct) else None, last["level"] or None)
+        thin = last["oi"] < FUT_THIN_OI or (g["state"].isin(["Quiet", "Unclear"]).mean() >= 0.9)
+        of_day = (off[e][1] / lot if off and e in off and lot and pd.notna(off[e][1])
+                  else None)
+        with col:
+            head = (f"**{ed:%d %b} futures**" + (" · :orange[expires today]" if ed == day else "")
+                    + f" · OI {last['level']:+,.0f} since yesterday"
+                    + (f" ({pct:+.1f}%)" if pd.notna(pct) else "")
+                    + (f" · price {px_pct:+.2f}%" if pd.notna(px_pct) else "")
+                    + (f" · live reads **{word}**" if word else ""))
+            st.markdown(head)
+            tip = [alt.Tooltip("span:N", title="block"), alt.Tooltip("state:N", title="state"),
+                   alt.Tooltip("effect:N", title="for the index"),
+                   alt.Tooltip("d_oi:Q", title="OI change in block (live)", format="+,.0f"),
+                   alt.Tooltip("level:Q", title="OI change since yesterday", format="+,.0f"),
+                   alt.Tooltip("oi:Q", title="OI at block end", format=",.0f"),
+                   alt.Tooltip("px:Q", title="futures price", format=",.1f"),
+                   alt.Tooltip("d_px:Q", title="price change in block", format="+,.1f"),
+                   alt.Tooltip("vol:Q", title="volume in block", format=",.0f")]
+            x = alt.X("t:T", title=None, axis=x_axis, scale=xs)
+            ysc = alt.Scale(zero=False, nice=True, padding=22)
+            y_ax = alt.Axis(format="~s", labelFontSize=10, minExtent=FUT_Y_W, maxExtent=FUT_Y_W)
+            y = alt.Y("level:Q", title=None, scale=ysc, axis=y_ax)
+            seg = alt.Chart().mark_rule(strokeWidth=3, strokeCap="round").encode(
+                x=alt.X("t0:T", title=None, axis=x_axis, scale=xs), x2="t:T",
+                y=alt.Y("y0:Q", title=None, scale=ysc, axis=y_ax), y2="level:Q", tooltip=tip,
+                color=alt.Color("kind:N", title=None,
+                                scale=alt.Scale(domain=list(FUT_PATH_COLORS),
+                                                range=list(FUT_PATH_COLORS.values())),
+                                legend=None),
+                strokeDash=alt.condition("datum.kind == 'gap in the log'", alt.value([4, 4]),
+                                         alt.value([1, 0])))
+            dots = (alt.Chart().transform_filter("datum.lab != ''")
+                    .mark_circle(size=70, color="#f2f4f7", stroke="#0e1117", strokeWidth=1.5)
+                    .encode(x=x, y=y, tooltip=tip))
+            lab_up = (alt.Chart().transform_filter("datum.lab != '' && datum.up")
+                      .mark_text(dy=-15, fontSize=11, fontWeight="bold", color="#f2f4f7")
+                      .encode(x=x, y=y, text="lab:N"))
+            lab_dn = (alt.Chart().transform_filter("datum.lab != '' && !datum.up")
+                      .mark_text(dy=17, fontSize=11, fontWeight="bold", color="#f2f4f7")
+                      .encode(x=x, y=y, text="lab:N"))
+            zero = alt.Chart().mark_rule(color="#555", strokeDash=[3, 3]).encode(
+                y=alt.datum(0))
+            layers = [zero, seg, dots, lab_up, lab_dn]
+            if of_day is not None:
+                # where NSE's official count put the day: same x as the last block
+                om = pd.DataFrame([dict(t=last["t"], level=of_day,
+                                        lab=f"official {_kc(of_day)}")])
+                layers += [alt.Chart(om).mark_point(shape="diamond", size=120, filled=False,
+                                                    color="#ffd54f", strokeWidth=2)
+                           .encode(x=x, y=y, tooltip=[alt.Tooltip("level:Q",
+                                                                  title="official day change",
+                                                                  format="+,.0f")]),
+                           alt.Chart(om).mark_text(dx=-8, dy=-12, align="right", fontSize=11,
+                                                   fontWeight="bold", color="#ffd54f")
+                           .encode(x=x, y=y, text="lab:N")]
+            st.altair_chart(alt.layer(*layers, data=g).properties(height=210),
+                            width="stretch")
+            st.altair_chart(_fut_price_panel(g, xs, x_axis, prev_px, tip), width="stretch")
+            notes = []
+            if of_day is not None:
+                notes.append(f"Official close (bhavcopy): **{of_day:+,.0f}** vs live "
+                             f"{last['level']:+,.0f}"
+                             + ("" if proven else f" (lot {lot} assumed)")
+                             + (" — :red[opposite sign: the live line's story was wrong today]"
+                                if np.sign(of_day) != np.sign(last["level"])
+                                and abs(of_day) >= max(FUT_BLOCK_MIN, FUT_BLOCK_FLOOR * last["oi"])
+                                else ""))
+            elif at_close and day < dt.date.today():
+                notes.append("No official close in the bhavcopy for this day.")
+            elif at_close:
+                notes.append("The official close arrives with the evening bhavcopy.")
+            tr = track.get(i)
+            if tr and tr["n"] >= 3:
+                notes.append(
+                    f"{'Nearest' if i == 0 else 'Next'} contract, last {tr['n']} logged "
+                    f"sessions: the live day change ended on the official side "
+                    f"{tr['agree']} of {tr['n']}; official minus live, median "
+                    f"{tr['gap_med']:+,.0f} (typical live day change {tr['live_med']:,.0f}).")
+            if i == 0 and ed != day and len(exps) > 1 and \
+                    (sessions_left(day, ed) or 99) <= FUT_ROLL_SESSIONS:
+                notes.append(":orange[Roll week: positions moving to the next month show up "
+                             "there live, but the nearest contract's live OI has missed most "
+                             "of them leaving (19 Nov: live +9,870, official −29,203).]")
+            if ed == day:
+                notes.append("Expires today: OI falls as positions close or settle — "
+                             "unwinding/covering here is the calendar, not a view. Read the "
+                             "next contract.")
+            if thin:
+                notes.append("Thin contract — most blocks quiet; little to read.")
+            if notes:
+                st.caption(" ".join(notes))
+    st.caption(
+        "The line = the contract's **live OI change since yesterday's close** at the end of "
+        "each block; the panel under it = the futures price on the same clock, each block in the "
+        "same colour, with the day's high / low / last and yesterday's close (dashed, when it "
+        "is near the day's range). Each piece of the line is one block, coloured by price × "
+        "OI in that block: **long build-up** (price ↑ OI ↑, dark "
+        "green) · **short covering** (price ↑ OI ↓, light green) · **short build-up** (price ↓ "
+        "OI ↑, dark red) · **long unwinding** (price ↓ OI ↓, light red) · **roll** (blue: near "
+        "month out, next month in, last 5 sessions) · grey = quiet or price flat · dashed = "
+        "hole in the log. Labels = the three biggest blocks (LB/SB/SC/LU + contracts). A rising "
+        "line is not bullish by itself: dark red rising = shorts being added. "
+        "**Trust**: the NEXT month's live OI has ended within about 1–2% of NSE's official "
+        "count; the busy NEAREST contract's has not — on every logged session 9–26 Nov, Nifty "
+        "and Bank Nifty's official day change came in LOWER than the live one (Nifty by "
+        "2,000–39,000 contracts; 19 Nov: live +9,870, official −29,203), most likely "
+        "positions opened and closed within the day that the official count nets out. The "
+        "line on the left is the one to doubt. So read the nearest "
+        "contract's line for its SHAPE (when OI rushed in or out, with which price move), "
+        "not its level; the 🔶 diamond shows where the official count landed once the evening "
+        "bhavcopy is in. Price and premium do not depend on the OI estimate.")
+
+
 def _expiry_ctx(st) -> dict | None:
     """What render_page left for the second expiry box (choices, labels, the top box's key)."""
     try:
@@ -4089,6 +4443,14 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                        running_b, dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
         except Exception as exc:                             # noqa: BLE001 - never block the grids
             st.caption(f"Futures row not shown: {type(exc).__name__}: {exc}")
+        if fut_rows:
+            with st.expander("📈 Index futures — OI through the day (build-up · covering · "
+                             "unwinding)", expanded=True):
+                try:
+                    _fut_chart(st, code, fut_rows, mins, running_b,
+                               dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
+                except Exception as exc:                     # noqa: BLE001 - never block the grids
+                    st.caption(f"Futures chart not shown: {type(exc).__name__}: {exc}")
         ectx = _expiry_ctx(st)
         for side, title in (("CE", "CALLS"), ("PE", "PUTS")):
             d = stt[stt["side"] == side]

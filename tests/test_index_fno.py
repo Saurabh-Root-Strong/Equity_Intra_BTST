@@ -1648,3 +1648,85 @@ def test_day_size_lines_words_follow_threshold_and_flags():
     assert "a wild day so far" in t3 and "Rest of the day" not in t3
     stale = dict(adr, last=dt.date(2026, 11, 10))
     assert "may be stale" in "\n".join(f.day_size_lines("NIFTY", rd, OR_CAL, stale, False)[0])
+
+
+# ── futures OI chart ─────────────────────────────────────────────────────────────────────
+def _frows(path, e="2026-12-29", prev_oi=100_000.0, prev_px=25_000.0, start="2026-11-27 09:16"):
+    """fut log rows: path = [(minutes after start, ltp, oi)]; doi counts from prev_oi."""
+    t0 = pd.Timestamp(start)
+    return [dict(t=(t0 + pd.Timedelta(minutes=m)).isoformat(), s=ltp - 50,
+                 F={e: [ltp, prev_px, oi, oi - prev_oi, 1_000.0 * (i + 1)]})
+            for i, (m, ltp, oi) in enumerate(path)]
+
+
+def test_fut_path_levels_sum_to_the_day_and_label_the_big_blocks():
+    rows = _frows([(0, 25_010, 100_200), (16, 25_060, 103_200), (31, 25_000, 101_000),
+                   (46, 24_950, 104_500), (61, 24_952, 104_520)])
+    fb = f.fut_blocks(rows, 15, dt.date(2026, 11, 27))
+    g = f.fut_path(fb, "2026-12-29", 15)
+    assert g["level"].iloc[-1] == pytest.approx(4_520)            # = OI change since yesterday
+    assert list(g["kind"][:4]) == ["Long build-up", "Long build-up", "Long unwinding",
+                                   "Short build-up"]
+    labs = set(g.loc[g["lab"] != "", "lab"])
+    assert "SB +4k" in labs and labs <= {"SB +4k", "LB +3k", "LU −2k"}
+    assert g["y0"].iloc[0] == 0 and (g["y0"].iloc[1:].values == g["level"].iloc[:-1].values).all()
+
+
+def test_fut_path_marks_a_hole_in_the_log():
+    rows = _frows([(0, 25_010, 100_200), (16, 25_060, 101_200), (76, 25_100, 102_400)])
+    g = f.fut_path(f.fut_blocks(rows, 15, dt.date(2026, 11, 27)), "2026-12-29", 15)
+    assert g["kind"].iloc[-1] == "gap in the log"
+
+
+def test_fut_lot_is_proven_from_yesterdays_close_or_falls_back():
+    rows = _frows([(0, 25_010, 100_200)])
+    # yesterday's close: live 100,000 contracts, official 6,500,000 shares -> lot 65
+    assert f.fut_lot(rows, {"2026-12-29": (6_513_000.0, 13_000.0)}, "NIFTY") == (65, True)
+    assert f.fut_lot(rows, {"2026-12-29": (6_513_000.0, 13_000.0 + 250_000)}, "NIFTY") == \
+        (f.LOT_FALLBACK["NIFTY"], False)
+    assert f.fut_lot(rows, {}, "NIFTY") == (f.LOT_FALLBACK["NIFTY"], False)
+
+
+def test_fut_track_is_point_in_time_and_counts_sign_agreement(monkeypatch):
+    days = [dt.date(2026, 11, d) for d in (27, 26, 25, 24)]
+    monkeypatch.setattr(f, "logged_days", lambda code: days)
+    pairs = {days[1]: [(0, 9_870.0, -29_203.0), (1, 100.0, 120.0)],
+             days[2]: [(0, 500.0, 300.0)], days[3]: [(0, -200.0, -900.0)],
+             days[0]: [(0, 1e9, -1e9)]}
+    monkeypatch.setattr(f, "_fut_day_pairs", lambda code, d: pairs.get(d, []))
+    tr = f.fut_track("NIFTY", days[0])                 # 27 Nov itself is never used
+    assert tr[0]["n"] == 3 and tr[0]["agree"] == 2
+    assert tr[0]["gap_med"] == pytest.approx(-700.0)
+    assert tr[1]["n"] == 1
+
+
+def test_fut_chart_hides_the_official_close_until_the_view_reaches_it(monkeypatch):
+    class S:
+        def __init__(self):
+            self.text = []
+
+        def markdown(self, s, **k):
+            self.text.append(s)
+
+        caption = markdown
+
+        def altair_chart(self, ch, **k):
+            ch.to_dict()
+
+        def columns(self, n, **k):
+            import contextlib
+            return [contextlib.nullcontext() for _ in range(n)]
+
+    monkeypatch.setattr(f, "fut_track", lambda code, day: {})
+    monkeypatch.setattr(f, "fut_official",
+                        lambda code, day: {"2026-12-29": (6_200_000.0, -300_000.0)})
+    day = dt.date(2026, 11, 27)
+    morning = _frows([(0, 25_010, 100_200), (16, 25_060, 103_200)])
+    s = S()
+    f._fut_chart(s, "NIFTY", morning, 15, None, day)
+    assert not any("Official close" in x for x in s.text)
+    close = _frows([(0, 25_010, 100_200), (16, 25_060, 103_200), (370, 25_080, 104_000)])
+    s = S()
+    f._fut_chart(s, "NIFTY", close, 15, None, day)
+    off = [x for x in s.text if "Official close" in x]
+    assert off and "-4,615" in off[0] and "opposite sign" in off[0]
