@@ -1374,6 +1374,8 @@ def test_fut_blocks_count_from_yesterday_and_sum_to_the_day():
     # roll window (1 session to expiry): near loses OI while next gains -> both 'Roll'
     rows_r = [row("09:16", 25050.0, 100000.0, -100.0, 5000.0, oi2=20000.0, doi2=100.0,
                   d="2026-11-20"),
+              row("09:29", 25050.0, 100000.0, -100.0, 5000.0, oi2=20000.0, doi2=100.0,
+                  d="2026-11-20"),
               row("09:31", 25080.0, 99000.0, -1100.0, 9000.0, oi2=21500.0, doi2=1600.0,
                   d="2026-11-20")]
     fr = f.fut_blocks(rows_r, 15, dt.date(2026, 11, 20))
@@ -1651,40 +1653,202 @@ def test_day_size_lines_words_follow_threshold_and_flags():
 
 
 # ── futures OI chart ─────────────────────────────────────────────────────────────────────
-def _frows(path, e="2026-12-29", prev_oi=100_000.0, prev_px=25_000.0, start="2026-11-27 09:16"):
-    """fut log rows: path = [(minutes after start, ltp, oi)]; doi counts from prev_oi."""
-    t0 = pd.Timestamp(start)
-    return [dict(t=(t0 + pd.Timedelta(minutes=m)).isoformat(), s=ltp - 50,
-                 F={e: [ltp, prev_px, oi, oi - prev_oi, 1_000.0 * (i + 1)]})
-            for i, (m, ltp, oi) in enumerate(path)]
+FD, FE, FE2 = dt.date(2026, 11, 27), "2026-12-29", "2027-01-25"
 
 
-def test_fut_path_levels_sum_to_the_day_and_label_the_big_blocks():
-    rows = _frows([(0, 25_010, 100_200), (16, 25_060, 103_200), (31, 25_000, 101_000),
-                   (46, 24_950, 104_500), (61, 24_952, 104_520)])
-    fb = f.fut_blocks(rows, 15, dt.date(2026, 11, 27))
-    g = f.fut_path(fb, "2026-12-29", 15)
-    assert g["level"].iloc[-1] == pytest.approx(4_520)            # = OI change since yesterday
-    assert list(g["kind"][:4]) == ["Long build-up", "Long build-up", "Long unwinding",
-                                   "Short build-up"]
+def _r(hm, ltp, oi, e=FE, base=100_000.0, prev=25_000.0, vol=1_000.0, d="2026-11-27"):
+    return {"t": f"{d}T{hm}:00", "s": ltp - 50, "F": {e: [ltp, prev, oi, oi - base, vol]}}
+
+
+def _day(upto="15:29", skip=(), e=FE, base=100_000.0, step=120.0, start="09:16"):
+    """A reading a minute; OI rises `step` a minute from `base`, price rises 1 pt a minute.
+    skip = [(from, to)] holes, inclusive."""
+    out, t = [], pd.Timestamp(f"2026-11-27 {start}")
+    t0 = pd.Timestamp("2026-11-27 09:15")
+    while t.strftime("%H:%M") <= upto:
+        hm, m = t.strftime("%H:%M"), (t - t0) / pd.Timedelta("1min")
+        if not any(x <= hm <= y for x, y in skip):
+            out.append(_r(hm, 25_000.0 + m, base + step * m, e, base))
+        t += pd.Timedelta("1min")
+    return out
+
+
+def _path(rows, mins=15, e=FE):
+    return f.fut_path(f.fut_blocks(rows, mins, FD), e, mins)
+
+
+class _Stub:
+    """Just enough Streamlit for _fut_chart; every chart spec is really built."""
+
+    def __init__(self, stamp="latest", pinned=None):
+        self.text, self.specs = [], []
+        self.session_state = {"if_asof_NIFTY": stamp, "if_view_now": pinned}
+
+    def markdown(self, s, **k):
+        self.text.append(s)
+
+    caption = markdown
+
+    def altair_chart(self, ch, **k):
+        self.specs.append(ch.to_dict())
+
+    def columns(self, n, **k):
+        import contextlib
+        return [contextlib.nullcontext() for _ in range(n)]
+
+    @property
+    def all(self):
+        return "\n".join(self.text)
+
+
+@pytest.fixture
+def fut_env(monkeypatch):
+    """bhavcopy + track stubbed; returns a setter for the official day change (contracts)."""
+    monkeypatch.setattr(f, "fut_track", lambda code, day: {})
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: 20)
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 28, 9, 0))
+
+    def put(chg=None, base=100_000.0, lot=65):
+        monkeypatch.setattr(f, "fut_official", lambda code, day: {} if chg is None else {
+            FE: ((base + chg) * lot, chg * lot)})
+    put()
+    return put
+
+
+def _draw_fut(rows, st=None):
+    st = st or _Stub()
+    f._fut_chart(st, "NIFTY", rows, 15, None, FD)
+    return st
+
+
+def test_fut_path_sums_to_the_day_and_labels_the_big_blocks():
+    rows = [_r("09:16", 25_010, 100_100), _r("09:29", 25_010, 100_200),
+            _r("09:31", 25_020, 100_300), _r("09:44", 25_060, 103_200),
+            _r("09:46", 25_050, 103_000), _r("09:59", 25_000, 101_000),
+            _r("10:01", 24_990, 101_100), _r("10:14", 24_950, 104_500)]
+    g = _path(rows)
+    assert g["level"].iloc[-1] == pytest.approx(4_500) == pytest.approx(g["d_oi"].sum())
+    assert list(g["kind"]) == ["Long build-up", "Long build-up", "Long unwinding",
+                               "Short build-up"]
     labs = set(g.loc[g["lab"] != "", "lab"])
     assert "SB +4k" in labs and labs <= {"SB +4k", "LB +3k", "LU −2k"}
-    assert g["y0"].iloc[0] == 0 and (g["y0"].iloc[1:].values == g["level"].iloc[:-1].values).all()
+    assert g["y0"].iloc[0] == 0 and list(g["y0"][1:]) == list(g["level"][:-1])
+    assert list(g["t0"][1:]) == list(g["t"][:-1])
 
 
-def test_fut_path_marks_a_hole_in_the_log():
-    rows = _frows([(0, 25_010, 100_200), (16, 25_060, 101_200), (76, 25_100, 102_400)])
-    g = f.fut_path(f.fut_blocks(rows, 15, dt.date(2026, 11, 27)), "2026-12-29", 15)
-    assert g["kind"].iloc[-1] == "gap in the log"
+# 1 — 'official' means the evening file, never a 15:40 stamp
+def test_after_bell_print_is_not_official_by_its_clock():
+    bell = _r("15:40", 25_300, 102_312)
+    row, status = f.fut_after_bell(bell, {})
+    assert status == "unchecked" and row["F"][FE][3] == 2_312
+    row, status = f.fut_after_bell(bell, {FE: (88_463.0, -11_537.0)})    # 18 Nov 2026
+    assert status == "official" and row["F"][FE][2:4] == [88_463.0, -11_537.0]
+    assert row["F"][FE][0] == 25_300 and bell["F"][FE][3] == 2_312       # input untouched
+    two = dict(bell, F=dict(bell["F"], **{FE2: [25_400, 25_100, 5_000, 10, 1]}))
+    row, status = f.fut_after_bell(two, {FE: (88_463.0, -11_537.0)})
+    assert status == "part" and row["F"][FE2][3] == 10
+    assert f.fut_after_bell(_r("14:00", 25_300, 102_312), {})[1] == "live"
+    # a session row of a past day turns official too once the file ties
+    assert f.fut_after_bell(_r("15:29", 25_300, 102_312), {FE: (1.0, -1.0)})[1] == "official"
 
 
-def test_fut_lot_is_proven_from_yesterdays_close_or_falls_back():
-    rows = _frows([(0, 25_010, 100_200)])
-    # yesterday's close: live 100,000 contracts, official 6,500,000 shares -> lot 65
-    assert f.fut_lot(rows, {"2026-12-29": (6_513_000.0, 13_000.0)}, "NIFTY") == (65, True)
-    assert f.fut_lot(rows, {"2026-12-29": (6_513_000.0, 13_000.0 + 250_000)}, "NIFTY") == \
-        (f.LOT_FALLBACK["NIFTY"], False)
-    assert f.fut_lot(rows, {}, "NIFTY") == (f.LOT_FALLBACK["NIFTY"], False)
+def test_index_futures_section_shows_the_evening_file_not_the_print(tmpdir_fno, monkeypatch):
+    """End to end through _draw: the label and the table follow the file and the timer."""
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 7, 9, 0))
+    for k, v in dict(ensure_poller=lambda: None, _claim=lambda: False,
+                     _lot=lambda *a: (65, "test"), sessions_left=lambda d, e: 1).items():
+        monkeypatch.setattr(f, k, v)
+    clock = {}
+    monkeypatch.setattr(f, "_now", lambda: clock["now"])
+    for hh, mm in ((9, 20), (9, 40), (15, 29)):
+        clock["now"] = dt.datetime(2026, 11, 6, hh, mm)
+        f.poll_chain("NIFTY", EXP, _Client([payload(ts=f"06-Nov-2026 {hh:02d}:{mm:02d}:00")]))
+        f.im._append(f._path("fut", "NIFTY", DAY),
+                     _r(f"{hh:02d}:{mm:02d}", 25_050, 100_500, EXP.isoformat(), d="2026-11-06"))
+    clock["now"] = dt.datetime(2026, 11, 7, 9, 0)
+    f.im._write_json(f._close_path("NIFTY", DAY), {"fut": _r(
+        "15:40", 25_060, 102_312, EXP.isoformat(), d="2026-11-06")})
+    off = {}
+    monkeypatch.setattr(f, "fut_official", lambda code, day: off)
+    monkeypatch.setattr(f, "fut_track", lambda code, day: {})
+
+    def app():
+        import datetime as dt
+
+        import streamlit as st
+
+        from eqbtst import index_fno as f
+        f._draw(st, "NIFTY", "2026-11-09", dt.date(2026, 11, 6), False)
+
+    def text(at):
+        return "\n".join(m.value for m in at.markdown)
+    at = AppTest.from_function(app, default_timeout=90).run()
+    assert not at.exception, at.exception
+    assert "after-bell print — not confirmed" in text(at) and "**Official close**" not in text(at)
+    off[EXP.isoformat()] = ((100_000 - 11_537) * 65.0, -11_537 * 65.0)
+    at = at.run()
+    assert "**Official close**" in text(at)
+    tab = next(d.value for d in at.dataframe if "doi" in d.value.columns)
+    assert tab["doi"].iloc[0] == -11_537 and tab["oi"].iloc[0] == 88_463
+    # 2 — the timer at 15:30 (past the last reading) must not know either of them
+    at.session_state["if_asof_NIFTY"] = "15:30"
+    at = at.run()
+    assert "**Official close**" not in text(at) and "after-bell" not in text(at)
+    assert "Provisional — live" in text(at)
+    # the same on the LIVE page after the bell, whose newest futures row IS the print
+    clock["now"] = dt.datetime(2026, 11, 6, 15, 45)
+    off.clear()
+    bell = _r("15:40", 25_060, 102_312, EXP.isoformat(), d="2026-11-06")
+    monkeypatch.setattr(f, "load_latest", lambda code: {"fut": bell, "chain": {}})
+
+    def live():
+        import datetime as dt
+
+        import streamlit as st
+
+        from eqbtst import index_fno as f
+        f._draw(st, "NIFTY", "2026-11-09", dt.date(2026, 11, 6), True)
+    for stamp, want in (("latest", 2_312), ("15:30", 500)):
+        at = AppTest.from_function(live, default_timeout=90)
+        at.session_state["if_asof_NIFTY"] = stamp
+        at.run()
+        assert not at.exception, at.exception
+        tab = next(d.value for d in at.dataframe if "doi" in d.value.columns)
+        assert tab["doi"].iloc[0] == want
+        assert ("after-bell print — not confirmed" in text(at)) == (stamp == "latest")
+
+
+# 2 — hindsight
+@pytest.mark.parametrize("stamp", ["09:40", "15:25", "15:30"])
+def test_chart_never_shows_the_official_close_on_a_timer_stamp(fut_env, stamp):
+    fut_env(-29_203)
+    rows = f.rewind(_day(), stamp)
+    assert "fficial OI" not in _draw_fut(rows, _Stub(stamp)).all
+    st = _draw_fut(rows, _Stub("latest", pinned=dt.datetime(2026, 11, 27, 15, 25)))
+    assert "fficial OI" not in st.all and "official −29k" not in str(st.specs)
+    assert "official OI -29,203" in _draw_fut(_day()).all
+
+
+def test_chart_text_quotes_no_session(fut_env):
+    for rows in (_day(), _day("11:00")):
+        st = _draw_fut(rows)
+        txt = st.all.replace(f"{dt.date.fromisoformat(FE):%d %b}", "")
+        assert not pd.Series([txt]).str.contains(r"\d{1,2} Nov|\d{1,2}[–-]\d{1,2} Nov").any()
+    import inspect
+    src = inspect.getsource(f._fut_strip)
+    assert "11 Nov" not in src[src.index("st.caption(\n        \"Futures carry"):]
+
+
+def test_track_needs_a_log_that_reaches_the_close_and_a_file_that_ties(monkeypatch):
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 28, 9, 0))
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: 20)
+    off = {FE: ((100_000 - 29_203) * 65.0, -29_203 * 65.0)}
+    monkeypatch.setattr(f, "fut_official", lambda code, day: off)
+    for rows, want in ((_day("14:00"), 0), (_day(), 1), (_day(base=100_007.0), 0)):
+        monkeypatch.setattr(f, "_FUT_TRACK", {})
+        monkeypatch.setattr(f, "fut_log", lambda code, day, r=rows: r)
+        assert len(f._fut_day_pairs("NIFTY", FD)) == want
 
 
 def test_fut_track_is_point_in_time_and_counts_sign_agreement(monkeypatch):
@@ -1700,33 +1864,183 @@ def test_fut_track_is_point_in_time_and_counts_sign_agreement(monkeypatch):
     assert tr[1]["n"] == 1
 
 
-def test_fut_chart_hides_the_official_close_until_the_view_reaches_it(monkeypatch):
-    class S:
-        def __init__(self):
-            self.text = []
+# 3 — a late start is a hole, not a block
+@pytest.mark.parametrize("mins", [5, 15, 30, 60])
+def test_late_start_is_a_hole_not_one_big_block(mins):
+    rows = _day(start="12:40")
+    fb, g = f.fut_blocks(rows, mins, FD), _path(rows, mins)
+    total = rows[-1]["F"][FE][3]
+    assert fb["d_oi"].sum() == pytest.approx(total) == pytest.approx(g["level"].iloc[-1])
+    h = g.iloc[0]
+    assert h["kind"] == f.FUT_HOLE_KIND and h["lab"] == "" and h["lean"] == 0
+    assert h["level"] == pytest.approx(rows[0]["F"][FE][3])          # all the unseen part
+    assert g["d_oi"].iloc[1:].abs().max() <= 120 * mins + 1           # no block bigger than itself
+    assert fb["vol"].iloc[0] == 0                                     # not the whole morning's
+    ok = _path(_day(start="09:24"), mins)                             # inside the first block
+    assert (ok["kind"].iloc[0] != f.FUT_HOLE_KIND) == (mins > 5)
 
-        def markdown(self, s, **k):
-            self.text.append(s)
 
-        caption = markdown
+def test_late_start_chart_draws_even_with_one_reading(fut_env):
+    for rows in (_day(start="12:40"), [_r("13:06", 25_100, 101_000)], _day()[:1]):
+        st = _draw_fut(rows)
+        assert len(st.specs) == 2 and "LB +" not in str(st.specs[0].get("x", ""))
+    assert _path([_r("13:06", 25_100, 101_000)])["kind"].tolist() == [f.FUT_HOLE_KIND]
 
-        def altair_chart(self, ch, **k):
-            ch.to_dict()
 
-        def columns(self, n, **k):
-            import contextlib
-            return [contextlib.nullcontext() for _ in range(n)]
+# 4 — no build/cover word from the nearest contract's live OI
+def test_nearest_contract_gets_no_word_from_live_oi(fut_env):
+    both = [dict(r, F=dict(r["F"], **r2["F"])) for r, r2 in
+            zip(_day(), _day(e=FE2, base=20_000.0, step=10.0))]
+    heads = [x for x in _draw_fut(both).text if x.startswith("**") and "futures**" in x]
+    assert "reads" not in heads[0] and "not known until the evening file" in heads[0]
+    assert "live reads **long build**" in heads[1]
+    fut_env(-29_203)
+    heads = [x for x in _draw_fut(both).text if x.startswith("**") and "futures**" in x]
+    assert "official reads **short covering**" in heads[0]           # price up, official OI down
+    fut_env(-50)                                                      # under the floor: no word
+    assert "official reads" not in _draw_fut(_day()).text[0]
 
-    monkeypatch.setattr(f, "fut_track", lambda code, day: {})
-    monkeypatch.setattr(f, "fut_official",
-                        lambda code, day: {"2026-12-29": (6_200_000.0, -300_000.0)})
-    day = dt.date(2026, 11, 27)
-    morning = _frows([(0, 25_010, 100_200), (16, 25_060, 103_200)])
-    s = S()
-    f._fut_chart(s, "NIFTY", morning, 15, None, day)
-    assert not any("Official close" in x for x in s.text)
-    close = _frows([(0, 25_010, 100_200), (16, 25_060, 103_200), (370, 25_080, 104_000)])
-    s = S()
-    f._fut_chart(s, "NIFTY", close, 15, None, day)
-    off = [x for x in s.text if "Official close" in x]
-    assert off and "-4,615" in off[0] and "opposite sign" in off[0]
+
+# 5 — bad readings
+@pytest.mark.parametrize("bad", [
+    [25_100, 25_000, 0, -100_000, 5], [25_100, 25_000, -5, 10, 5], [0, 25_000, 103_000, 3_000, 5],
+    [25_100, 25_000, 163_937, 3_000, 5], [25_100, 25_000, float("nan"), 3_000, 5],
+    [25_100, 25_000, "x", 3_000, 5], [25_100, 25_000, None, None, None], [], None,
+    [25_100, 25_000, 400_000, 300_000, 5], [25_100, 25_000, float("inf"), 3_000, 5]])
+def test_one_bad_reading_draws_no_cliff(bad):
+    rows = _day()
+    clean = _path(rows)
+    k = next(i for i, r in enumerate(rows) if r["t"][11:16] == "10:29")    # a block's last reading
+    rows[k] = dict(rows[k], F={FE: bad})
+    g = _path(rows)
+    assert g["level"].iloc[-1] == clean["level"].iloc[-1]
+    assert (g["level"].values - clean["level"].values).__abs__().max() <= 120 + 1e-6
+    assert rows[k]["F"][FE] is bad or rows[k]["F"][FE] == bad              # log not mutated
+
+
+def test_bad_reading_blanks_one_contract_only_and_real_moves_stay():
+    rows = [dict(r, F=dict(r["F"], **r2["F"])) for r, r2 in
+            zip(_day(), _day(e=FE2, base=20_000.0, step=10.0))]
+    rows[50] = dict(rows[50], F=dict(rows[50]["F"], **{FE: [1, 1, 0, 0, 0]}))
+    c = f.fut_clean(rows, FD)
+    assert c[50]["F"][FE] == [None] * 5 and c[50]["F"][FE2][2] == 20_000 + 10 * 51
+    jump = _day("10:00")                       # a 40% step that STAYS is a move, not a spike
+    for r in jump[20:]:
+        r["F"][FE][2] += 40_000
+        r["F"][FE][3] += 40_000
+    assert all(r["F"][FE][2] for r in f.fut_clean(jump, FD))
+    for k in (30, -1):                         # small, and as the newest reading: only the
+        small = _day("10:00")                  # yesterday's-close identity can catch it
+        small[k]["F"][FE][2] += 4_000
+        assert f.fut_clean(small, FD)[k]["F"][FE] == [None] * 5
+    miss = _day("10:00")                       # a missing change is filled from yesterday's close
+    miss[0]["F"][FE][3] = None
+    assert f.fut_clean(miss, FD)[0]["F"][FE][3] == 120
+
+
+# 6 — unreadable times
+@pytest.mark.parametrize("t", ["garbage", "", None, "NaT", 5, "2026-11-26T10:00:00",
+                               "2026-11-27T10:00:30+05:30"])
+def test_one_bad_timestamp_does_not_kill_the_chart(fut_env, t):
+    rows = _day()
+    rows[40] = dict(rows[40], t=t)
+    rows.append({"F": {FE: [1, 1, 1, 1, 1]}})                         # no time at all
+    st = _draw_fut(rows)
+    assert len(st.specs) == 2
+    assert _path(rows)["level"].iloc[-1] == _path(_day())["level"].iloc[-1]
+    assert {r["t"][:10] for r in f.fut_clean(rows, FD)} == {"2026-11-27"}
+    rows2 = _day()[::-1]                                              # out of order
+    assert f.fut_clean(rows2, FD) == f.fut_clean(_day(), FD)
+    assert _path(rows2)["level"].tolist() == _path(_day())["level"].tolist()
+
+
+# 7 — the marker never flattens the line
+def test_official_marker_never_flattens_the_line(fut_env):
+    g = _path(_day())
+    dom = f._fut_y_domain(g)
+    span = g["level"].max() - min(g["level"].min(), 0)
+    for of in (-500_000.0, -29_203.0, 0.0, 9_000.0, 46_000.0, 900_000.0):
+        y, lab, d, on = f.fut_marker(of, dom)
+        assert d[0] <= y <= d[1] and span / (d[1] - d[0]) >= 0.4
+        assert (y == of) == on and ("off this scale" in lab) == (not on)
+    assert "▼" in f.fut_marker(-500_000.0, dom)[1] and "▲" in f.fut_marker(900_000.0, dom)[1]
+    flat = f._fut_y_domain(pd.DataFrame(dict(level=[0.0], y0=[0.0])))
+    assert flat[0] < 0 < flat[1]
+    fut_env(-500_000 + 450_000)
+    spec = str(_draw_fut(_day()).specs[0])
+    assert "off this scale" in spec
+
+
+def test_both_panels_share_one_clock_with_room_for_the_last_label(fut_env):
+    def x_of(spec):
+        return next(l["encoding"]["x"] for l in spec["layer"] if "t0" in str(l.get("encoding")))
+    for rows in (_day(), _day(start="12:40"), _day("09:40")):
+        oi, px = (x_of(s) for s in _draw_fut(rows).specs)
+        assert oi["scale"] == px["scale"] and oi["axis"] == px["axis"]
+        last = oi["scale"]["domain"][1]
+        assert (last["hours"], last["minutes"]) > tuple(map(int, rows[-1]["t"][11:16].split(":"))) \
+            or rows[-1]["t"][11:16] == "15:29" and last["hours"] == 15 and last["minutes"] > 30
+        tick = oi["axis"]["values"][0]
+        assert (tick["hours"], tick["minutes"]) == (9, 15)            # also on a late start
+
+
+# 8 — the block after a hole keeps the state of what was seen in it
+def test_block_after_a_hole_keeps_its_own_state():
+    rows = [r for r in _day("12:00", skip=[("11:08", "11:31")])]
+    g = _path(rows)
+    i = g.index[g["kind"] == f.FUT_HOLE_KIND]
+    assert len(i) == 1
+    nxt = g.loc[i[0] + 1]
+    assert nxt["block"] == pd.Timestamp("2026-11-27 11:30") and nxt["kind"] == "Long build-up"
+    assert nxt["d_oi"] == pytest.approx(120 * 12)                     # 11:32 -> 11:44 only
+    assert g["level"].iloc[-1] == pytest.approx(rows[-1]["F"][FE][3])
+    assert list(g["t0"][1:]) == list(g["t"][:-1])
+    # a hole that only eats a block's tail: the next block must not be charged with it
+    g2 = _path(_day("12:00", skip=[("10:20", "10:31")]))
+    assert (g2["kind"] == f.FUT_HOLE_KIND).sum() == 1
+    # a short silence inside a block, or a slow 4-min feed, is not a hole
+    assert f.FUT_HOLE_KIND not in set(_path(_day("12:00", skip=[("10:18", "10:24")]))["kind"])
+    assert f.FUT_HOLE_KIND not in set(_path(_day("12:00")[::4])["kind"])
+    # one reading after the hole: nothing seen, only the hole is drawn
+    g3 = _path([r for r in _day("11:30", skip=[("11:01", "11:29")])])
+    assert g3["kind"].iloc[-1] == f.FUT_HOLE_KIND
+    fb3 = f.fut_blocks(_day("11:30", skip=[("11:01", "11:29")]), 15, FD)
+    assert fb3["state"].iloc[-1] == "Unclear" and fb3["n_in"].iloc[-1] == 1   # not 'Quiet'
+
+
+# 9 — the verdict looks at size, not only at the sign
+@pytest.mark.parametrize("live,of,want", [
+    (9_870, -29_203, "wrong"), (-2_878, -31_584, "missed"), (8_901, 1_712, "missed"),
+    (-30_996, -39_756, "near"), (29_097, 29_147, "near"), (0, -5_000, "missed"),
+    (1, -15, "near"), (9_870, -50, "missed"), (40, -60, "near"), (0, 0, "near")])
+def test_verdict_by_size_and_sign(live, of, want):
+    assert f.fut_verdict(live, of, 100_000) == want
+
+
+def test_chart_warns_on_size_and_stays_quiet_on_a_log_that_stops_early(fut_env):
+    live = _day()[-1]["F"][FE][3]
+    fut_env(live * 4)
+    assert "cannot be trusted that day" in _draw_fut(_day()).all
+    fut_env(-live)
+    assert "opposite sign" in _draw_fut(_day()).all
+    fut_env(live + 10)
+    t = _draw_fut(_day()).all
+    assert "opposite sign" not in t and "cannot be trusted" not in t
+    fut_env(-live)
+    t = _draw_fut(_day("14:00")).all
+    assert "not comparable" in t and "opposite sign" not in t
+
+
+def test_fut_lots_tie_exactly_per_contract_or_not_at_all(fut_env):
+    rows = [dict(r, F=dict(r["F"], **r2["F"], **r3["F"])) for r, r2, r3 in zip(
+        _day(), _day(e=FE2, base=20_000.0, step=1.0), _day(e="2027-02-23", base=40.0, step=1.0))]
+    off = {FE: (100_500 * 65.0, 500 * 65.0), FE2: (20_500 * 65.0, 500 * 65.0),
+           "2027-02-23": (60 * 65.0, 20 * 65.0)}
+    assert f.fut_lots(rows, off) == {FE: 65, FE2: 65, "2027-02-23": 65}
+    assert f.fut_lots(rows, dict(off, **{FE2: (20_500 * 75.0, 500 * 75.0)})) == {FE: 65, FE2: 75}
+    other = dict(off, **{FE: (100_500 * 65.0 + 65 * 30, 500 * 65.0)})   # another day's file
+    assert FE not in f.fut_lots(rows, other)
+    assert f.fut_lots(rows, {}) == {} and f.fut_lots([], off) == {}
+    fut_env(-500, base=100_030.0)
+    t = _draw_fut(_day()).all
+    assert "does not tie" in t and "official OI" not in t
