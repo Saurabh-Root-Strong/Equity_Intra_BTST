@@ -687,7 +687,7 @@ def _save_close(code: str, key: str, row: dict) -> None:
     -8,509 official — the opposite sign. So the session log (09:15-15:30) never holds the
     true close; this file does WHEN the correction is in by the last poll — later checks (30 Nov
     2026) found the 15:40 row uncorrected on more than half the days, futures and options —
-    and reconcile() scores the log against it every night."""
+    so reconcile() grades the log against the evening bhavcopy, not against this file."""
     p = _close_path(code, dt.date.fromisoformat(row["t"][:10]))
     try:
         cur = json.loads(p.read_text(encoding="utf-8"))
@@ -712,103 +712,147 @@ def load_close(code: str, day: dt.date) -> dict:
 
 RECONCILE_FILE = "reconcile.jsonl"
 RECONCILE_MIN_END = dt.time(15, 20)     # a log ending earlier is not scored (laptop slept)
+RECONCILE_V = 2          # 1 = graded on NSE's 15:40 row (often uncorrected); 2 = evening file
+RECONCILE_DAYS = 60      # how far back an unscored day is still picked up
+RECONCILE_EVERY = 1800.0 # the page looks again for a late evening file this often
+RECONCILE_CAP = 8        # index-days scored per call: it runs on page draws and capture start-up
+TIE_MIN, TIE_SHARE = 5, 0.90
 
 
-def reconcile_day(code: str, day: dt.date) -> list:
-    """Last in-session reading vs NSE's corrected close, per captured expiry (+ futures).
+def opt_official(code: str, day: dt.date) -> dict:
+    """{expiry iso: {(strike, 'CE'|'PE'): (OI, change)}} in SHARES from the evening bhavcopy;
+    {} when it is not in (or the database is busy): ask again later, never score without it."""
+    out: dict = {}
+    try:
+        from . import data
+        with data._connect() as c:
+            d = c.execute("""select expiry_date e, strike_price k, option_type s,
+                             open_interest oi, chg_in_oi doi from fno_bhavcopy
+                             where trade_date = ? and symbol = ? and instrument = 'OPTIDX'""",
+                          [day, code]).df()
+        for r in d.itertuples():
+            if pd.notna(r.oi) and pd.notna(r.doi):
+                out.setdefault(pd.Timestamp(r.e).date().isoformat(), {})[
+                    (float(r.k), str(r.s))] = (float(r.oi), float(r.doi))
+    except Exception:                                        # noqa: BLE001
+        return {}
+    return out
 
-    Per expiry, over the ATM and 8 strikes either side at the close, both sides:
-      sign  = share of contracts whose change-on-the-day had the SAME SIGN live and official
-              (both non-zero) — what every 'build / unwind' word rests on
+
+def opt_tie(live: dict, off: dict) -> dict:
+    """{(K, side): (official OI, official change)} in CONTRACTS, only for strikes that TIE:
+    official OI − change == lot × (live OI − change) exactly, both being yesterday's close.
+    The lot is the one nearly all strikes give (≥ TIE_SHARE of at least TIE_MIN); when they
+    do not agree the file is not this session's and nothing is returned. 5-27 Nov 2026:
+    10,838 of 10,850 strikes tie exactly; the rest are dropped one by one."""
+    base = {}
+    for side, d in zip(("CE", "PE"), row_sides(live)):
+        for K, v in d.items():
+            if v.get("oi") is not None and v.get("doi") is not None and (float(K), side) in off:
+                base[(float(K), side)] = v["oi"] - v["doi"]
+    sh = {k: off[k][0] - off[k][1] for k in base}
+    lots = pd.Series([sh[k] / b for k, b in base.items() if b > 0 and sh[k] > 0],
+                     dtype=float)
+    lots = lots[(lots - lots.round()).abs() < 1e-9].round()
+    n = sum(b > 0 for b in base.values())
+    if lots.empty or n < TIE_MIN:
+        return {}
+    lot = float(lots.mode().iloc[0])
+    if lot < 1 or (lots == lot).sum() < TIE_SHARE * n:
+        return {}
+    return {k: (off[k][0] / lot, off[k][1] / lot) for k, b in base.items()
+            if abs(sh[k] - lot * b) < 0.5}
+
+
+def reconcile_day(code: str, day: dt.date) -> list | None:
+    """Last in-session reading vs the evening file, per logged expiry. None = the file is not
+    in yet (ask again); [] = nothing to score (the log stops before 15:20, or nothing ties).
+
+    Per expiry, over the live ATM and 8 strikes either side, both sides:
+      sign  = share of strike-sides whose change-on-the-day had the SAME SIGN live and
+              official (both non-zero) — what every 'build / unwind' word rests on
       err   = median |live change - official change| as % of official OI
-      bias  = whole-band live OI / official OI - 1, calls and puts separately
-    Futures: near-month live change vs official change, both in contracts."""
-    close = load_close(code, day)
+      bias  = whole-band live OI / official OI - 1, calls and puts separately"""
+    off = opt_official(code, day)
+    if not off:
+        return None
     out = []
-    for e, crow in (close.get("chain") or {}).items():
+    for e in logged_expiries(code, day):
         rows = chain_log(code, day, e)
         if not rows or rows[-1]["t"][11:16] < RECONCILE_MIN_END.strftime("%H:%M"):
             continue
         live = rows[-1]
+        tied = opt_tie(live, off.get(e) or {})
+        if not tied:
+            continue
         lce, lpe = row_sides(live)
-        cce, cpe = row_sides(crow)
-        ks = window(sorted(set(cce) & set(cpe)), crow.get("a"), BAND)
-        agree, errs, rec = [], [], {"day": day.isoformat(), "code": code, "e": e,
-                                    "live_t": live["t"], "close_t": crow["t"]}
-        for side, L, C in (("CE", lce, cce), ("PE", lpe, cpe)):
+        ks = window(sorted(set(lce) & set(lpe)), live.get("a"), BAND)
+        agree, errs = [], []
+        rec = {"v": RECONCILE_V, "ref": "bhavcopy", "day": day.isoformat(), "code": code,
+               "e": e, "live_t": live["t"]}
+        for side, L in (("CE", lce), ("PE", lpe)):
             lo = co = 0.0
             for K in ks:
-                l, c = L.get(K), C.get(K)
-                if not l or not c or l.get("doi") is None or c.get("doi") is None:
+                l, c = L.get(K), tied.get((float(K), side))
+                if not l or c is None:
                     continue
                 lo += l["oi"]
-                co += c["oi"]
-                if l["doi"] and c["doi"]:
-                    agree.append(np.sign(l["doi"]) == np.sign(c["doi"]))
-                if c["oi"]:
-                    errs.append(abs(l["doi"] - c["doi"]) / c["oi"] * 100)
+                co += c[0]
+                if l["doi"] and c[1]:
+                    agree.append(np.sign(l["doi"]) == np.sign(c[1]))
+                if c[0]:
+                    errs.append(abs(l["doi"] - c[1]) / c[0] * 100)
             rec[f"bias_{side}"] = round((lo / co - 1) * 100, 2) if co else None
         rec["sign"] = round(float(np.mean(agree)) * 100, 1) if agree else None
         rec["err"] = round(float(np.median(errs)), 2) if errs else None
         rec["n"] = len(agree)
         out.append(rec)
-    cf = close.get("fut")
-    frows = fut_log(code, day)
-    if cf and frows and frows[-1]["t"][11:16] >= RECONCILE_MIN_END.strftime("%H:%M"):
-        lf = fut_series(frows[-1:])
-        cfs = fut_series([cf])
-        if not lf.empty and not cfs.empty and lf["expiry"].iloc[0] == cfs["expiry"].iloc[0]:
-            out.append({"day": day.isoformat(), "code": code, "e": "fut",
-                        "live_doi": lf["doi"].iloc[0], "close_doi": cfs["doi"].iloc[0],
-                        "live_t": frows[-1]["t"], "close_t": cf["t"]})
     return out
 
 
-def reconcile(days_back: int = 10, today: dt.date | None = None) -> int:
-    """Score every finished, not yet scored day that has both a log and a close snapshot."""
-    import re
+def reconcile(days_back: int = RECONCILE_DAYS, today: dt.date | None = None) -> int:
+    """Score every finished day not yet scored against the evening file. A day whose file is
+    not in is left for the next call; version-1 rows do not count as scored. At most
+    RECONCILE_CAP index-days a call, so a re-grade of history never holds up the capture."""
     today = today or _now().date()
     p = DATA_DIR / RECONCILE_FILE
-    done = {(r.get("day"), r.get("code")) for r in im._load_jsonl(p)}
+    done = {(r.get("day"), r.get("code")) for r in im._load_jsonl(p)
+            if r.get("v") == RECONCILE_V}
     n = 0
-    for f in DATA_DIR.glob("close_*_????????.json"):
-        m = re.match(r"close_([A-Z]+)_(\d{8})\.json$", f.name)
-        if not m:
-            continue
-        code, day = m.group(1), dt.datetime.strptime(m.group(2), "%Y%m%d").date()
-        if day >= today and _now().time() < dt.time(16, 0):
-            continue
-        if (today - day).days > days_back or (day.isoformat(), code) in done:
-            continue
-        recs = reconcile_day(code, day)
-        for r in recs or [{"day": day.isoformat(), "code": code, "e": None}]:
-            im._append(p, r)
-        n += 1
+    for code in CODES:
+        for day in logged_days(code):
+            if n >= RECONCILE_CAP:
+                return n
+            if day > today or (day == today and _now().time() < dt.time(16, 0)):
+                continue
+            if (today - day).days > days_back or (day.isoformat(), code) in done:
+                continue
+            recs = reconcile_day(code, day)
+            if recs is None:
+                continue
+            for r in recs or [{"v": RECONCILE_V, "day": day.isoformat(), "code": code,
+                               "e": None}]:
+                im._append(p, r)
+            n += 1
     return n
 
 
-def reconcile_summary(code: str, n: int = 10) -> dict | None:
-    """Mean scores over the last n scored days, nearest expiry of each day."""
-    rows = [r for r in im._load_jsonl(DATA_DIR / RECONCILE_FILE)
-            if r.get("code") == code and r.get("e")]
-    if not rows:
+def reconcile_summary(code: str, n: int = 10, before: dt.date | None = None) -> dict | None:
+    """Mean scores over the last n scored days BEFORE `before` (the day on screen: a past day
+    must not be shown what later days taught), nearest expiry of each day."""
+    last = {}                                   # two processes may score a day twice
+    for r in im._load_jsonl(DATA_DIR / RECONCILE_FILE):
+        if r.get("v") == RECONCILE_V and r.get("code") == code and r.get("e") and \
+                (before is None or r["day"] < before.isoformat()):
+            last[(r["day"], r["e"])] = r
+    if not last:
         return None
-    days = sorted({r["day"] for r in rows})[-n:]
-    opt = []
-    for d in days:
-        ex = sorted(r["e"] for r in rows if r["day"] == d and r["e"] != "fut")
-        if ex:
-            opt.append(next(r for r in rows if r["day"] == d and r["e"] == ex[0]))
-    fut = [r for r in rows if r["day"] in days and r["e"] == "fut"]
+    days = sorted({d for d, _ in last})[-n:]
+    opt = [last[min(k for k in last if k[0] == d)] for d in days]
     mean = lambda xs: round(float(np.mean(xs)), 1) if xs else None  # noqa: E731
-    return dict(days=len(days), first=days[0], last=days[-1],
-                sign=mean([r["sign"] for r in opt if r.get("sign") is not None]),
-                err=mean([r["err"] for r in opt if r.get("err") is not None]),
-                bias_ce=mean([r["bias_CE"] for r in opt if r.get("bias_CE") is not None]),
-                bias_pe=mean([r["bias_PE"] for r in opt if r.get("bias_PE") is not None]),
-                fut_sign=mean([float(np.sign(r["live_doi"]) == np.sign(r["close_doi"])) * 100
-                               for r in fut if r.get("live_doi") and r.get("close_doi")]),
-                fut_n=len(fut))
+    col = lambda c: mean([r[c] for r in opt if r.get(c) is not None])  # noqa: E731
+    return dict(days=len(days), first=days[0], last=days[-1], sign=col("sign"),
+                err=col("err"), bias_ce=col("bias_CE"), bias_pe=col("bias_PE"))
 
 
 def poll_fut(code: str, client=None) -> bool:
@@ -2980,9 +3024,21 @@ FUT_BLOCK_MIN = 100       # ... and never under 100 contracts: the far month hol
 FUT_PX_FLOOR = 0.0002     # |price change| under 0.02% (5 pts on 25,000) = flat: OI alone can't say
 FUT_ROLL_SESSIONS = 5     # within this many sessions of expiry, near-out / next-in = the roll
 FUT_STATE_LEAN = {"Long build-up": 1, "Short covering": 1, "Short build-up": -1,
-                  "Long unwinding": -1, "Quiet": 0, "Unclear": 0, "Roll": 0}
+                  "Long unwinding": -1, "Quiet": 0, "Unclear": 0, "Roll": 0,
+                  "Roll / settle": 0}
 FUT_STATE_SHORT = {"Long build-up": "LB", "Short covering": "SC", "Short build-up": "SB",
-                   "Long unwinding": "LU", "Quiet": "·", "Unclear": "?", "Roll": "roll"}
+                   "Long unwinding": "LU", "Quiet": "·", "Unclear": "?", "Roll": "roll",
+                   "Roll / settle": "set"}
+
+
+def in_roll(day: dt.date, near: str) -> bool:
+    """Is the nearest futures month in its roll window, EXPIRY DAY INCLUDED? (0 sessions left
+    was read as 'unknown' and became 99: on 23 Nov 2026 no block was marked.)"""
+    exp = dt.date.fromisoformat(near)
+    if exp < day:                               # a dead contract still in the feed
+        return False
+    n = sessions_left(day, exp)
+    return n is not None and n <= FUT_ROLL_SESSIONS
 
 
 def fut_block_state(d_px, d_oi, px, oi, oi_floor: float = FUT_BLOCK_FLOOR,
@@ -3072,6 +3128,10 @@ def fut_blocks(rows: list, minutes: int = 15, day: dt.date | None = None) -> pd.
     last-reading-to-last-reading, so block OI changes sum to the day's change. In the roll
     window (≤ FUT_ROLL_SESSIONS to the near expiry) a block where the near month LOSES OI
     while the next month GAINS it is marked 'Roll' on both — positions moving, not a view.
+    On EXPIRY DAY the expiring month's closing blocks are 'Roll / settle' whatever the next
+    month does (the contract ends today: closing it is no view), and the next month keeps its
+    own states — nearly every block would meet the roll rule (Nifty 25 of 25 on 23 Nov 2026)
+    and painting it all blue would hide the one contract worth reading that day.
 
     After a HOLE — the log started after the first block, whole blocks are missing, or the
     previous block's last FUT_TAIL_HOLE minutes are — the step into the block is not one
@@ -3100,7 +3160,6 @@ def fut_blocks(rows: list, minutes: int = 15, day: dt.date | None = None) -> pd.
     step = pd.Timedelta(minutes=minutes)
     exps = sorted(w["expiry"].unique())
     near = exps[0]
-    roll = (sessions_left(day, dt.date.fromisoformat(near)) or 99) <= FUT_ROLL_SESSIONS
     out = []
     for e, g in w.groupby("expiry"):
         g = g.reset_index(drop=True)
@@ -3137,7 +3196,11 @@ def fut_blocks(rows: list, minutes: int = 15, day: dt.date | None = None) -> pd.
                         e == near, bool(hole), oi_in, px_in, head["t"][b], int(n_in[b])))
             prev_b = b
     fb = pd.DataFrame(out, columns=cols)
-    if roll and len(exps) > 1:
+    if near == day.isoformat():
+        m = (fb["expiry"] == near) & (fb["d_oi_in"] < 0) & \
+            (fb["d_oi_in"].abs() >= FUT_BLOCK_FLOOR * fb["oi"]) & (fb["state"] != "Quiet")
+        fb.loc[m, ["state", "lean"]] = ["Roll / settle", 0]
+    elif len(exps) > 1 and in_roll(day, near):
         nxt = exps[1]
         for b in fb["block"].unique():
             a = fb[(fb["block"] == b) & (fb["expiry"] == near)]
@@ -3230,8 +3293,8 @@ lot × index level at the day's first reading — the size of the position, not 
 weekly chain −2.6% calls / −2.2% puts at 15:40; Nifty futures' change on the day flipped from
 +8,927 to −8,509). When NSE has corrected them the figures equal the bhavcopy exactly, but a
 15:40 stamp does not prove it: on many days the correction comes later. The page keeps the
-after-bell print and scores each day's live log against it — the score sits under the strike
-table. Futures are called official only from the evening bhavcopy.
+after-bell print, but calls nothing official and scores nothing except against the evening
+bhavcopy — the live log's score sits under the strike table.
 
 **IV is computed here**, not taken from NSE: Black-76 against the forward implied by the
 options' own put-call parity, from quote mids, on the market's clock. NSE's figure prices
@@ -3864,15 +3927,16 @@ def _fut_strip(st, code: str, fut_rows: list, mins: int, x_enc, blocks: list, n:
         "direction; OI only decides build-up or covering. A block after a hole in the log is "
         "judged on the part that was seen. "
         "Read the futures row as a hint next to the option grids, not as a count. In the "
-        f"{FUT_ROLL_SESSIONS} sessions before expiry a block where the near month loses OI "
+        f"{FUT_ROLL_SESSIONS} sessions before expiry day a block where the near month loses OI "
         "while the next month gains it is marked **roll** on both — positions moving, not a "
-        "view.")
+        "view. On expiry day only the expiring month is marked (**roll / settle**, 'set'); the "
+        "next month keeps its own colours and can include positions moved into it.")
 
 
 # ── futures OI through the day: the line, coloured by who did what ──────────────────────
 FUT_PATH_COLORS = {"Long build-up": "#22b864", "Short covering": "#8fdcae",
                    "Short build-up": "#e04848", "Long unwinding": "#f29a8c",
-                   "Roll": "#5b8def", "Quiet": "#8a93a3", "Unclear": "#8a93a3",
+                   "Roll": "#5b8def", "Roll / settle": "#5b8def", "Quiet": "#8a93a3", "Unclear": "#8a93a3",
                    "gap in the log": "#4a505a"}
 FUT_PATH_LABELS = 3       # biggest moves labelled per contract, at least 2 blocks apart
 FUT_THIN_OI = 2_000       # a contract under this many contracts is too thin to read
@@ -4148,6 +4212,17 @@ def _fut_price_panel(g: pd.DataFrame, xs, x_axis, prev_px, tip):
     return alt.layer(*layers, data=p).properties(height=FUT_PX_H)
 
 
+def roll_share(near_chg, next_chg, floor: float) -> float | None:
+    """The MOST of the next month's rise that could be positions moved over from the expiring
+    one: what left / what came in, capped at 1. None unless both moves are real. An upper
+    bound, not an estimate — OI cannot tell a moved position from a new one."""
+    if near_chg is None or next_chg is None or pd.isna(near_chg) or pd.isna(next_chg):
+        return None
+    if -near_chg < floor or next_chg < floor:
+        return None
+    return float(min(1.0, -near_chg / next_chg))
+
+
 def _fut_y_domain(g: pd.DataFrame) -> tuple:
     """The OI line's own scale: its range and zero, with headroom for the labels."""
     lo = float(min(g["level"].min(), g["y0"].min(), 0.0))
@@ -4201,6 +4276,11 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
                       values=_clock_ticks([lo + pd.Timedelta(minutes=mins), end], mins, 8)
                       or alt.Undefined)
     xs = alt.Scale(domain=dom)
+    rolling = len(exps) > 1 and in_roll(day, exps[0])
+    # both legs from the same source: the evening file only when it has both
+    both = rolling and all(x in off for x in exps)
+    leg = {x: off[x][1] if both else float(fb.loc[fb["expiry"] == x, "d_oi"].sum())
+           for x in exps}
     cols = st.columns(len(exps))
     for i, (e, col) in enumerate(zip(exps, cols)):
         g = fut_path(fb, e, mins)
@@ -4227,6 +4307,9 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
         # the word rests on the OI change's sign: the official one when it is known; live only
         # on the next month, never on the nearest contract (its live sign is often wrong)
         src = of_day if of_day is not None else last["level"] if i else None
+        if ed == day:
+            src = None                   # closing a contract that ends today is not a view
+        moved = (roll_share(leg[exps[0]], leg[e], floor) if rolling and i == 1 else None)
         word = (fut_word(px_pct, src) if pd.notna(px_pct) and src is not None
                 and abs(src) >= floor and abs(px_pct) >= FUT_PX_FLOOR * 100 else None)
         thin = last["oi"] < FUT_THIN_OI or (g["state"].isin(["Quiet", "Unclear"]).mean() >= 0.9)
@@ -4239,7 +4322,10 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
                     + (f" · price {px_pct:+.2f}%" if pd.notna(px_pct) else "")
                     + (f" · {'official' if of_day is not None else 'live'} reads **{word}**"
                        if word else "")
-                    + (" · :orange[build or covering not known until the evening file]"
+                    + (" :orange[(part may be rolled in)]" if word and moved else "")
+                    + (" · :orange[closing / settling — no build or covering read]"
+                       if ed == day else
+                       " · :orange[build or covering not known until the evening file]"
                        if of_day is None and i == 0 else ""))
             st.markdown(head)
             tip = [alt.Tooltip("span:N", title="block"), alt.Tooltip("state:N", title="state"),
@@ -4320,14 +4406,19 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
                     f"{tr['gap_med']:+,.0f} (typical live day change {tr['live_med']:,.0f}).")
             elif i == 0:
                 notes.append("Too few earlier sessions to say how far live OI can be trusted.")
-            if i == 0 and ed != day and len(exps) > 1 and \
-                    (sessions_left(day, ed) or 99) <= FUT_ROLL_SESSIONS:
+            if moved:
+                notes.append(
+                    f":orange[{dt.date.fromisoformat(exps[0]):%d %b} lost "
+                    f"{-leg[exps[0]]:,.0f} while this contract gained {leg[e]:,.0f} "
+                    f"({'evening file' if both else 'live, which tends to understate the loss'}"
+                    f"): up to {moved * 100:.0f}% of the rise could be positions moved over. "
+                    "OI cannot tell moved from new, so the colours here are not a clean view.]")
+            if i == 0 and ed != day and rolling:
                 notes.append(":orange[Roll week: positions are moving to the next month. The "
                              "nearest contract's live OI can be far off here.]")
             if ed == day:
                 notes.append("Expires today: OI falls as positions close or settle — "
-                             "unwinding/covering here is the calendar, not a view. Read the "
-                             "next contract.")
+                             "that is the calendar, not a view.")
             if thin:
                 notes.append("Thin contract — most blocks quiet; little to read.")
             if notes:
@@ -4340,7 +4431,8 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
         "OI in that block: **long build-up** (price ↑ OI ↑, dark "
         "green) · **short covering** (price ↑ OI ↓, light green) · **short build-up** (price ↓ "
         "OI ↑, dark red) · **long unwinding** (price ↓ OI ↓, light red) · **roll** (blue: near "
-        "month out, next month in, last 5 sessions) · grey = quiet or price flat · dashed = "
+        "month out, next month in, the 5 sessions before expiry; on expiry day only the expiring "
+        "month, as 'roll / settle') · grey = quiet or price flat · dashed = "
         "hole in the log. Labels = the three biggest blocks (LB/SB/SC/LU + contracts). A rising "
         "line is not bullish by itself: dark red rising = shorts being added. **Green / red is "
         "the PRICE direction of the block; OI only decides build-up or covering.** A hole in "
@@ -5829,18 +5921,18 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
     # full 17-strike table opens on demand
     with st.expander(f"📋 The {len(strikes)} strikes — calls left, puts right", expanded=False):
         _ladder_view(st, tab, latest, mode)
-    rs = reconcile_summary(code)
-    if rs and rs.get("sign") is not None:
+    rs = reconcile_summary(code, before=day)
+    if rs and all(rs.get(k) is not None for k in ("sign", "err", "bias_ce", "bias_pe")):
         st.caption(
             f"📏 **How far to trust live OI** — last {rs['days']} logged day(s) "
-            f"({rs['first']} → {rs['last']}), nearest expiry, live 15:2x reading vs NSE's "
-            f"after-bell print (not always the corrected one): change-on-the-day had the same sign on **{rs['sign']:.0f}%** of "
-            f"contracts; median miss {rs['err']:.1f}% of OI; live OI high by "
-            f"{rs['bias_ce']:+.1f}% (calls) / {rs['bias_pe']:+.1f}% (puts).")
+            f"({rs['first']} → {rs['last']}) before this one, nearest expiry, the last live "
+            f"reading vs the evening file (bhavcopy): change-on-the-day had the same sign on "
+            f"**{rs['sign']:.0f}%** of strike-sides; median miss {rs['err']:.1f}% of OI; live OI "
+            f"off by {rs['bias_ce']:+.1f}% (calls) / {rs['bias_pe']:+.1f}% (puts).")
     else:
         st.caption("📏 Live OI is **provisional**: NSE corrects it after the bell. 6 Nov 2026, "
                    "Nifty 09-Nov chain: whole-chain call OI −2.6% and put OI −2.2% between "
-                   "15:37 and the 15:40 figure. A nightly score of live vs the after-bell print "
+                   "15:37 and the 15:40 figure. A score of live vs the evening file "
                    "appears here once a full day is logged.")
 
     df = frame(rows)
@@ -5960,7 +6052,8 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
             ft["chg %"] = (ft["last"] / ft["prev"] - 1) * 100
             ft["OI chg %"] = ft["doi"] / (ft["oi"] - ft["doi"]) * 100
             ft["premium bps"] = (ft["last"] / fut.get("s") - 1) * 1e4 if fut.get("s") else None
-            ft["read"] = [(fut_word(c, d) or "—") + ("" if is_official or e in off_c or
+            ft["read"] = ["expires today" if e == day.isoformat() else
+                          (fut_word(c, d) or "—") + ("" if is_official or e in off_c or
                                                      not fut_word(c, d) else " (provisional)")
                           for e, c, d in zip(ft["expiry"], ft["last"] - ft["prev"], ft["doi"])]
             st.dataframe(ft[["expiry", "last", "chg %", "premium bps", "oi", "doi", "OI chg %",
@@ -5994,7 +6087,7 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
                "15:40 is sometimes corrected by then and sometimes not.")
 
 
-_RECON_DAY: list = [None]
+_RECON_AT: list = [0.0]
 
 
 def render_page(st) -> None:
@@ -6006,8 +6099,8 @@ def render_page(st) -> None:
     with st.expander("How to read this page"):
         st.markdown(HELP)
     ensure_poller()
-    if _RECON_DAY[0] != _now().date():   # cheap (a glob); scores any finished day once
-        _RECON_DAY[0] = _now().date()
+    if time.time() - _RECON_AT[0] > RECONCILE_EVERY:     # scores any finished day once its
+        _RECON_AT[0] = time.time()                       # evening file is in
         try:
             reconcile()
         except Exception as exc:                             # noqa: BLE001

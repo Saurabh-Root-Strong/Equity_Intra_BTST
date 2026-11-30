@@ -5272,10 +5272,10 @@ def capture(until: dt.time = dt.time(15, 45)) -> None:
     _fno = None
     try:
         from . import index_fno as _fno
+        _fno.ensure_poller()             # first: scoring must never delay the capture
         if not light:
             _fno.compress_old_logs()
-            _fno.reconcile()             # yesterday's live log vs NSE's corrected close
-        _fno.ensure_poller()
+            _fno.reconcile()             # the live logs vs the evening bhavcopy
     except Exception as exc:                                 # noqa: BLE001
         _log_error("fno", f"index_fno not started: {type(exc).__name__}: {exc}")
         _fno = None

@@ -471,31 +471,125 @@ def test_smile_uses_out_of_the_money_side(monkeypatch):
     assert sm[24800.0] > sm[25000.0] > sm[25200.0]      # put skew comes through
 
 
-def test_close_snapshot_and_reconcile(tmpdir_fno, monkeypatch):
-    """Session rows go to the log; a chain stamped after 15:35 goes to the close file only;
-    reconcile scores the last session reading against it."""
-    clock = {"now": dt.datetime(2026, 11, 6, 15, 25)}
+def _off(oi_ce=980.0, doi_ce=-20.0, oi_pe=1000.0, doi_pe=100.0, lot=65, ks=None):
+    return {EXP.isoformat(): {(float(K), s): (o * lot, d * lot)
+            for K in (ks or range(24000, 26001, 50))
+            for s, o, d in (("CE", oi_ce, doi_ce), ("PE", oi_pe, doi_pe))}}
+
+
+def _log_session(monkeypatch, last="15:25", close=True):
+    """One live reading, then NSE's UNCORRECTED 15:40 row (equal to the live one)."""
+    clock = {"now": dt.datetime(2026, 11, 6, int(last[:2]), int(last[3:]))}
     monkeypatch.setattr(f, "_now", lambda: clock["now"])
-    oi_live = {("CE", K): 1100.0 for K in range(24000, 26001, 50)}
-    doi_live = {("CE", K): 100.0 for K in range(24000, 26001, 50)}
-    f.poll_chain("NIFTY", EXP, _Client([payload(ts="06-Nov-2026 15:25:00", oi=oi_live,
-                                                doi=doi_live)]))
-    clock["now"] = dt.datetime(2026, 11, 6, 15, 41)
-    oi_off = {("CE", K): 980.0 for K in range(24000, 26001, 50)}       # NSE's correction
-    doi_off = {("CE", K): -20.0 for K in range(24000, 26001, 50)}      # sign flips
-    f.poll_chain("NIFTY", EXP, _Client([payload(ts="06-Nov-2026 15:40:00", oi=oi_off,
-                                                doi=doi_off)]))
-    assert len(f.chain_log("NIFTY", DAY, EXP.isoformat())) == 1
-    close = f.load_close("NIFTY", DAY)
-    assert close["chain"][EXP.isoformat()]["t"].endswith("15:40:00")
-    rec = f.reconcile_day("NIFTY", DAY)[0]
-    assert rec["sign"] == pytest.approx(50.0)           # calls all flipped, puts all agree
-    assert rec["bias_CE"] == pytest.approx((1100 / 980 - 1) * 100, abs=0.01)
-    assert rec["bias_PE"] == 0.0
+    oi = {("CE", K): 1100.0 for K in range(24000, 26001, 50)}
+    f.poll_chain("NIFTY", EXP, _Client([payload(ts=f"06-Nov-2026 {last}:00", oi=oi)]))
+    if close:
+        clock["now"] = dt.datetime(2026, 11, 6, 15, 41)
+        f.poll_chain("NIFTY", EXP, _Client([payload(ts="06-Nov-2026 15:40:00", oi=oi)]))
     clock["now"] = dt.datetime(2026, 11, 7, 9, 0)
+    return clock
+
+
+def test_close_snapshot_is_kept_apart_and_the_score_uses_the_evening_file(tmpdir_fno,
+                                                                          monkeypatch):
+    """Session rows go to the log, a chain stamped after 15:35 to the close file only. The
+    15:40 row here is the live estimate itself (as on most days): grading against it would
+    say 100% right. The evening file says every call's sign was wrong."""
+    _log_session(monkeypatch)
+    assert len(f.chain_log("NIFTY", DAY, EXP.isoformat())) == 1
+    assert f.load_close("NIFTY", DAY)["chain"][EXP.isoformat()]["t"].endswith("15:40:00")
+    monkeypatch.setattr(f, "opt_official", lambda c, d: _off() if c == "NIFTY" else {})
+    rec = f.reconcile_day("NIFTY", DAY)[0]
+    assert rec["sign"] == pytest.approx(50.0) and rec["v"] == f.RECONCILE_V
+    assert rec["bias_CE"] == pytest.approx((1100 / 980 - 1) * 100, abs=0.01)
+    assert rec["bias_PE"] == 0.0 and rec["n"] == 34
     assert f.reconcile() == 1 and f.reconcile() == 0     # once per day
     s = f.reconcile_summary("NIFTY")
     assert s["days"] == 1 and s["sign"] == pytest.approx(50.0)
+
+
+def test_reconcile_waits_for_a_late_evening_file(tmpdir_fno, monkeypatch):
+    _log_session(monkeypatch, close=False)               # no close row is needed any more
+    monkeypatch.setattr(f, "opt_official", lambda c, d: {})
+    assert f.reconcile_day("NIFTY", DAY) is None and f.reconcile() == 0
+    assert f.reconcile_summary("NIFTY") is None
+    monkeypatch.setattr(f, "opt_official", lambda c, d: _off())
+    assert f.reconcile() == 1 and f.reconcile_summary("NIFTY")["sign"] == 50.0
+
+
+def test_reconcile_regrades_days_scored_on_the_old_reference(tmpdir_fno, monkeypatch):
+    _log_session(monkeypatch)
+    f.im._append(f.DATA_DIR / f.RECONCILE_FILE, dict(
+        day=DAY.isoformat(), code="NIFTY", e=EXP.isoformat(), sign=100.0, err=0.0,
+        bias_CE=0.0, bias_PE=0.0, n=34))
+    assert f.reconcile_summary("NIFTY") is None          # a version-1 score is never shown
+    monkeypatch.setattr(f, "opt_official", lambda c, d: _off())
+    assert f.reconcile() == 1 and f.reconcile_summary("NIFTY")["sign"] == 50.0
+
+
+@pytest.mark.parametrize("last,scored", [("14:45", False), ("15:20", True)])
+def test_reconcile_skips_a_log_that_stops_early(tmpdir_fno, monkeypatch, last, scored):
+    _log_session(monkeypatch, last, close=False)
+    monkeypatch.setattr(f, "opt_official", lambda c, d: _off())
+    assert bool(f.reconcile_day("NIFTY", DAY)) == scored
+    assert f.reconcile() == 1 and f.reconcile() == 0     # 'nothing to score' is remembered
+    assert (f.reconcile_summary("NIFTY") is not None) == scored
+
+
+def test_reconcile_never_scores_today_before_the_close(tmpdir_fno, monkeypatch):
+    clock = _log_session(monkeypatch)
+    monkeypatch.setattr(f, "opt_official", lambda c, d: _off())
+    clock["now"] = dt.datetime(2026, 11, 6, 15, 50)
+    assert f.reconcile() == 0
+    clock["now"] = dt.datetime(2026, 11, 6, 19, 0)
+    assert f.reconcile() == 1
+
+
+def test_reconcile_does_a_bounded_amount_per_call(tmpdir_fno, monkeypatch):
+    days = [DAY - dt.timedelta(days=i) for i in range(5)]
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 7, 9, 0))
+    monkeypatch.setattr(f, "logged_days", lambda code: days)
+    monkeypatch.setattr(f, "reconcile_day", lambda code, d: [])
+    total = []
+    while (n := f.reconcile()):
+        total.append(n)
+    assert max(total) == f.RECONCILE_CAP and sum(total) == 5 * len(f.CODES)
+
+
+def test_option_file_must_tie_to_the_log(tmpdir_fno, monkeypatch):
+    _log_session(monkeypatch)
+    live = f.chain_log("NIFTY", DAY, EXP.isoformat())[-1]
+    off = _off()[EXP.isoformat()]
+    tied = f.opt_tie(live, off)
+    assert len(tied) > 30 and tied[(25000.0, "CE")] == (980.0, -20.0)
+    # one strike that does not tie is dropped alone
+    odd = off | {(25000.0, "CE"): (980.0 * 65 + 65, -20.0 * 65)}
+    assert (25000.0, "CE") not in f.opt_tie(live, odd) and len(f.opt_tie(live, odd)) == \
+        len(tied) - 1
+    # another day's file, a file in another unit's fraction, too few strikes, nothing
+    assert f.opt_tie(live, {k: (o + 650 * (i % 7), d) for i, (k, (o, d)) in
+                            enumerate(off.items())}) == {}
+    assert f.opt_tie(live, {k: (o * 0.01, d * 0.01) for k, (o, d) in off.items()}) == {}
+    assert f.opt_tie(live, dict(list(off.items())[:2])) == {} and f.opt_tie(live, {}) == {}
+    monkeypatch.setattr(f, "opt_official", lambda c, d: {"2026-12-29": off})
+    assert f.reconcile_day("NIFTY", DAY) == []
+
+
+def test_trust_score_is_point_in_time_and_counts_a_day_once(tmpdir_fno):
+    def put(day, e, sign):
+        f.im._append(f.DATA_DIR / f.RECONCILE_FILE, dict(
+            v=f.RECONCILE_V, day=day, code="NIFTY", e=e, sign=sign, err=1.0, bias_CE=1.0,
+            bias_PE=1.0, n=34))
+    put("2026-11-05", "2026-11-09", 90.0)
+    put("2026-11-06", "2026-11-09", 80.0)
+    put("2026-11-06", "2026-11-09", 80.0)                # two processes scored it
+    put("2026-11-06", "2026-11-17", 10.0)                # a later expiry is not the headline
+    put("2026-11-11", "2026-11-17", 20.0)
+    put("2026-11-11", "2026-11-11", 40.0)
+    assert f.reconcile_summary("NIFTY")["sign"] == 70.0
+    assert f.reconcile_summary("NIFTY", before=dt.date(2026, 11, 11))["sign"] == 85.0
+    assert f.reconcile_summary("NIFTY", before=dt.date(2026, 11, 5)) is None
+    assert f.reconcile_summary("NIFTY", n=1)["sign"] == 40.0
 
 
 def test_heal_ignores_viewed_and_expired_chains(tmpdir_fno, monkeypatch):
@@ -1982,6 +2076,94 @@ def test_both_panels_share_one_clock_with_room_for_the_last_label(fut_env):
             or rows[-1]["t"][11:16] == "15:29" and last["hours"] == 15 and last["minutes"] > 30
         tick = oi["axis"]["values"][0]
         assert (tick["hours"], tick["minutes"]) == (9, 15)            # also on a late start
+
+
+# expiry day
+def _exp_day(d_near, d_next=200.0, exp="2026-11-27", dp=1.0):
+    """Two contracts, a reading a minute; OI moves d_near / d_next a minute."""
+    n = _day("10:29")
+    for m, r in enumerate(n):
+        px = 25_000.0 + dp * m
+        r["F"] = {exp: [px, 25_000.0, 100_000.0 + d_near * m, d_near * m, 1.0],
+                  FE: [px + 50, 25_050.0, 90_000.0 + d_next * m, d_next * m, 1.0]}
+    return n
+
+
+def _states(rows, exp="2026-11-27"):
+    fb = f.fut_blocks(rows, 15, FD)
+    return (set(fb[fb["expiry"] == exp]["state"]), set(fb[fb["expiry"] == FE]["state"]),
+            set(fb[fb["expiry"] == exp]["lean"]))
+
+
+@pytest.mark.parametrize("dp,own", [(1.0, "Long build-up"), (-1.0, "Short build-up")])
+def test_expiry_day_marks_only_the_expiring_month(monkeypatch, dp, own):
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: (e - d).days)
+    near, nxt, lean = _states(_exp_day(-200.0, dp=dp))
+    assert near == {"Roll / settle"} and lean == {0}      # not unwinding / covering
+    assert nxt == {own}                                    # December keeps its own colour
+    # settling needs no buyer next door: the next month flat or falling changes nothing
+    assert _states(_exp_day(-200.0, 0.0, dp=dp))[0] == {"Roll / settle"}
+    # a flat price does not hide it either; real quiet and a real build stay what they are
+    assert _states(_exp_day(-200.0, dp=0.0))[0] == {"Roll / settle"}
+    assert _states(_exp_day(-1.0))[0] == {"Quiet"}
+    assert "Long build-up" in _states(_exp_day(+200.0, dp=1.0))[0]
+    # one contract only in the feed
+    one = [dict(r, F={"2026-11-27": r["F"]["2026-11-27"]}) for r in _exp_day(-200.0)]
+    assert set(f.fut_blocks(one, 15, FD)["state"]) == {"Roll / settle"}
+    g = f.fut_path(f.fut_blocks(_exp_day(-200.0), 15, FD), "2026-11-27", 15)
+    assert set(g["lab"]) == {""} and set(g["kind"]) <= set(f.FUT_PATH_COLORS)
+
+
+def test_roll_window_includes_expiry_day_and_ends_there(monkeypatch):
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: (e - d).days)
+    for left, want in ((0, True), (1, True), (5, True), (6, False), (30, False)):
+        assert f.in_roll(FD, (FD + dt.timedelta(days=left)).isoformat()) is want
+    assert f.in_roll(FD, "2026-11-26") is False            # dead contract still in the feed
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: None)
+    assert f.in_roll(FD, "2026-11-27") is False
+    # the day before expiry keeps the old rule: both months marked
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: 1)
+    near, nxt, _ = _states(_exp_day(-200.0, exp="2026-11-28"), "2026-11-28")
+    assert "Roll" in near and "Roll" in nxt and "Roll / settle" not in near
+
+
+def test_expiry_day_hole_with_one_reading_is_not_called_settling(monkeypatch):
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: 0)
+    rows = [r for r in _exp_day(-200.0) if not "09:30" <= r["t"][11:16] <= "10:28"]
+    fb = f.fut_blocks(rows, 15, FD)
+    last = fb[fb["expiry"] == "2026-11-27"].iloc[-1]
+    assert last["n_in"] == 1 and last["state"] == "Unclear"
+
+
+def test_roll_share_is_an_upper_bound_from_real_moves():
+    assert f.roll_share(-30_000, 60_000, 100) == 0.5
+    assert f.roll_share(-90_000, 60_000, 100) == 1.0       # capped
+    for a, b in ((30_000, 60_000), (-30_000, -5), (-50, 60_000), (-30_000, 50), (0, 0),
+                 (None, 1e5), (np.nan, 1e5)):
+        assert f.roll_share(a, b, 100) is None
+
+
+def test_expiry_day_chart_gives_the_dying_month_no_view(fut_env, monkeypatch):
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: (e - d).days)
+    st = _draw_fut(_exp_day(-100.0, 200.0))
+    heads = [x for x in st.text if "futures**" in x]
+    assert "closing / settling" in heads[0] and "reads" not in heads[0]
+    assert "live reads **long build** :orange[(part may be rolled in)]" in heads[1]
+    assert "up to 50% of the rise" in st.all and "live, which tends" in st.all
+    # evening file in: both legs official, and still no word on the dying month
+    monkeypatch.setattr(f, "fut_official", lambda c, d: {
+        "2026-11-27": (40_000 * 65.0, -60_000 * 65.0), FE: (170_000 * 65.0, 80_000 * 65.0)})
+    st = _draw_fut(_exp_day(-100.0, 200.0))
+    heads = [x for x in st.text if "futures**" in x]
+    assert "reads" not in heads[0] and "up to 75% of the rise" in st.all
+    # one leg official only: never mix the two sources
+    monkeypatch.setattr(f, "fut_official", lambda c, d: {
+        FE: (170_000 * 65.0, 80_000 * 65.0)})
+    assert "up to 50% of the rise" in _draw_fut(_exp_day(-100.0, 200.0)).all
+    # far from expiry there is no such note
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: 20)
+    t = _draw_fut(_exp_day(-100.0, 200.0, exp="2026-12-24")).all
+    assert "could be positions moved" not in t and "rolled in" not in t
 
 
 # 8 — the block after a hole keeps the state of what was seen in it
