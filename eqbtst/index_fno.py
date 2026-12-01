@@ -2785,7 +2785,7 @@ def _strike_says(lc: int, lp: int, sc: str | None = None, sp: str | None = None)
 
 def drill_table(latest: dict, df: pd.DataFrame, ks: list, center, by: str = "premium",
                 spot=None, check: dict | None = None, expiry_day: bool = False) -> pd.DataFrame:
-    """One row per strike of the bucket (high to low): today's call and put state, judged
+    """One row per strike of the bucket (low to high, as the grids below it): today's call and put state, judged
     since yesterday's close (premium) or since each strike's first IV of the day (IV)."""
     ce, pe = row_sides(latest)
     cum_iv = {}
@@ -2797,7 +2797,7 @@ def drill_table(latest: dict, df: pd.DataFrame, ks: list, center, by: str = "pre
             cum_iv = pr.groupby(["side", "K"])["p"].sum(min_count=1).to_dict()
     near = min(ks, key=lambda k: (abs(k - spot), k)) if spot and ks else None
     rows = []
-    for K in sorted(ks, reverse=True):
+    for K in sorted(ks):
         rec = {"Strike": f"{K:,.0f}" + (" ★" if K == center else "")
                + (" ◀ index" if K == near else "")}
         leans, states, cleans, cstates = [], [], [], []
@@ -5412,7 +5412,7 @@ def _panels_chart(st, long: pd.DataFrame, strikes: list, atm, metric: str, share
     unit, fmt = METRICS[metric][1], METRICS[metric][2]
     long = long.dropna(subset=["v"]).copy()
     long["strike"] = [f"{k:,.0f}" + (" ★ ATM" if k == atm else "") for k in long["K"]]
-    order = [f"{k:,.0f}" + (" ★ ATM" if k == atm else "") for k in sorted(strikes, reverse=True)]
+    order = [f"{k:,.0f}" + (" ★ ATM" if k == atm else "") for k in sorted(strikes)]
     long["g"] = long["side"] + "·" + long["K"].astype(str)
     # a line breaks only where a whole block has no reading (laptop asleep), not between blocks
     long = im._with_segments(long, "t", "g", pd.Timedelta(minutes=(minutes or 0) + 6))
@@ -5451,7 +5451,7 @@ def _heatmap(st, blk: pd.DataFrame, strikes: list, atm, minutes: int):
         return
     b = blk.copy()
     b["strike"] = [f"{k:,.0f}" + (" ★" if k == atm else "") for k in b["K"]]
-    order = [f"{k:,.0f}" + (" ★" if k == atm else "") for k in sorted(strikes, reverse=True)]
+    order = [f"{k:,.0f}" + (" ★" if k == atm else "") for k in sorted(strikes)]
     b["side"] = b["side"].map({"CE": "Calls (CE)", "PE": "Puts (PE)"})
     # colour range = 95th percentile of |change|, clamped: the opening block (counted from
     # yesterday's close) is nearly always the biggest and otherwise washes out every other cell
@@ -5491,7 +5491,7 @@ def _profile(st, latest: dict, strikes: list, atm=None):
     df = pd.DataFrame(recs)
     df["strike"] = [f"{k:,.0f}" + (" ★" if k == atm else "") for k in df["K"]]
     order = [f"{k:,.0f}" + (" ★" if k == atm else "") for k in
-             sorted(strikes, reverse=True)]
+             sorted(strikes)]
     ch = (alt.Chart(df).mark_bar()
           .encode(y=alt.Y("strike:N", sort=order, title=None),
                   x=alt.X("v:Q", title="contracts", stack="zero"),

@@ -1188,18 +1188,59 @@ def test_strike_states_blocks_sum_to_days_change():
     assert (bb["net"] == bb["bull"] - bb["bear"]).all()
 
 
-def test_drill_table_rows_high_to_low_with_markers():
+def test_drill_table_rows_low_to_high_with_markers():
     rows = _session(10)
     df = f.frame(rows)
     ks = [24900.0, 25000.0, 25100.0]
     tab = f.drill_table(rows[-1], df, ks, 25000.0, "premium", 25010.0)
-    assert list(tab["Strike"]) == ["25,100", "25,000 ★ ◀ index", "24,900"]
+    assert list(tab["Strike"]) == ["24,900", "25,000 ★ ◀ index", "25,100"]
+    # by number, not by text or by the order given ("9,950" < "10,000"); each row keeps its
+    # own strike's numbers
+    mix = f.drill_table(rows[-1], df, [25100.0, 9950.0, 24900.0, 10000.0], 25000.0)
+    assert list(mix["Strike"]) == ["9,950", "10,000", "24,900", "25,100"]
+    ce, pe = f.row_sides(rows[-1])
+    for K, r in zip((24900.0, 25000.0, 25100.0), tab.to_dict("records")):
+        assert r["Call OI"] == ce[K]["oi"] and r["Put OI"] == pe[K]["oi"]
     for c in ("Call state", "Put state", "Strike says", "Calls − puts ΔOI", "Put Δ premium"):
         assert c in tab.columns
     tiv = f.drill_table(rows[-1], df, ks, 25000.0, "IV", 25010.0)
     assert "Put Δ IV" in tiv.columns
     r = tiv[tiv["Strike"].str.startswith("25,000")].iloc[0]
     assert r["Put Δ IV"] == pytest.approx(-0.9)                    # 16.0 -> 15.1
+
+
+def test_every_strike_view_runs_low_to_high():
+    """One order on the whole page (user, 1 Dec 2026): small panels, heatmap, OI profile and
+    the 17-strike table, whatever order the strikes arrive in, by number and not by text."""
+    specs = []
+
+    class S:
+        def altair_chart(self, ch, **k):
+            specs.append(ch.to_dict())
+
+        caption = markdown = lambda self, *a, **k: None
+    ks = [10100.0, 9950.0, 10000.0]
+    t = pd.Timestamp("2026-11-06 09:30")
+    long = pd.DataFrame([dict(t=t + pd.Timedelta(minutes=m), K=k, side=sd, v=1.0 + m)
+                         for k in ks for sd in ("CE", "PE") for m in (0, 1)])
+    f._panels_chart(S(), long, ks, 10000.0, next(iter(f.METRICS)), False)
+    f._heatmap(S(), pd.DataFrame([dict(block=t, K=k, side=sd, chg=5.0)
+                                  for k in ks for sd in ("CE", "PE")]), ks, 10000.0, 15)
+    live = {k: dict(oi=100.0, doi=10.0) for k in ks}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(f, "row_sides", lambda row: (live, live))
+        f._profile(S(), {"a": 10000.0}, ks)
+    assert len(specs) == 3
+    orders = [specs[0]["facet"]["sort"]] + [
+        x["spec"]["encoding"]["y"]["sort"] for x in specs[1:]]
+    for o in orders:
+        assert [v.split(" ")[0] for v in o] == ["9,950", "10,000", "10,100"]
+        assert "★" in o[1]
+    # the order names every label the data uses, or Vega would append strays at the end
+    for x, o in zip(specs, orders):
+        assert {r["strike"] for d in x["datasets"].values() for r in d} <= set(o)
+    assert list(f.ladder(_session(2)[-1], None, f.window([24900.0, 25000.0, 25100.0], 25000.0),
+                         "iv")["Strike"]) == [24900.0, 25000.0, 25100.0]
 
 
 def test_strike_says_same_state_both_sides():
