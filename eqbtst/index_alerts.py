@@ -23,6 +23,11 @@ FAILURE RULES
     RECORDED but not pushed: a 10:00 wrong-side strike announced at 13:00 is noise
   * one Windows notification per index per scan (several new alerts are listed in one)
   * expiry day after 14:00: block alerts recorded, not pushed (positions settling)
+  * an alert says OI, premium, IV and volume, then the inferred word
+    (index_fno.probable; what it is worth is in the page's hover). No arrow: after a flagged block the index went the
+    old arrow's way 46-50% of the time (103 sessions, 1 Dec 2026)
+  * ↩ UNDONE: half of an alerted OI change gone within the hour is an alert of its own
+  * while NSE serves two figures for yesterday's OI, the opening-block alert stays silent
   * the toast is a fire-and-forget PowerShell call; it failing never touches capture
   * Windows Focus Assist / Do Not Disturb hides toasts — the 🔔 strip keeps them
 """
@@ -51,6 +56,8 @@ from . import index_mgmt as im
 #   🌡 size   'wild' only;  ↗ wrong-side never (tested: no edge)
 PUSH_BLOCK_X, PUSH_BLOCK_SHARE = 10.0, 0.02
 PUSH_CYCLE_X = 1.5
+PUSH_CYCLE_X_EXP = 3.0    # expiry day sets records easily (26 in 7 index-days vs 31 in 45)
+REC_MIN_ABS = 100         # contracts: smaller blocks are not even recorded (Fin Nifty '+9')
 PUSH_MIN_ABS = 500        # contracts: a ratio on a near-empty chain is not news (26 Nov 2026:
                           # Fin Nifty's fresh Dec contract, '+38 contracts = 19x the day's big blocks')
 SIZE_FROM = dt.time(9, 30)  # 5 minutes in, a 2x ratio is common (20 Nov: 3 indices 'wild' at
@@ -64,7 +71,7 @@ SCAN_FROM, SCAN_TO = dt.time(9, 20), dt.time(15, 31)
 SIZE_LEVELS = ((1.75, "wild"), (1.25, "busy"))
 SIZE_UNTIL = dt.time(11, 0)          # after this the range is most of the day, not a forecast
 SETTLE_FROM = dt.time(14, 0)         # expiry day: block alerts not pushed from here
-ICON = {"size": "🌡", "open": "🌅", "block": "⚡", "cycle": "🏆", "wrong": "↗"}
+ICON = {"size": "🌡", "open": "🌅", "block": "⚡", "cycle": "🏆", "wrong": "↗", "undo": "↩"}
 _LAST: dict = {}
 _STATE = {"toast_fail": 0}
 
@@ -173,9 +180,38 @@ def open_history(code: str, day: dt.date) -> list:
     return out
 
 
-def _ev(code, kind, key, t, text, push=True) -> dict:
-    return dict(id=f"{code}:{kind}:{key}", code=code, kind=kind, t=str(pd.Timestamp(t))[:19],
-                text=text, push=push)
+def _ev(code, kind, key, t, text, push=True, r=None) -> dict:
+    e = dict(id=f"{code}:{kind}:{key}", code=code, kind=kind, t=str(pd.Timestamp(t))[:19],
+             text=text, push=push)
+    if r is not None:                       # what undo_events needs to follow it up
+        e.update(K=float(r["K"]), side=r["side"], d_oi=float(r["d_oi"]),
+                 blk=f"{pd.Timestamp(r['block']):%H:%M}")
+    return e
+
+
+def undo_events(code: str, day: dt.date, rows: list) -> list:
+    """↩ for every STORED ⚡ / 🏆 alert of the day whose OI change is half gone within the hour.
+    From the stored alerts, not from a fresh scan: a record fully taken back drops out of the
+    scan (judgeable calls it a corrected print), and that is the one worth telling."""
+    old = [e for e in load(day, code, latest=True)
+           if e.get("kind") in ("block", "cycle") and e.get("d_oi")]
+    if not old or not rows:
+        return []
+    df, out, nm = f.frame(rows), [], f.DISPLAY.get(code, code)
+    # one change can be both ⚡ and 🏆: one ↩, pushed when either was
+    by: dict = {}
+    for e in old:
+        by.setdefault((e["K"], e["side"], e["blk"]), []).append(e)
+    for (K, side, blk), es in by.items():
+        e = es[-1]
+        tb = f.taken_back(df, K, side, e["t"], e["d_oi"])
+        if tb and tb["t"] is not None:
+            out.append(_ev(code, "undo", f"{K:.0f}:{side}:{blk}", tb["t"],
+                           f"{nm} {blk} · {K:,.0f} {'call' if side == 'CE' else 'put'} OI "
+                           f"{e['d_oi']:+,.0f}: half of it was gone by "
+                           f"{pd.Timestamp(tb['t']):%H:%M}.",
+                           push=any(x.get("pushed") for x in es)))
+    return out
 
 
 def scan(code: str, day: dt.date, rows: list) -> list:
@@ -185,6 +221,8 @@ def scan(code: str, day: dt.date, rows: list) -> list:
     out: list = []
     if not rows:
         return out
+    rows, _, unsettled = f.steady_rows(rows, f.base_truth(
+        code, day, str(rows[-1].get("e", ""))[:10]))
     latest = rows[-1]
     ks, centre, step = ladder_for(rows, code, day)
     if not ks:
@@ -219,44 +257,52 @@ def scan(code: str, day: dt.date, rows: list) -> list:
         # 🌅 the first block, which the day alert never judges: against this index's OWN past
         # opening blocks (the ATM rush makes every open look big against today's ladder)
         ob = opening_block(stt)
-        if ob:
+        if ob and not unsettled:
             hist = open_history(code, day)
             if (len(hist) >= OPEN_MIN_DAYS and abs(ob["d_oi"]) >= PUSH_MIN_ABS
                     and ob["share"] >= float(np.quantile(hist, OPEN_Q))):
                 rank = float(np.mean(np.array(hist) < ob["share"]))
                 out.append(_ev(
                     code, "open", f"{ob['K']:.0f}:{ob['side']}", ob["t"],
-                    f"{nm} 09:15-09:30 · {ob['K']:,.0f} · {f._who(ob['state'], ob['side'])} "
-                    f"{ob['d_oi']:+,.0f} ({ob['share']:.1%} of the ladder's "
+                    f"{nm} 09:15-09:30 · {ob['K']:,.0f} · "
+                    f"{'call' if ob['side'] == 'CE' else 'put'} OI {ob['d_oi']:+,.0f} "
+                    f"({ob['share']:.1%} of the ladder's "
                     f"{'call' if ob['side'] == 'CE' else 'put'} OI) — bigger than "
                     f"{rank:.0%} of the last {len(hist)} sessions' opening blocks. Counts from "
                     "yesterday's close, so NSE's correction of the provisional close can be "
                     "in it."))
         # ⚡ unusual blocks (the page's rule, 15-min blocks)
         al = f.unusual_blocks(stt, MINS)
+        al = al[al["d_oi"].abs() >= REC_MIN_ABS]
+
         for _, r in al.iterrows():
-            ln = plain(f.alert_lines(pd.DataFrame([r]), centre, None, expiry_day, MINS)[0])
+            ln = plain(f.alert_lines(pd.DataFrame([r]), centre, None, expiry_day, MINS, df)[0])
             settle = expiry_day and pd.Timestamp(r["block"]).time() >= SETTLE_FROM
             big = (r["ratio"] >= PUSH_BLOCK_X and (r["share"] or 0) >= PUSH_BLOCK_SHARE
                    and abs(r["d_oi"]) >= PUSH_MIN_ABS and not r["undone"])
-            out.append(_ev(code, "block", f"{r['K']:.0f}:{r['side']}:{r['block']:%H%M}",
-                           r["t"], f"{nm} {ln}", push=big and not settle))
+            key = f"{r['K']:.0f}:{r['side']}:{r['block']:%H%M}"
+            out.append(_ev(code, "block", key, r["t"], f"{nm} {ln}",
+                           push=bool(big and not settle), r=r))
         # 🏆 biggest of the cycle
         try:
             cp = f.cycle_prior(code, day, exp, float(step or 0), MINS)
             if cp["logged"]:
                 rec = f.cycle_records(stt, cp["max"], MINS)
-                for _, r in rec.iterrows():
+                rec = rec[rec["a"] >= REC_MIN_ABS]
+                bar = PUSH_CYCLE_X_EXP if expiry_day else PUSH_CYCLE_X
+                for (_, r), ev in zip(rec.iterrows(), f.evidence(
+                        df, rec, MINS, expiry_day, guess=True)):
                     b = r["beat"]
+                    key = f"{r['side']}:{r['block']:%H%M}:{r['K']:.0f}"
+                    push = bool(r["a"] / b["a"] >= bar and r["a"] >= PUSH_MIN_ABS and not (
+                        expiry_day and pd.Timestamp(r["block"]).time() >= SETTLE_FROM))
                     out.append(_ev(
-                        code, "cycle", f"{r['side']}:{r['block']:%H%M}:{r['K']:.0f}", r["t"],
+                        code, "cycle", key, r["t"],
                         f"{nm} biggest {'call' if r['side'] == 'CE' else 'put'} block of the "
                         f"{exp} contract's cycle: {pd.Timestamp(r['block']):%H:%M} · "
-                        f"{r['K']:,.0f} · {f._who(r['state'], r['side'])} {r['d_oi']:+,.0f} "
-                        f"({r['a'] / b['a']:.1f}x the previous record).",
-                        push=(r["a"] / b["a"] >= PUSH_CYCLE_X and r["a"] >= PUSH_MIN_ABS
-                              and not (
-                            expiry_day and pd.Timestamp(r["block"]).time() >= SETTLE_FROM))))
+                        f"{r['K']:,.0f} · {f.event_text(r['side'], r['d_oi'], ev)} "
+                        f"({r['a'] / b['a']:.1f}x the previous record).", push=push,
+                        r=r))
         except Exception as exc:                             # noqa: BLE001
             f._log_error("alerts", f"{code} cycle: {type(exc).__name__}: {exc}")
 
@@ -363,6 +409,7 @@ def tick(now: dt.datetime | None = None) -> None:
             if now - last_t > dt.timedelta(minutes=STALE_MIN):
                 continue                                 # frozen feed: say nothing
             pushed += record(code, day, scan(code, day, rows), now)
+            pushed += record(code, day, undo_events(code, day, rows), now)
             _beat(code, now)
         except Exception as exc:                             # noqa: BLE001 - never stop capture
             f._log_error("alerts", f"{code}: {type(exc).__name__}: {exc}")
@@ -398,7 +445,7 @@ def render_strip(st, code: str, day: dt.date, latest: dict, live: bool,
         c1, c2, c3 = st.columns([5, 2, 1])
         c1.markdown(f"**🔔 Alerts today — {f.DISPLAY.get(code, code)}** ({len(rows)}) · "
                     ":gray[🌡 size · 🌅 opening block · ⚡ unusual · 🏆 cycle record · "
-                    "↗ wrong-side]")
+                    "↩ undone · ↗ wrong-side]")
         win = c2.toggle("Windows notifications", value=s["windows"], key="if_notify_win",
                         help="The capture process pushes a Windows notification for each new "
                              "alert (page closed or not, laptop on). Focus Assist / Do Not "

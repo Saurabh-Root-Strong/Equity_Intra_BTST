@@ -180,7 +180,9 @@ def score_day(code: str, day: dt.date, expiry: str) -> list:
         latest = _at(rows, when)
         if latest is None or not latest.get("u"):
             continue
-        upto = [r for r in rows if r["t"] <= latest["t"]]
+        # one 'yesterday's OI' per strike, judged only on readings up to the stamp
+        upto = f.steady_rows([r for r in rows if r["t"] <= latest["t"]])[0]
+        latest = upto[-1]
         sig = signals_at(upto, latest, ks, centre, base_row, expiry_day)
         u0 = float(latest["u"])
         rec = dict(v=VERSION, day=day.isoformat(), code=code, e=expiry, stamp=hhmm,

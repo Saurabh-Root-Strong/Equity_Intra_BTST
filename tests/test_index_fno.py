@@ -1417,13 +1417,13 @@ def test_unusual_blocks_flags_only_the_outsized_change():
     assert r["ratio"] == pytest.approx(80.0) and r["share"] == pytest.approx(40_000 / 1.7e6)
     assert bool(r["undone"]) is True and bool(al.iloc[1]["undone"]) is False
     lines = f.alert_lines(al, 25100.0, None, False)
-    assert lines[0].startswith("🟢 **10:15 · 25,200 · put buyers out -25,000**")   # newest first
+    assert lines[0].startswith("▪ **10:15 · 25,200 · put OI -25,000** → can't tell who")   # newest first
     assert "half taken back next block" in lines[1] and "80× the day's big blocks" in lines[1]
     assert "block still running" in f.alert_lines(al, 25100.0, al["block"].max(), False)[0]
     assert "expiry day" not in f.alert_lines(al, 25100.0, None, True)[0]   # 10:15: not settling
     late = al.copy()
     late["block"] = pd.Timestamp("2026-11-11 14:30")
-    assert "expiry day: positions settling" in f.alert_lines(late, 25100.0, None, True)[0]
+    assert "expiry day: " in f.alert_lines(late, 25100.0, None, True)[0]
 
 
 def test_unusual_blocks_needs_a_baseline_and_skips_gaps_and_thin_wings():
@@ -2267,3 +2267,491 @@ def test_fut_lots_tie_exactly_per_contract_or_not_at_all(fut_env):
     fut_env(-500, base=100_030.0)
     t = _draw_fut(_day()).all
     assert "does not tie" in t and "official OI" not in t
+
+
+# ── audit of 1 Dec 2026: one 'yesterday's OI', evidence instead of a word ────────────────
+A, B_ = 273_238.0, 159_464.0                     # the 26,000 call's two figures that morning
+
+
+def _crow(hm, cells, u=26_000.0, d="2026-12-01", e="2026-12-01"):
+    """A compact chain row; cells = {(K, side): (ltp, oi, doi, vol, iv)}."""
+    ks = sorted({k for k, _ in cells})
+    none = [None] * f.NF
+    pack = lambda c: none if c is None else [c[0], 0.0, c[1], c[2], c[3], c[4], None, None]  # noqa: E731
+    return {"t": f"{d}T{hm}", "e": e, "u": u, "a": 26_000.0, "F": u,
+            "k": [[k, *pack(cells.get((k, "CE"))), *pack(cells.get((k, "PE")))] for k in ks],
+            "v": [[k, (cells.get((k, "CE")) or [None] * 5)[4],
+                   (cells.get((k, "PE")) or [None] * 5)[4]] for k in ks]}
+
+
+def _flip_rows(bases, n_k=10):
+    """A reading a minute from 09:19; every strike's yesterday figure follows `bases`."""
+    out = []
+    for i, b in enumerate(bases):
+        oi = 330_000.0 + 1_000 * i
+        out.append(_crow(f"09:{19 + i:02d}:05", {(25_800.0 + 50 * j, sd): (
+            50.0, oi + j, oi + j - (b + j), 1e6 + i, 12.0)
+            for j in range(n_k) for sd in ("CE", "PE")}))
+    return out
+
+
+@pytest.mark.parametrize("seq,want", [
+    ([A, A, B_, B_, A, A, B_, B_, B_, B_, B_], B_),          # the real morning
+    ([A] * 25 + [B_] * 5, B_),                               # a later correction wins
+    ([A] * 25 + [B_] * 4, A),                                # not yet held
+    ([B_] * 30 + [A] + [B_] * 2, B_), ([B_] * 30 + [A], B_),  # one stale reading
+    ([A] * 25 + [B_] * 6 + [A], B_),                         # a glitch must not bring it back
+    ([A, B_], None), ([A, B_, 7.0], None), ([A], A), ([A, A, B_], A), ([], None), ([None, float("nan")], None),
+    ([None, B_, None], B_)])
+def test_settle_base(seq, want):
+    assert f.settle_base(seq) == want
+
+
+def test_every_reader_counts_from_the_settled_figure():
+    rows = _flip_rows([A, A, B_, B_, A, A] + [B_] * 12)
+    steady, base, unsettled = f.steady_rows(rows)
+    assert not unsettled and set(round(v - k[0] / 50 + 516) for k, v in base.items()) == {B_}
+    assert f.frame(rows)["doi"].tolist() == f.frame(steady)["doi"].tolist()
+    for r in (steady, rows):                             # steady rows, and frame() on raw ones
+        d = f.frame(r)
+        assert (d["oi"] - d["doi"]).groupby([d["side"], d["K"]]).nunique().eq(1).all()
+    assert rows[0]["k"][0][4] == 330_000.0 - A            # the log itself is never edited
+    assert steady[0]["k"][0][4] == 330_000.0 - B_
+    s = f.strike_states(f.frame(rows), [26_000.0], 5)
+    now = f.row_sides(steady[-1])[0][26_000.0]["doi"]
+    tot = s[s["side"] == "CE"]["d_oi"].sum()
+    assert tot == pytest.approx(now) == pytest.approx(330_000 + 17_000 - B_)
+    clean = _flip_rows([B_] * 9)
+    assert f.steady_rows(clean)[0][3] is clean[3]         # nothing to change: same rows back
+
+
+def test_unsettled_is_said_only_while_it_flips():
+    assert f.steady_rows(_flip_rows([A, A, B_, B_]))[2]
+    assert f.steady_rows(_flip_rows([A, A, B_, B_, B_, B_]))[2]
+    assert not f.steady_rows(_flip_rows([A, A] + [B_] * 5))[2]
+    assert not f.steady_rows(_flip_rows([B_] * 3))[2] and not f.steady_rows([])[2]
+    one = _flip_rows([B_] * 8)
+    one[5]["k"][0][4] = 1.0                               # one odd strike is not the feed
+    assert not f.steady_rows(one)[2]
+
+
+def test_a_few_odd_strikes_are_not_a_feed_flip():
+    """9-30 Nov 2026 against the evening files: newly listed strikes are served with no OI
+    change ('yesterday' = today's OI, the truth is 0) and 4,600,200 / 65 is not two numbers."""
+    rows = _flip_rows([B_] * 12)
+    for i, r in enumerate(rows):
+        c = r["k"][0]                                      # new strike: 0 first, then tracks
+        c[3], c[4] = 10.0 * i, 10.0 * i if i < 3 else 0.0
+        c = r["k"][1]                                      # new strike, never served as 0
+        c[3], c[4] = 272.0 + 7 * i, 0.0
+        c = r["k"][2]
+        c[3], c[4] = 4_600_200 / 65 + i, i + (1e-11 if i % 2 else 0.0)
+    b, uns = f.session_bases(rows)
+    k = [x[0] for x in rows[0]["k"]]
+    assert b[(k[0], "CE")] == 0.0 and b[(k[1], "CE")] is None and not uns
+    assert b[(k[2], "CE")] == pytest.approx(4_600_200 / 65, abs=1e-3)
+    for src in (rows, f.steady_rows(rows)[0]):
+        d = f.frame(src)
+        z = d[d["side"] == "CE"].groupby("K")["doi"].last()
+        assert z[k[0]] == 110.0 and z[k[1]] == 0.0 and z[k[2]] == pytest.approx(11.0)
+    x = 4_600_200 / 65
+    assert f.settle_base([1.0] * 9 + [x, x + 1e-11] * 5) == pytest.approx(x)
+    late = {i: [50.0 + i] * 20 for i in range(20)} | {"new": [0.0] * 4 + [3.0] * 16}
+    assert f.settle_all(late)["new"] == 0.0               # 3 was held longer, and is wrong
+    assert f.settle_all({}) == {} and f.settle_all({1: []}) == {1: None}
+    # the feed really flips: then the zero of a stale version must not win
+    flip = {i: [0.0] * 3 + [500.0 + i] * 6 for i in range(10)}
+    assert f.settle_all(flip) == {i: 500.0 + i for i in range(10)}
+
+
+def test_the_evening_file_decides_only_when_it_ties():
+    rows = _flip_rows([A] * 8 + [B_] * 2)                 # held long, and wrong
+    keys = {(25_800.0 + 50 * j, sd): j for j in range(10) for sd in ("CE", "PE")}
+    truth = {k: B_ + j for k, j in keys.items()}
+    assert f.session_bases(rows)[0][(26_000.0, "CE")] == A + 4
+    b, uns = f.session_bases(rows, truth)
+    assert b[(26_000.0, "CE")] == B_ + 4 and not uns
+    other = {k: 7.0 + j for k, j in keys.items()}          # another session's file
+    assert f.session_bases(rows, other)[0][(26_000.0, "CE")] == A + 4
+    few = dict(list(truth.items())[:3])
+    k3 = list(few)[0]
+    assert f.session_bases(rows, few)[0][k3] == A + keys[k3]
+
+
+def test_futures_second_version_is_recounted_not_lost():
+    rows = _day("10:00")
+    for r in rows[2:6]:                                    # the same other figure comes back
+        r["F"][FE][3] += 1_085
+    c = f.fut_clean(rows, FD)
+    assert all(r["F"][FE][2] for r in c)
+    assert {r["F"][FE][2] - r["F"][FE][3] for r in c} == {100_000.0}
+    two = [dict(r, F=dict(r["F"], **r2["F"])) for r, r2 in
+           zip(_day("10:00"), _day("10:00", e=FE2, base=20_000.0, step=10.0))]
+    for e, x in ((FE, 650), (FE2, 204)):                   # one reading, every contract off
+        two[3]["F"][e] = list(two[3]["F"][e])
+        two[3]["F"][e][3] += x
+    c = f.fut_clean(two, FD)
+    assert c[3]["F"][FE][2] - c[3]["F"][FE][3] == 100_000.0 and c[3]["F"][FE2][2]
+
+
+# evidence --------------------------------------------------------------------------------
+def _ev_rows(side="CE", dpx=-1.0, div=-0.1, doi=8_000.0, dvol=40_000.0, upto=25, jump=None):
+    """26,000 strike, a reading a minute from 09:15: steady drift in premium, IV, OI, volume."""
+    out = []
+    for m in range(upto):
+        p, iv = 100.0 + dpx * m, 20.0 + div * m
+        if jump:
+            p, iv = jump(m, p, iv)
+        oi = 1e6 + doi * m
+        out.append(_crow(f"09:{15 + m:02d}:30", {(26_000.0, side): (
+            p, oi, oi - 1e6, 1e6 + dvol * m, iv)}))
+    return f.frame(out)
+
+
+def _ev(df, side="CE", mins=5, hm="09:25", exp=False, d=None):
+    cell = pd.DataFrame([dict(K=26_000.0, side=side, block=pd.Timestamp(f"2026-12-01 {hm}"))])
+    return f.evidence(df, cell, mins, exp)[0]
+
+
+@pytest.mark.parametrize("dpx,div,doi,want", [
+    (-1.0, -0.1, 8_000, "Short build-up"), (1.0, 0.1, 8_000, "Long build-up"),
+    (1.0, 0.1, -8_000, "Short covering"), (-1.0, -0.1, -8_000, "Long unwinding")])
+def test_evidence_confirms_when_everything_agrees(dpx, div, doi, want):
+    e = _ev(_ev_rows(dpx=dpx, div=div, doi=doi))
+    assert e["state"] == want and e["why"] == ""
+    assert e["d_px"] == pytest.approx(5 * dpx) and e["div"] == pytest.approx(5 * div)
+    assert e["vol"] == pytest.approx(200_000)
+
+
+@pytest.mark.parametrize("kw,exp,why", [
+    (dict(div=0.1), False, "opposite"), (dict(div=-0.04), False, "just the index"),
+    (dict(div=-0.08), True, "just the index"), (dict(dvol=500_000.0), False, "churn"),
+    (dict(dvol=0.0), False, "churn"), (dict(doi=100.0), False, "hardly moved"),
+    (dict(dpx=0.0), False, "hardly moved"), (dict(upto=15), False, "too early"),
+    (dict(upto=16), False, "too early"), (dict(div=float("nan")), False, "no IV")])
+def test_evidence_refuses_with_the_reason(kw, exp, why):
+    e = _ev(_ev_rows(**kw), exp=exp)
+    assert e["state"] is None and why in e["why"], e
+
+
+def test_evidence_first_block_hole_and_unknown_strike():
+    assert "first block" in _ev(_ev_rows(), hm="09:15")["why"]
+    df = _ev_rows()
+    gap = df[(df["t"].dt.minute < 18) | (df["t"].dt.minute >= 26)]
+    assert "hole" in _ev(gap)["why"]
+    assert _ev(df, side="PE")["why"] == "no readings"
+    assert f.evidence(df, pd.DataFrame(columns=["K", "side", "block"]), 5, False) == []
+
+
+@pytest.mark.parametrize("m0,cut", [(8, "2 min earlier"), (9, "earlier"), (15, "later"),
+                                    (16, "2 min later")])
+def test_evidence_dies_when_a_recut_changes_the_word(m0, cut):
+    """One strong tick near an edge: the block as cut says writers, a re-cut says buyers."""
+    def jump(m, p, iv):
+        return (p + 60.0, iv) if m >= m0 and cut.endswith("later") else \
+            (p - 60.0, iv) if m < m0 and cut.endswith("earlier") else (p, iv)
+    e = _ev(_ev_rows(jump=jump))
+    assert e["state"] is None
+    assert "cut" in e["why"] and cut.split()[-1] in e["why"], e
+
+
+def test_evidence_the_real_1_dec_records_name_nobody():
+    """26,000 call and 25,900 put, 09:20 block, as logged: the page said 'call writers in',
+    'put buyers in', both 'push the index DOWN'; it rose 90 points in the next 6 minutes."""
+    hm = ["09:19:08", "09:20:01", "09:20:59", "09:21:59", "09:22:39", "09:23:35", "09:24:05",
+          "09:25:29", "09:27:15"]
+    ce = [(76.25, 329726, 745009, 12.26), (65.5, 330942, 862371, 11.69),
+          (58.05, 353222, 976750, 12.1), (58.35, 384142, 1071658, 11.8),
+          (68.2, 413450, 1165380, 11.75), (61.0, 415449, 1265690, 11.39),
+          (53.05, 442510, 1336824, 11.51), (60.1, 463171, 1448395, 11.25),
+          (81.95, 475847, 1752459, 11.59)]
+    pe = [(40.7, 212268, 494553, 12.15), (41.45, 223728, 556071, 11.48),
+          (51.8, 236319, 657516, 11.79), (48.0, 251384, 732892, 11.53),
+          (40.45, 266955, 782976, 11.63), (41.35, 276158, 840662, 11.2),
+          (48.45, 284920, 882593, 11.15), (39.5, 292798, 976542, 10.96),
+          (30.35, 299741, 1124182, 11.54)]
+    df = f.frame([_crow(t, {(26_000.0, "CE"): (c[0], c[1], c[1] - 159_464, c[2], c[3]),
+                            (25_900.0, "PE"): (p[0], p[1], p[1] - 152_795, p[2], p[3])})
+                  for t, c, p in zip(hm, ce, pe)])
+    st_ = f.strike_states(df, [25_900.0, 26_000.0], 5)
+    b = st_[st_["block"] == pd.Timestamp("2026-12-01 09:20")].set_index("side")
+    assert b.loc["CE", "d_oi"] == 112_784 and b.loc["PE", "d_oi"] == 72_652
+    cells = b.reset_index()
+    ev = {r.side: e for r, e in zip(cells.itertuples(), f.evidence(df, cells, 5, True))}
+    assert ev["CE"]["state"] is None and "cut" in ev["CE"]["why"]
+    assert ev["PE"]["state"] is None and "opposite" in ev["PE"]["why"]
+    txt = f.event_text("CE", 112_784, ev["CE"])
+    assert "call OI +112,784" in txt and "premium -23.20" in txt and "IV -0.75" in txt
+    assert "can't tell who" in txt and "writers" not in txt
+
+
+def test_evidence_counts_back_the_same_way():
+    df = _ev_rows(upto=40)
+    anc = df["t"].max()
+    s = f.strike_states(df, [26_000.0], 5, "premium", anc)
+    ev = f.evidence(df, s, 5, False, anc)
+    assert "too early" in ev[-1]["why"]
+    assert {e["state"] for e in ev[2:-1]} == {"Short build-up"}
+    for r, e in list(zip(s.itertuples(), ev))[2:-1]:
+        assert e["d_px"] == pytest.approx(r.d_px)
+    # a reading ON the edge belongs to the block it closes (a drift that speeds up shows it)
+    df = _ev_rows(upto=40, jump=lambda m, p, iv: (200.0 - 0.1 * m * m, iv))
+    s = f.strike_states(df, [26_000.0], 5, "premium", df["t"].max())
+    for r, e in list(zip(s.itertuples(), f.evidence(df, s, 5, False, df["t"].max())))[2:]:
+        assert e["d_px"] == pytest.approx(r.d_px)
+
+
+def test_evidence_expiry_afternoon_names_nobody():
+    rows = [_crow(f"14:{m:02d}:30", {(26_000.0, "CE"): (
+        100.0 - m, 1e6 + 8e3 * m, 8e3 * m, 1e6 + 4e4 * m, 20 - 0.2 * m)}) for m in range(30)]
+    df = f.frame(rows)
+    assert "after 14:00" in _ev(df, hm="14:10", exp=True)["why"]
+    assert _ev(df, hm="14:10", exp=False)["state"] == "Short build-up"
+
+
+def test_taken_back_and_notes():
+    def df(ois):
+        return f.frame([_crow(f"09:{20 + i:02d}:00" if i < 40 else f"10:{i - 40:02d}:00", {
+            (26_000.0, "CE"): (50.0, o, 0.0, 1e6, 12.0)}) for i, o in enumerate(ois)])
+    t = "2026-12-01T09:24:00"
+    tb = f.taken_back(df([0, 0, 0, 0, 100, 100, 80, 50, 40, 160]), 26_000.0, "CE", t, 100.0)
+    assert str(tb["t"])[11:16] == "09:27" and f.back_note(tb).endswith("built again since")
+    tb = f.taken_back(df([0, 0, 0, 0, 100, 90, 40]), 26_000.0, "CE", t, 100.0)
+    assert "half of it was gone by 09:26" in f.back_note(tb) and "40%" in f.back_note(tb)
+    tb = f.taken_back(df([100, 100, 100, 100, 0, 20, 60]), 26_000.0, "CE", t, -100.0)
+    assert tb["t"] is not None                                # a closing block refilled
+    tb = f.taken_back(df([0, 0, 0, 0, 100, 95, 110]), 26_000.0, "CE", t, 100.0)
+    assert tb["t"] is None and f.back_note(tb) == ""
+    tb = f.taken_back(df([0] * 4 + [100] * 70 + [10]), 26_000.0, "CE", t, 100.0)
+    assert tb["t"] is None and "10% of it still there" in f.back_note(tb)   # after the hour
+    assert f.taken_back(df([0, 0, 0, 0, 100]), 26_000.0, "CE", t, 100.0) is None
+    assert f.back_note(None) == ""
+    assert "settle" in f.expiry_note(-5) and "settle" not in f.expiry_note(5)
+
+
+def test_no_arrow_and_no_name_in_records_and_alerts(tmpdir_fno, monkeypatch):
+    """The whole 🏆 and ⚡ text on a morning like 1 Dec."""
+    import contextlib
+    import inspect
+    text = []
+
+    class S:
+        session_state = {}
+
+        def markdown(self, x, **k):
+            text.append(x)
+
+        caption = markdown
+
+        def container(self, **k):
+            return contextlib.nullcontext()
+
+        expander = lambda self, *a, **k: contextlib.nullcontext()  # noqa: E731
+    df = _ev_rows(div=0.1, upto=40)
+    stt = f.strike_states(df, [26_000.0], 5)
+    prior = dict(day="2026-11-30", block="13:15", K=25_900.0, d_oi=-100.0, a=100.0,
+                 state="Short covering", lean=1.0)
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 12, 1, 16, 0))
+    monkeypatch.setattr(f, "cycle_prior", lambda *a: dict(
+        prev_exp=dt.date(2026, 11, 23), logged=[dt.date(2026, 11, 26)],
+        missing=[dt.date(2026, 11, 25)], max={"CE": prior}, start_is_log=False))
+    lat = {"t": "2026-12-01T15:29:00", "e": "2026-12-01"}
+    f._cycle_alerts(S(), "NIFTY", stt, 5, 26_000.0, [26_000.0], lat, df)
+    al = pd.DataFrame([dict(block=pd.Timestamp("2026-12-01 09:25"), t=pd.Timestamp(
+        "2026-12-01 09:29:30"), K=26_000.0, side="CE", d_oi=40_000.0, state="Short build-up",
+        lean=-1, ratio=9.0, typical=100.0, share=0.05, gap=False, undone=False)])
+    text += f.alert_lines(al, 26_000.0, None, True, 5, df)
+    body = "\n".join(x for x in text if "Who traded is not" not in x)
+    for word in ("helps the index", "pushes the index", "settling", "writers in",
+                 "🔴", "🟢"):
+        assert word not in body.lower() and word not in body, word
+    assert ">call buyers in<span" in body                     # the bare word; the rest is hover
+    assert "most probable" not in body and "(fair" not in body and "(weak" not in body
+    assert "Fair: the IV is clear, but the premium moved the other way" in body
+    assert body.count('class="ift"') == 4 and "</span>" in body
+    assert "since Thu 26 Nov" in body and "25 Nov not logged" in body
+    assert "since Wed 25 Nov" not in body and "opened on the contract's last day" in body
+    assert all(x.count("**") % 2 == 0 for x in text)
+    import eqbtst.index_alerts as ia
+    src = inspect.getsource(ia.scan)
+    assert "_who(" not in src and "index UP" not in src
+
+
+def _g(d_oi=100.0, cuts=(1, 1, 1, 1, 1), ois=None, state=None, why="IV says the opposite",
+       div=None, d_px=1.0, other=np.nan, exp=False):
+    ois = ois or [d_oi] * 5
+    return f.probable(d_oi, list(zip(map(float, cuts), ois)), dict(
+        state=state, why=why, d_px=d_px, div=float(cuts[0]) if div is None else div), other, exp)
+
+
+@pytest.mark.parametrize("d_oi,iv,word", [(9.0, 1, "Long build-up"), (9.0, -1, "Short build-up"),
+                                          (-9.0, 1, "Short covering"), (-9.0, -1, "Long unwinding")])
+def test_probable_is_oi_then_iv_not_premium(d_oi, iv, word):
+    g = _g(d_oi, [iv] * 5, d_px=-99.0 * iv)
+    assert g == dict(guess=word, strength="fair", votes=(5, 5), basis="IV")
+
+
+def test_probable_strength():
+    nan = float("nan")
+    assert _g(state="Long build-up", why="")["strength"] == "strong"
+    assert _g(cuts=(1, 1, 1, 1, -1))["strength"] == "fair"
+    assert _g(cuts=(1, 1, 1, -1, -1))["strength"] == "weak"
+    assert _g(cuts=(-1, 1, 1, 1, 1)) == dict(guess="Long build-up", strength="weak",
+                                             votes=(4, 5), basis="IV")   # the shown cut differs
+    assert _g(cuts=(1, 1, 1, 1, 1), ois=[100, 100, -5, 100, 100])["strength"] == "weak"
+    assert _g(cuts=(1, 1, 1, 1, 1), ois=[100, 100, nan, 100, 100])["strength"] == "weak"
+    for why in ("too early: x", "churn: x", "a hole in the log", "expiry day after 14:00: x",
+                "IV moved under 0.25", "OI or premium hardly moved"):
+        assert _g(why=why)["strength"] == "weak", why
+    assert _g(why="changes when the block is cut 1 min later")["strength"] == "fair"
+    small = [0.24] * 5
+    assert _g(cuts=small)["strength"] == "weak"
+    assert _g(cuts=[0.3] * 5)["strength"] == "fair"
+    assert _g(cuts=[0.3] * 5, exp=True)["strength"] == "weak"
+    assert _g(cuts=[0.6] * 5, exp=True)["strength"] == "fair"
+
+
+def test_probable_fallbacks_and_nothing():
+    nan = float("nan")
+    none = [nan] * 5
+    assert _g(cuts=none, div=nan, other=-2.0)["basis"] == "other side"
+    assert _g(cuts=none, div=nan, other=-2.0)["guess"] == "Short build-up"
+    g = _g(cuts=none, div=nan, d_px=-1.0)
+    assert g == dict(guess="Short build-up", strength="weak", votes=(0, 5), basis="premium")
+    assert _g(cuts=none, div=nan, d_px=0.0)["guess"] is None
+    assert _g(cuts=none, div=nan, d_px=nan)["guess"] is None
+    assert _g(0.0)["guess"] is None and _g(nan)["guess"] is None
+    assert _g(cuts=(1e-9, 0, 0, 0, 0), d_px=-1.0)["basis"] == "premium"   # float dust is no sign
+    assert _g(cuts=(1, -1, 0, 0, 0))["guess"] == "Long build-up"           # tie: the shown cut
+    assert _g(cuts=(0, -1, 1, 0, 0))["guess"] == "Short build-up"          # ... then the first
+    # a confirmed reading is never contradicted by the vote
+    assert _g(cuts=(-1,) * 5, state="Long build-up", why="")["guess"] == "Long build-up"
+
+
+def test_probable_on_the_real_line_and_its_boxes():
+    """The whole chain -> evidence -> text path, with every number in the boxes."""
+    df = _ev_rows(div=0.1, upto=40)
+    s = f.strike_states(df, [26_000.0], 5)
+    c = s[(s["block"] == pd.Timestamp("2026-12-01 09:25")) & (s["side"] == "CE")]
+    e = f.evidence(df, c, 5, False, guess=True)[0]
+    plain = f.evidence(df, c, 5, False)[0]
+    assert {k: e[k] for k in plain if k != "why"} == pytest.approx(
+        {k: v for k, v in plain.items() if k != "why"}) and e["why"] == plain["why"]
+    assert e["guess"] == "Long build-up" and e["strength"] == "fair" and e["votes"] == (5, 5)
+    assert e["px"][1] - e["px"][0] == pytest.approx(e["d_px"])
+    assert e["iv"][1] - e["iv"][0] == pytest.approx(e["div"])
+    assert e["atm"] == pytest.approx(e["div"])               # this IS the ATM strike
+    t = f.ev_tips("CE", e)
+    assert set(t) == {"px", "iv", "vol", "who"}
+    assert f"{e['px'][0]:,.2f} to {e['px'][1]:,.2f}" in t["px"]
+    assert "dearer" in t["iv"] and "with the whole chain" in t["iv"]
+    assert "OPENED" in t["who"] and "5 of 5 cuts" in t["who"] and "Fair" in t["who"]
+    for x in t.values():                                     # would break the line's markdown
+        assert not any(q in x for q in ("**", " → ", " · ", "<", ":orange", "index UP"))
+    a, b = f.event_text("CE", 1.0, e), f.event_text("CE", 1.0, e, True)
+    import re
+    assert "<" not in a
+    assert re.sub(r"</?span[^>]*>", "", re.sub(r'<span class="ift">.*?</span>', "", b)) == a
+    assert b.count("<span") == b.count("</span>") == 8
+    # first block of the day: nothing before it to compare with
+    c = s[(s["side"] == "CE")].sort_values("block").head(1)
+    e0 = f.evidence(df, c, 5, False, guess=True)[0]
+    assert "can't tell who: the session's first block" in f.event_text("CE", 1.0, e0, True)
+    assert f.ev_tips("CE", e0) == {}
+
+
+def test_tips_say_what_the_index_did_and_warn_on_expiry():
+    base = dict(d_px=5.0, div=-1.0, vol=100.0, state=None, why="expiry day after 14:00: x",
+                guess="Short build-up", strength="weak", votes=(4, 5), basis="IV",
+                px=(10.0, 15.0), iv=(20.0, 19.0), doi=50.0, atm=0.5)
+    up = lambda sd, du, **k: f.ev_tips(sd, dict(base, d_u=du, **k))  # noqa: E731
+    assert "that way" in up("CE", 10.0)["px"] and "OTHER way" in up("CE", -10.0)["px"]
+    assert "OTHER way" in up("PE", 10.0)["px"] and "that way" in up("PE", -10.0)["px"]
+    assert "way" not in up("CE", 0.0)["px"] and "index moved" not in up("CE", np.nan)["px"]
+    assert "cheaper" in up("CE", 1.0)["iv"] and "1.50 points below" in up("CE", 1.0)["iv"]
+    assert "weak hint" in up("CE", 1.0)["iv"]
+    assert "weak hint" not in up("CE", 1.0, why="")["iv"]
+    assert "noise" in up("CE", 1.0, iv=(20.0, 20.04))["iv"]
+    assert "At-the-money" not in up("CE", 1.0, atm=np.nan)["iv"]
+    assert "iv" not in up("CE", 1.0, iv=(np.nan, 19.0)) and "px" not in up("CE", 1.0, px=(None, 1.0))
+    assert "50.0%" in up("CE", 1.0)["vol"] and "vol" not in up("CE", 1.0, vol=0.0)
+    assert "CLOSED" in up("CE", 1.0, doi=-50.0)["who"]
+    assert "other side" in up("CE", 1.0, basis="other side")["who"]
+    assert "premium alone" in up("CE", 1.0, basis="premium")["who"]
+
+
+def test_a_running_block_is_too_early_not_a_hole():
+    df = _ev_rows(upto=12)                                   # the last reading is 09:27
+    e = _ev(df)
+    assert "too early" in e["why"]
+    s = f.strike_states(df, [26_000.0], 15)
+    c = s[s["block"] == s["block"].max()]
+    for x in f.evidence(df, c, 15, False, guess=True):
+        assert "hole" not in x["why"] and x.get("strength", "weak") in ("weak", "")
+
+
+def test_evidence_hands_probable_the_right_numbers(monkeypatch):
+    """The block as shown first, the OTHER side's IV, and the index move with its sign."""
+    rows = []
+    for m in range(40):
+        r = _crow(f"09:{15 + m:02d}:30", {
+            (26_000.0, "CE"): (100.0 - m, 1e6 + 800.0 * m * m, 800.0 * m * m, 1e6 + 5e4 * m,
+                               20 - 0.1 * m),
+            (26_000.0, "PE"): (50.0 + m, 1e6, 0.0, 1e6, 30 + 0.2 * m)})
+        r["u"] = 26_000.0 + 2.0 * m
+        rows.append(r)
+    df = f.frame(rows)
+    s = f.strike_states(df, [26_000.0], 5)
+    c = s[(s["block"] == pd.Timestamp("2026-12-01 09:25")) & (s["side"] == "CE")]
+    got = []
+    real = f.probable
+    monkeypatch.setattr(f, "probable", lambda *a: got.append(a) or real(*a))
+    e = f.evidence(df, c, 5, False, guess=True)[0]
+    d_oi, cuts, _, other, _ = got[0]
+    assert len(cuts) == 1 + len(f.EV_CUTS)
+    assert cuts[0] == pytest.approx((e["div"], d_oi)) and cuts[1][1] != pytest.approx(d_oi)
+    assert other == pytest.approx(0.2 * 5) and e["div"] == pytest.approx(-0.1 * 5)
+    assert e["d_u"] == pytest.approx(10.0)
+
+
+def test_a_young_running_block_is_too_early_not_a_hole():
+    df = _ev_rows(upto=18)                # the 09:30 15-min block has 3 readings, ends 09:45
+    s = f.strike_states(df, [26_000.0], 15)
+    c = s[s["block"] == s["block"].max()]
+    assert len(c) and all("too early" in x["why"] for x in f.evidence(df, c, 15, False))
+
+
+@pytest.mark.parametrize("votes,basis,says", [
+    ((3, 5), "IV", "only 3 of 5 cuts"), ((4, 5), "IV", "OI change itself flips"),
+    ((0, 5), "premium", "no usable IV")])
+def test_a_weak_reading_says_why_it_is_weak(votes, basis, says):
+    ev = dict(strength="weak", why="IV says the opposite", votes=votes, basis=basis)
+    assert says in f._why(ev)
+    assert "premium moved the other way" in f._why(dict(ev, strength="fair"))
+    assert f._why(dict(ev, why="churn: x")) == "churn: x"
+    assert f._why(dict(ev, why="")) == "nothing confirms it"
+
+
+def test_hover_box_escapes_and_stays_off_for_notifications():
+    assert f._tip("a", "b", False) == "a" and f._tip("a", "", True) == "a"
+    assert "&lt;b&gt; &amp;" in f._tip("a", "<b> &", True)
+    got = []
+
+    class S:
+        def markdown(self, x, **k):
+            got.append((x, k))
+    f.tip_line(S(), "plain")
+    f.tip_line(S(), f._tip("a", "b", True))
+    assert got[0][0] == "plain" and got[1][0].startswith('<span class="ifl">')
+    assert got[1][1]["unsafe_allow_html"] and "<style" not in got[1][0]
+
+
+def test_grid_fades_what_cannot_be_told():
+    df = _ev_rows(upto=40)
+    s = f.strike_states(df, [26_000.0], 5)
+    d = f.add_proof(s, df, 5, False, "premium")
+    assert d["sure"].tolist()[0] is False or not d["sure"].iloc[0]
+    assert d["sure"].iloc[2:-1].all() and not d["sure"].iloc[-1]
+    assert all(x.startswith("can't tell") for x in d.loc[~d["sure"], "proof"])
+    assert f.add_proof(s, df, 5, False, "IV")["sure"].all()
+    assert "sure" not in s

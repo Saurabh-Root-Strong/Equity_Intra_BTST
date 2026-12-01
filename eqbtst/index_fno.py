@@ -1300,6 +1300,121 @@ def compress_old_logs(today: dt.date | None = None) -> int:
 
 
 # ── analytics ─────────────────────────────────────────────────────────────────────────
+BASE_RUN = 5              # readings in a row a 'yesterday OI' must hold to be believed
+
+
+def settle_base(seq) -> float | None:
+    """Yesterday's OI out of one strike-side's (OI − change) readings, oldest first. It is one
+    number, but NSE can serve two versions of it at the open (1 Dec 2026, 09:19-09:24, all four
+    indices: the 26,000 call flipped 273,238 / 159,464 four times). The most recent value that
+    held BASE_RUN readings in a row; until one has, the most frequent (ties: the newest); None
+    (leave the readings alone) when no value repeats."""
+    v = [round(x, 3) for x in seq if x is not None and x == x]    # 70,772.3076923 is one value
+    if not v:
+        return None
+    run, best = 0, None
+    for i, x in enumerate(v):
+        run = run + 1 if i and x == v[i - 1] else 1
+        if run >= BASE_RUN:
+            best = x
+    if best is not None:
+        return best
+    n: dict = {}
+    for i, x in enumerate(v):
+        n[x] = (n.get(x, (0, 0))[0] + 1, i)
+    x = max(n, key=lambda k: n[k])
+    return x if n[x][0] > 1 or len(n) == 1 else None      # nothing ever repeated: unknown
+
+
+FLIP_SHARE = 0.20         # of the strike-sides must show two figures: then it is the FEED
+
+
+def settle_all(seqs: dict) -> dict:
+    """{key: yesterday's OI, or None = leave alone} for a whole chain. Two figures on much of
+    the chain is NSE serving two versions (settle_base). On a few strikes alone it is not: a
+    NEWLY LISTED strike is served with no OI change, so its 'yesterday' tracks its OI — checked
+    against the evening files (9-30 Nov 2026) the truth there is 0, and believing the newest
+    held figure was wrong 22 times of 31. Such a strike gets 0 if 0 was ever served, else it
+    is left as NSE gives it."""
+    s = {k: [round(x, 3) for x in v if x is not None and x == x] for k, v in seqs.items()}
+    many = {k for k, v in s.items() if len(set(v)) > 1}
+    flip = len(many) > FLIP_SHARE * max(sum(bool(v) for v in s.values()), 1)
+    return {k: (None if not v else v[-1] if k not in many else settle_base(v) if flip
+                else 0.0 if 0.0 in v else None) for k, v in s.items()}
+
+
+_TRUTH: dict = {}
+
+
+def base_truth(code: str, day: dt.date, expiry: str) -> dict:
+    """{(K, side): yesterday's official OI in contracts} from the PREVIOUS session's evening
+    file; {} until it is in. A found file is kept, a miss is asked again after 30 minutes."""
+    key = (code, day, expiry)
+    hit = _TRUTH.get(key)
+    if hit and (hit[0] or time.time() - hit[1] < 1800):
+        return hit[0]
+    out: dict = {}
+    try:
+        ps = prev_session(code, day)
+        lot = LOT_FALLBACK.get(code)
+        if ps and lot:
+            out = {k: v[0] / lot for k, v in (opt_official(code, ps).get(expiry) or {}).items()}
+    except Exception:                                        # noqa: BLE001
+        out = {}
+    _TRUTH[key] = (out, time.time())
+    return out
+
+
+def session_bases(rows: list, truth: dict | None = None) -> tuple:
+    """({(K, side): yesterday's OI}, unsettled). Point in time: only `rows`. An official
+    figure is used only when it EQUALS a value NSE served for that strike, and only when that
+    is so for TIE_SHARE of the strikes (else it is another session's file). unsettled = more
+    than a fifth of the strike-sides changed their figure within the last BASE_RUN readings."""
+    seq: dict = {}
+    for r in rows or []:
+        for k in r.get("k") or []:
+            if len(k) < 1 + 2 * NF:
+                continue
+            for side, off in (("CE", 1), ("PE", 1 + NF)):
+                oi, doi = k[off + 2], k[off + 3]
+                if oi is not None and doi is not None:
+                    seq.setdefault((float(k[0]), side), []).append(oi - doi)
+    base = settle_all(seq)
+    if truth:
+        chk = [k for k in seq if k in truth and truth[k] > 0]
+        hit = [k for k in chk if any(abs(x - truth[k]) < 0.5 for x in seq[k])]
+        if len(chk) >= TIE_MIN and len(hit) >= TIE_SHARE * len(chk):
+            base.update({k: next(x for x in seq[k] if abs(x - truth[k]) < 0.5) for k in hit})
+            return base, False
+    moved = [len({round(x, 3) for x in v[-BASE_RUN:]}) > 1 for v in seq.values()]
+    return base, bool(moved) and sum(moved) > FLIP_SHARE * len(moved)
+
+
+def rebase_row(row: dict | None, base: dict) -> dict | None:
+    """The row with every OI change counted from `base` (a copy when anything differs)."""
+    if not row or not base:
+        return row
+    ks, dirty = [], False
+    for k in row.get("k") or []:
+        k2 = k
+        if len(k) >= 1 + 2 * NF:
+            for side, off in (("CE", 1), ("PE", 1 + NF)):
+                oi, doi, b = k[off + 2], k[off + 3], base.get((float(k[0]), side))
+                if oi is not None and doi is not None and b is not None and \
+                        abs(oi - doi - b) > 0.5:
+                    k2 = list(k2)
+                    k2[off + 3] = oi - b
+                    dirty = True
+        ks.append(k2)
+    return dict(row, k=ks) if dirty else row
+
+
+def steady_rows(rows: list, truth: dict | None = None) -> tuple:
+    """(rows on one 'yesterday's OI' per strike, bases, unsettled)."""
+    base, unsettled = session_bases(rows, truth)
+    return [rebase_row(r, base) for r in rows or []], base, unsettled
+
+
 def frame(rows: list) -> pd.DataFrame:
     """Log rows -> long frame: t, u (spot), a (row ATM), K, side, *FIELDS."""
     recs = []
@@ -1324,6 +1439,18 @@ def frame(rows: list) -> pd.DataFrame:
     df = pd.DataFrame(recs, columns=["t", "u", "a", "K", "side", *FIELDS, "IV"])
     for c in (*FIELDS, "IV"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
+    # one 'yesterday's OI' per strike-side, whoever built the rows (see settle_base)
+    b = (df["oi"] - df["doi"]).round(3)
+    many = b.groupby([df["side"], df["K"]]).transform("nunique") > 1
+    if many.any():
+        w = df.assign(b=b).sort_values("t", kind="stable")
+        pick = settle_all({k: g["b"].tolist() for k, g in w.groupby(["side", "K"])})
+        for k, g in w[many.reindex(w.index)].groupby(["side", "K"]):
+            x = pick[k]
+            if x is None:
+                continue
+            ok = g["b"].notna()
+            df.loc[g.index[ok], "doi"] = g.loc[ok, "oi"] - x
     return df
 
 
@@ -2038,35 +2165,356 @@ def unusual_blocks(states: pd.DataFrame, minutes: int, x: float = ALERT_X,
     return pd.DataFrame(out, columns=cols)
 
 
+EV_CUTS = (-2, -1, 1, 2)   # the block is re-cut this many minutes earlier / later
+EV_IV, EV_IV_EXP = 0.25, 0.50      # vol pts the strike's IV must move the label's way
+EV_EXP_UNTIL = dt.time(14, 0)      # expiry day: later, IV is not evidence of anything
+EV_HOLE = 5                        # min: a block edge with no reading this near is a hole
+
+
+def evidence(df: pd.DataFrame, cells: pd.DataFrame, minutes: int, expiry_day: bool,
+             anchor=None, upto=None, guess: bool = False) -> list:
+    """What is known about each strike-side block, and whether it supports naming WHO.
+
+    OI and premium cannot say it: every new contract has a buyer and a writer, and a premium
+    mostly follows the index (94% of cells, 13 sessions to 1 Dec 2026). So the four words are
+    an inference, kept only when all of this holds (else None and the reason):
+      the block is over, with a reading near both edges;
+      the OI change is not churn (≥ CHURN_FRESH of what was traded);
+      the strike's own IV moved the label's way by EV_IV (expiry day EV_IV_EXP, before 14:00);
+      the label is the same when the block is cut 1 and 2 minutes earlier and later — on
+      1 Dec 2026 a cut 1 minute later turned 'call writers in +112,784' into call buyers.
+    Returns [{d_px, div, vol, state (confirmed or None), why}] in the order of `cells`; with
+    guess=True also the most probable reading and the numbers behind it (see probable)."""
+    out, cache = [], {}
+    if cells.empty:
+        return out
+    w = df if upto is None else df[df["t"] <= upto]
+    need = set(zip(cells["K"], cells["side"]))
+    if guess:                                        # the ATM strikes and the other side too
+        need = set(zip(w["K"], w["side"]))
+        Ks = np.array(sorted(w["K"].unique()), dtype=float)
+        spot = w.dropna(subset=["u"]).groupby("t")["u"].first().sort_index()
+        su, sv = spot.index.values.astype("datetime64[ns]"), spot.to_numpy(float)
+    for (side, K), g in w.groupby(["side", "K"]):
+        if (K, side) in need:
+            g = g.sort_values("t").dropna(subset=["oi"])
+            cache[(K, side)] = (g["t"].values.astype("datetime64[ns]"),
+                                g[["oi", "ltp", "IV", "vol"]].to_numpy(float))
+    T = w["t"].max() if len(w) else pd.NaT
+    m, one = pd.Timedelta(minutes=minutes), pd.Timedelta(minutes=1)
+    how = "left" if anchor is None else "right"     # [start, end) forward, (start, end] back
+    for r in cells.itertuples():
+        e = dict(d_px=np.nan, div=np.nan, vol=np.nan, state=None, why="")
+        out.append(e)
+        tv = cache.get((r.K, r.side))
+        a, b = pd.Timestamp(r.block), pd.Timestamp(r.block) + m
+        if tv is None or not len(tv[0]):
+            e["why"] = "no readings"
+            continue
+        t, v = tv
+
+        def at(x):
+            i = int(np.searchsorted(t, np.datetime64(x), side=how)) - 1
+            return (None, None) if i < 0 else (v[i], (x - pd.Timestamp(t[i])) / one)
+        (v0, g0), (v1, g1) = at(a), at(b)
+        if v0 is None or v1 is None:
+            e["why"] = "the session's first block (counts from yesterday)"
+            continue
+        e["d_px"], e["div"], e["vol"] = v1[1] - v0[1], v1[2] - v0[2], v1[3] - v0[3]
+        st0 = build_state(r.side, v1[0] - v0[0], v1[1] - v0[1], v1[0], "premium", BLOCK_FLOOR)[0]
+        close = a.normalize() + pd.Timedelta(hours=15, minutes=30)
+        late = b + one * max(EV_CUTS)
+        if st0 not in STATE_NAME.values():
+            e["why"] = "OI or premium hardly moved"
+        elif T < min(late, close - one * 2):
+            e["why"] = "too early: the block must end and 2 more minutes pass"
+        elif g0 > EV_HOLE or (g1 > EV_HOLE and b <= close):
+            e["why"] = "a hole in the log at the block's edge"
+        elif not e["vol"] > 0 or abs(v1[0] - v0[0]) < CHURN_FRESH * e["vol"]:
+            e["why"] = "churn: almost nothing of what was traded stayed as OI"
+        elif expiry_day and b.time() > EV_EXP_UNTIL:
+            e["why"] = "expiry day after 14:00: IV proves nothing"
+        elif not np.isfinite(e["div"]):
+            e["why"] = "no IV to check"
+        else:
+            need_iv = EV_IV_EXP if expiry_day else EV_IV
+            up = st0 in ("Long build-up", "Short covering")
+            if abs(e["div"]) < need_iv:
+                e["why"] = f"IV moved under {need_iv:g}: the premium move is just the index"
+            elif (e["div"] > 0) != up:
+                e["why"] = "IV says the opposite"
+            else:
+                for c in EV_CUTS:
+                    (x0, _), (x1, _) = at(a + one * c), at(b + one * c)
+                    sc = None if x0 is None or x1 is None else build_state(
+                        r.side, x1[0] - x0[0], x1[1] - x0[1], x1[0], "premium", BLOCK_FLOOR)[0]
+                    if sc != st0:
+                        e["why"] = f"changes when the block is cut {abs(c)} min " + (
+                            "earlier" if c < 0 else "later")
+                        break
+                else:
+                    e["state"] = st0
+        if guess:
+            def d_iv(key):
+                q = cache.get(key)
+                if q is None or not len(q[0]):
+                    return np.nan
+                i, j = (int(np.searchsorted(q[0], np.datetime64(x), side=how)) - 1
+                        for x in (a, b))
+                return float(q[1][j][2] - q[1][i][2]) if i >= 0 else np.nan
+            cuts = []
+            for c in (0, *EV_CUTS):
+                (x0, _), (x1, _) = at(a + one * c), at(b + one * c)
+                cuts.append((np.nan, np.nan) if x0 is None or x1 is None else
+                            (float(x1[2] - x0[2]), float(x1[0] - x0[0])))
+            e["doi"] = float(v1[0] - v0[0])
+            e.update(probable(e["doi"], cuts, e, d_iv((r.K, "PE" if r.side == "CE" else "CE")),
+                              expiry_day))
+            i, j = (int(np.searchsorted(su, np.datetime64(x), side=how)) - 1 for x in (a, b))
+            u0, u1 = (sv[i], sv[j]) if i >= 0 else (np.nan, np.nan)
+            near = Ks[np.argsort(np.abs(Ks - u0))[:2]] if np.isfinite(u0) else []
+            z = [x for x in (d_iv((k, sd)) for k in near for sd in ("CE", "PE"))
+                 if np.isfinite(x)]
+            e.update(px=(v0[1], v1[1]), iv=(v0[2], v1[2]), d_u=float(u1 - u0),
+                     atm=float(np.mean(z)) if z else np.nan)
+    return out
+
+
+PROB_IV = 0.05            # vol pts: under this the IV sign survives 56% of re-cuts = noise
+
+
+def probable(d_oi: float, cuts: list, ev: dict, other_iv: float, expiry_day: bool) -> dict:
+    """The MOST PROBABLE reading, always, with what it is worth (user, 1 Dec 2026: 'better to
+    say something'). {guess, strength, votes, basis}. `cuts` = [(IV change, OI change)] of the
+    block as shown, then of its re-cuts (EV_CUTS).
+
+    Opened / closed is a fact (the OI sign). Buyers or writers: did the option get dearer or
+    cheaper for its risk — the sign of its IV, by majority of the block and its re-cuts. IV,
+    not premium: against NSE's participant file (73 sessions to 30 Nov 2026), where the two
+    disagreed IV had the Clients' net side right on 64-66% of days, premium on 34-36%. IV
+    against the ATM strikes did better there but is less stable on one-minute data (5-min
+    blocks: 61-63% of re-cuts keep the word, plain IV 71-73%), so it is shown, not used.
+
+    strong = evidence() confirmed it. fair = IV moved enough, 4 of the 5 cuts agree, the OI
+    sign holds in all of them, nothing else disqualifies the block. weak = the rest. No hit
+    rate per strength: nobody publishes who traded one strike in one block."""
+    none = dict(guess=None, strength="", votes=(0, 0), basis="")
+    if not d_oi or not np.isfinite(d_oi):
+        return none
+    sg = [np.sign(round(x, 4)) for x, _ in cuts if np.isfinite(x)]
+    sg = [x for x in sg if x]
+    if ev["state"]:
+        up, basis = ev["state"] in ("Long build-up", "Short covering"), "IV"
+    elif sg:
+        first = np.sign(round(cuts[0][0], 4)) if np.isfinite(cuts[0][0]) else 0
+        up, basis = (sum(sg) or first or sg[0]) > 0, "IV"
+    elif np.isfinite(other_iv) and round(other_iv, 4):
+        up, basis = other_iv > 0, "other side"
+    elif np.isfinite(ev["d_px"]) and ev["d_px"]:
+        up, basis = ev["d_px"] > 0, "premium"
+    else:
+        return none
+    word = (("Long build-up" if up else "Short build-up") if d_oi > 0 else
+            ("Short covering" if up else "Long unwinding"))
+    n = sum((x > 0) == up for x in sg) if basis == "IV" else 0
+    oi_ok = all(np.isfinite(o) and np.sign(o) == np.sign(d_oi) for _, o in cuts)
+    need = EV_IV_EXP if expiry_day else EV_IV
+    soft = ev["why"].startswith(("IV says", "changes when"))
+    if ev["state"]:
+        s = "strong"
+    elif (basis == "IV" and soft and n >= 4 and oi_ok and np.isfinite(ev["div"])
+          and abs(ev["div"]) >= need and (ev["div"] > 0) == up):
+        s = "fair"
+    else:
+        s = "weak"
+    return dict(guess=word, strength=s, votes=(n, len(cuts)), basis=basis)
+
+
+TIP_CSS = """<style>
+.ifl{position:relative;display:block}
+.ifh{border-bottom:1px dotted #8b98a5;cursor:help}
+.ifh>.ift{display:none;position:absolute;left:0;top:100%;z-index:9999;max-width:640px;
+padding:8px 12px;border-radius:6px;background:#22303f;color:#f2f5f8;font-size:13px;
+font-weight:400;line-height:1.45;border:1px solid #5b6b7b;white-space:normal}
+.ifh:hover>.ift,.ifh:focus>.ift{display:block}
+</style>"""
+
+
+def _tip(text: str, tip: str, on: bool) -> str:
+    """Text with a hover box (focusable: a tap works too). Plain text when `on` is False
+    (notifications)."""
+    if not on or not tip:
+        return text
+    tip = tip.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return f'<span class="ifh" tabindex="0">{text}<span class="ift">{tip}</span></span>'
+
+
+def tip_line(st, ln: str) -> None:
+    """One alert line with its hover boxes (they open under the whole line). The page draws
+    TIP_CSS once per box: a <style> on the line itself would stop its markdown."""
+    st.markdown(f'<span class="ifl">{ln}</span>' if 'class="ifh"' in ln else ln,
+                unsafe_allow_html=True)
+
+
+def ev_tips(side: str, ev: dict) -> dict:
+    """{px, iv, vol, who}: what each number of the line says, in plain words."""
+    nm, t = "call" if side == "CE" else "put", {}
+    fin = lambda x: x is not None and np.isfinite(x)  # noqa: E731
+    px, iv, du, atm = (ev.get(k) for k in ("px", "iv", "d_u", "atm"))
+    if px and all(map(fin, px)):
+        s = f"This {nm} went from {px[0]:,.2f} to {px[1]:,.2f} in the block."
+        if fin(du):
+            s += f" The index moved {du:+,.1f} points"
+            d = np.sign(du) * (1 if side == "CE" else -1) * np.sign(px[1] - px[0])
+            s += (", which by itself moves this premium that way. So the premium alone does "
+                  "not say who traded." if d > 0 else
+                  ", which by itself moves this premium the OTHER way. Something besides the "
+                  "index moved it: demand, supply, or time value running out." if d < 0 else ".")
+        t["px"] = s
+    if iv and all(map(fin, iv)):
+        d = iv[1] - iv[0]
+        s = (f"IV is the price with the index move taken out. It went from {iv[0]:.2f} to "
+             f"{iv[1]:.2f}: ")
+        s += (f"under {PROB_IV} is noise, close to a coin flip." if abs(d) < PROB_IV else
+              "dearer, which points to buyers pushing (or writers buying back)." if d > 0 else
+              "cheaper, which points to writers pushing (or buyers selling out).")
+        if fin(atm):
+            s += f" At-the-money IV moved {atm:+.2f} in the same minutes, so "
+            s += ("this strike moved with the whole chain, which is less telling."
+                  if abs(d - atm) < EV_IV else f"this strike moved {abs(d - atm):.2f} points "
+                  f"{'above' if d > atm else 'below'} the chain.")
+        if ev["why"].startswith("expiry day after"):
+            s += (" On expiry afternoon almost no time value is left and IV jumps on one tick: "
+                  "a weak hint only.")
+        t["iv"] = s
+    if fin(ev.get("vol")) and ev["vol"] > 0 and fin(ev.get("doi")):
+        sh = abs(ev["doi"]) / ev["vol"]
+        t["vol"] = (f"{ev['vol']:,.0f} contracts traded and OI changed by {abs(ev['doi']):,.0f} "
+                    f"({sh:.1%} of it). The rest changed hands, or was opened and closed inside "
+                    "the block. Volume cannot separate big from small players: of index-option "
+                    "volume about 53% is prop desks, 40% clients and 7% FII (Jun-Nov 2026).")
+    if ev.get("guess"):
+        n, m = ev["votes"]
+        g = PLAIN_STATE[ev["guess"]].lower()
+        s = f"Contracts were {'OPENED' if ev['doi'] > 0 else 'CLOSED'}: the OI says so. "
+        s += {"IV": f"Buyers or writers comes from IV: in {n} of {m} cuts of the block (as "
+                    f"shown, and 1 and 2 minutes earlier and later) it says {g}. ",
+              "other side": "This option's own IV gives no sign, so the IV of the other side "
+                            "at the same strike was used. ",
+              "premium": "No IV to use, so this is the premium alone, which mostly follows the "
+                         "index. "}[ev["basis"]]
+        s += {"strong": "Strong: every check passed. ",
+              "fair": f"Fair: the IV is clear, but {_why(ev)}. ",
+              "weak": f"Weak: {_why(ev)}. "}[ev["strength"]]
+        t["who"] = s + ("On whole-day totals the IV rule matched the Clients' net side on "
+                        "60-62% of days. It is not a forecast of the index.")
+    return t
+
+
+def _why(ev: dict) -> str:
+    """The reason, worded for a line that does name somebody."""
+    w = ev["why"] or "nothing confirms it"
+    if ev.get("strength") == "weak" and w.startswith(("IV says", "changes when")):
+        # IV is clear enough in size, so what makes it weak is the re-cuts
+        n, m = ev["votes"]
+        return ("no usable IV on this option" if ev["basis"] != "IV" else
+                f"only {n} of {m} cuts of the block agree" if n < 4 else
+                "the OI change itself flips when the block is re-cut")
+    return {"IV says the opposite": "the premium moved the other way"}.get(w, w).replace(
+        "changes when", "the premium word changes when").replace(
+        "expiry day after 14:00: IV proves nothing", "expiry day after 14:00, IV proves little")
+
+
+def event_text(side: str, d_oi: float, ev: dict | None, tips: bool = False) -> str:
+    """'call OI +112,784 · premium −23.20 · IV −0.75 · 591,715 traded → call writers in'.
+    Facts first, then the reading. tips=True adds the hover boxes (page only), which say what
+    the reading is worth."""
+    nm = "call" if side == "CE" else "put"
+    s = f"{nm} OI {d_oi:+,.0f}"
+    if not ev:
+        return s + " → can't tell who"
+    tp = ev_tips(side, ev) if tips else {}
+    if np.isfinite(ev["d_px"]):
+        s += " · " + _tip(f"premium {ev['d_px']:+,.2f}", tp.get("px", ""), tips)
+    if np.isfinite(ev["div"]):
+        s += " · " + _tip(f"IV {ev['div']:+.2f}", tp.get("iv", ""), tips)
+    if np.isfinite(ev["vol"]) and ev["vol"] > 0:
+        s += " · " + _tip(f"{ev['vol']:,.0f} traded", tp.get("vol", ""), tips)
+    if not ev.get("guess"):
+        return s + f" → can't tell who: {ev['why'] or 'nothing to read it from'}"
+    # Off the line (user, 1 Dec 2026: 'comment out these words'); the hover still says how the
+    # word was reached and what it is worth. To bring it back, use the two commented pieces.
+    # worth = {"strong": "strong: IV agrees, holds when re-cut",
+    #          "fair": f"fair: IV is clear, but {_why(ev)}",
+    #          "weak": f"weak: {_why(ev)}"}[ev["strength"]]
+    # f"most probable: {nm} {PLAIN_STATE[ev['guess']].lower()} ({worth})"
+    return s + " → " + _tip(f"{nm} {PLAIN_STATE[ev['guess']].lower()}", tp.get("who", ""), tips)
+
+
+def taken_back(df: pd.DataFrame, K: float, side: str, t, d_oi: float,
+               within: int = 60) -> dict | None:
+    """Was a flagged OI change undone? {t: when half of it was first gone (within `within`
+    minutes) or None, left: share still there at the last reading}. Only OI after `t`."""
+    g = df[(df["K"] == K) & (df["side"] == side)].dropna(subset=["oi"]).sort_values("t")
+    t = pd.Timestamp(t)
+    a, z = g[g["t"] <= t], g[g["t"] > t]
+    if a.empty or z.empty or not d_oi:
+        return None
+    left = 1 + (z["oi"] - a["oi"].iloc[-1]) / d_oi
+    half = z["t"][(left <= 0.5) & (z["t"] <= t + pd.Timedelta(minutes=within))]
+    return dict(t=half.iloc[0] if len(half) else None, left=float(left.iloc[-1]))
+
+
+def back_note(tb: dict | None) -> str:
+    if not tb:
+        return ""
+    if tb["t"] is not None:
+        return (f"half of it was gone by {pd.Timestamp(tb['t']):%H:%M}"
+                + (f", {max(tb['left'], 0):.0%} there now" if tb["left"] < 1.5 else
+                   ", built again since"))
+    return f"{max(tb['left'], 0):.0%} of it still there" if tb["left"] < 0.75 else ""
+
+
+def expiry_note(d_oi: float) -> str:
+    """A CLOSING block on expiry day may be settlement; an OPENING one is not (1 Dec 2026:
+    'positions settling' was printed on +112,784 new contracts)."""
+    return ("expiry day: closing — may be settlement" if d_oi < 0 else
+            "expiry day: opened on the contract's last day")
+
+
 def alert_lines(al: pd.DataFrame, center, running_block=None, expiry_day: bool = False,
-                minutes: int | None = None) -> list:
-    """One plain line per unusual block, newest first: who, how many, how unusual.
+                minutes: int | None = None, df: pd.DataFrame | None = None,
+                tips: bool = False) -> list:
+    """One plain line per unusual block, newest first: what changed, how unusual, and the most
+    probable 'who' with what it is worth. No arrow: over 103 sessions the index went the arrow's way 79-84%
+    of the time BEFORE the block and 46-50% after it (1 Dec 2026).
     `running_block` = the block still being filled (live session only)."""
     lines = []
-    for _, r in al.sort_values(["block", "ratio"], ascending=[False, False]).iterrows():
-        word = PLAIN_STATE.get(r["state"]) if r["state"] in STATE_NAME.values() else None
-        who = (("call " if r["side"] == "CE" else "put ") + word.lower()) if word else \
-            ("call" if r["side"] == "CE" else "put") + " OI jumped, side unclear"
-        dot = "🟢" if r["lean"] > 0 else "🔴" if r["lean"] < 0 else "⚪"
-        eff = ("helps the index UP" if r["lean"] > 0 else "pushes the index DOWN"
-               if r["lean"] < 0 else "")
+    srt = al.sort_values(["block", "ratio"], ascending=[False, False])
+    evs = evidence(df, srt, minutes, expiry_day, guess=True) if df is not None and minutes else \
+        [None] * len(srt)
+    for (_, r), ev in zip(srt.iterrows(), evs):
         blk = (block_span([r["block"]], minutes).iloc[0] if minutes
                else pd.Timestamp(r["block"]).strftime("%H:%M"))
         k = f"{r['K']:,.0f}" + (" ★" if r["K"] == center else "")
+        tb = taken_back(df, r["K"], r["side"], r["t"], r["d_oi"]) if df is not None else None
         notes = []
         if running_block is not None and r["block"] == running_block:
             notes.append("block still running")
         if r["undone"]:
             notes.append("half taken back next block")
+        elif back_note(tb):
+            notes.append(back_note(tb))
         if expiry_day and pd.Timestamp(r["block"]).time() >= dt.time(14, 0):
-            notes.append("expiry day: positions settling")
+            notes.append(expiry_note(r["d_oi"]))
         lines.append(
-            f"{dot} **{blk} · {k} · {who} {r['d_oi']:+,.0f}** — {r['ratio']:.0f}× the day's "
-            f"big blocks so far ({r['typical']:,.0f})"
+            f"▪ **{blk} · {k} · {event_text(r['side'], r['d_oi'], ev, tips).replace(' · ', '** · ', 1)}"
+            f" — {r['ratio']:.0f}× the day's big blocks so far ({r['typical']:,.0f})"
             + (f", {r['share']:.1%} of the ladder's {'call' if r['side'] == 'CE' else 'put'} OI"
                if pd.notna(r["share"]) else "")
-            + (f" · {eff}" if eff else "")
             + (f" · :orange[{' · '.join(notes)}]" if notes else ""))
+        if lines[-1].count("**") % 2:                # no ' · ' in the text: close the bold
+            lines[-1] = lines[-1].replace(" → ", "** → ", 1)
     return lines
 
 
@@ -3067,9 +3515,9 @@ def fut_clean(rows: list, day: dt.date | None = None) -> list:
     A row goes when its time cannot be read or it belongs to another day. ONE contract's
     values in a row are blanked (the other contracts stay) when
       price or OI is missing, not a number or not above zero;
-      OI − change is not yesterday's close. That difference is a constant: it never varied
-      within a session on any contract, 9-30 Nov 2026 (all four indices), so a reading that
-      breaks it is wrong whatever its size. A missing change is filled from it;
+      OI − change is not yesterday's close (settle_base) and the odd figure is a one-off on
+      this contract alone. NSE serving ANOTHER VERSION of yesterday's OI (it recurs, or every
+      contract of the reading is off) is recounted instead. A missing change is filled;
       OI jumps by FUT_SPIKE and the very next reading takes the whole jump back. (Today's
       last reading has no next one yet, so it can only be caught by the rules above.)"""
     out = []
@@ -3098,10 +3546,26 @@ def fut_clean(rows: list, day: dt.date | None = None) -> list:
             F[e] = vals if ltp and oi and ltp > 0 and oi > 0 else [None] * 5
         out.append((t, dict(r, t=t.isoformat(), F=F)))
     out = [r for _, r in sorted(out, key=lambda x: x[0])]
-    for e in {e for r in out for e in r["F"]}:
-        good = [r["F"][e] for r in out if e in r["F"] and r["F"][e][2]]
-        bases = pd.Series([v[2] - v[3] for v in good if v[3] is not None]).round(3)
-        base = bases.mode().iloc[0] if len(bases) else None
+    # NSE can serve another version of yesterday's OI for a few readings (1 Dec 2026 open): the
+    # OI itself is right there, only the change is not — such a reading is RECOUNTED, not lost.
+    # Its mark: the same other figure comes back, or EVERY contract of the reading is off.
+    bases = {e: settle_base([round(r["F"][e][2] - r["F"][e][3], 3) for r in out
+                             if (r["F"].get(e) or [None] * 5)[2] and r["F"][e][3] is not None])
+             for e in {e for r in out for e in r["F"]}}
+
+    def _off(r, e):
+        v = r["F"].get(e)
+        return bool(v and v[2] and v[3] is not None and bases[e] is not None
+                    and abs(v[2] - v[3] - bases[e]) > 0.5)
+    whole = {id(r) for r in out
+             if sum(bool(v and v[2]) for v in r["F"].values()) >= 2
+             and all(_off(r, e) for e, v in r["F"].items() if v and v[2])}
+    for e, base in bases.items():
+        seen: dict = {}
+        for r in out:
+            if _off(r, e):
+                x = round(r["F"][e][2] - r["F"][e][3], 3)
+                seen[x] = seen.get(x, 0) + 1
         kept = []
         for r in out:
             v = r["F"].get(e)
@@ -3109,9 +3573,12 @@ def fut_clean(rows: list, day: dt.date | None = None) -> list:
                 continue
             if v[3] is None:
                 v[3] = v[2] - base if base is not None else None
-            elif base is not None and abs(v[2] - v[3] - base) > 0.5:
-                r["F"][e] = [None] * 5
-                continue
+            elif _off(r, e):
+                if id(r) in whole or seen.get(round(v[2] - v[3], 3), 0) >= 2:
+                    v[3] = v[2] - base
+                else:
+                    r["F"][e] = [None] * 5
+                    continue
             kept.append(r)
         oi = [r["F"][e][2] for r in kept]
         for i in range(1, len(kept) - 1):
@@ -3469,14 +3936,18 @@ def _state_grid(st, d: pd.DataFrame, order: list, x_enc, n: int, y_w: int, heigh
         x=x_enc, y=alt.Y("strike:N", sort=order, title=None,
                          axis=alt.Axis(labelFontSize=12, labelFontWeight="bold",
                                        labelOverlap=False, minExtent=y_w, maxExtent=y_w)))
+    if "sure" not in d:
+        d["sure"], d["proof"] = True, ""
     rect = base.mark_rect(stroke="#0e1117", strokeWidth=1).encode(
+        opacity=alt.condition("datum.sure", alt.value(1.0), alt.value(0.35)),
         color=alt.Color("effect:N", title=None,
                         scale=alt.Scale(domain=["helps the index UP", "pushes the index DOWN",
                                                 "no clear effect"],
                                         range=["#1f9d55", "#d64545", "#3a3f47"]),
                         legend=None),
         tooltip=[alt.Tooltip("span:N", title="block"),
-                 alt.Tooltip("strike:N"), alt.Tooltip("word:N", title="who"),
+                 alt.Tooltip("strike:N"), alt.Tooltip("word:N", title="premium reading"),
+                 alt.Tooltip("proof:N", title="who?"),
                  alt.Tooltip("d_oi:Q", title="OI change (contracts)", format="+,.0f"),
                  alt.Tooltip("d_px:Q", title="premium change ₹", format="+,.2f"),
                  alt.Tooltip("d_iv:Q", title="IV pressure (pts)", format="+,.2f"),
@@ -3487,8 +3958,21 @@ def _state_grid(st, d: pd.DataFrame, order: list, x_enc, n: int, y_w: int, heigh
     st.altair_chart((rect + txt).properties(height=height), width="stretch")
 
 
+def add_proof(d: pd.DataFrame, df: pd.DataFrame, mins: int, expiry_day: bool, by: str,
+              anchor=None) -> pd.DataFrame:
+    """Grid cells with sure / proof (see evidence). The IV reading is its own judge: not faded."""
+    d = d.copy()
+    if by != "premium" or d.empty:
+        return d.assign(sure=True, proof="")
+    ev = evidence(df, d, mins, expiry_day, anchor)
+    d["sure"] = [e["state"] is not None and e["state"] == x for e, x in zip(ev, d["state"])]
+    d["proof"] = ["IV agrees, holds when re-cut (inference)" if ok else
+                  f"can't tell: {e['why'] or 'reading differs'}" for ok, e in zip(d["sure"], ev)]
+    return d
+
+
 def _backward_grids(st, df: pd.DataFrame, ks: list, mins: int, by: str, center,
-                    order: list, pick: str, y_w: int, klab=None) -> None:
+                    order: list, pick: str, y_w: int, klab=None, expiry_day: bool = False) -> None:
     """The same CALLS / PUTS grids with the blocks COUNTED BACK from the latest reading:
     the newest column is always a full block ending now ('the last 15 minutes'), the
     earliest one is whatever is left after 09:15 (plus the overnight change). Labelled by
@@ -3501,6 +3985,7 @@ def _backward_grids(st, df: pd.DataFrame, ks: list, mins: int, by: str, center,
     if stb.empty:
         return
     span = "1 hr" if mins == 60 else f"{mins} min"
+    stb = add_proof(stb, df, mins, bool(expiry_day), by, anchor)
     stb["word"] = stb["state"].map(PLAIN_STATE).fillna("")
     klab = klab or (lambda k: f"{k:,.0f}" + (" ★" if k == center else ""))  # noqa: E731
     stb["strike"] = [klab(k) for k in stb["K"]]
@@ -3546,7 +4031,8 @@ def _backward_grids(st, df: pd.DataFrame, ks: list, mins: int, by: str, center,
 
 
 def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
-            latest: dict, al: pd.DataFrame | None = None) -> pd.DataFrame:
+            latest: dict, al: pd.DataFrame | None = None,
+            df: pd.DataFrame | None = None) -> pd.DataFrame:
     """⚡ Unusual blocks on the whole ladder, newest first; a toast for each new one while
     the session is live. Returns the flagged rows (K, side, block, ...)."""
     if al is None:
@@ -3570,16 +4056,18 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
     running = last_block if live and now < last_block + pd.Timedelta(minutes=mins) else None
     srt = al.sort_values(["block", "ratio"], ascending=[False, False]).reset_index(drop=True)
     lines = [ln + (f" · :gray[{bmap[k]}]" if k in bmap else "")
-             for ln, k in zip(alert_lines(srt, center, running, expiry_day, mins), srt["K"])]
+             for ln, k in zip(alert_lines(srt, center, running, expiry_day, mins, df, True),
+                              srt["K"])]
     with st.container(border=True):
         st.markdown(f"**⚡ Unusual blocks today — all {len(bmap)} strikes, {span} blocks** "
                     f"({len(al)})")
+        st.markdown(TIP_CSS, unsafe_allow_html=True)
         for ln in lines[:ALERT_SHOW]:
-            st.markdown(ln)
+            tip_line(st, ln)
         if len(lines) > ALERT_SHOW:
             with st.expander(f"{len(lines) - ALERT_SHOW} more"):
                 for ln in lines[ALERT_SHOW:]:
-                    st.markdown(ln)
+                    tip_line(st, ln)
         st.caption(
             f"A block is unusual when one strike-side's OI change is ≥ {ALERT_X:.0f}× the day's "
             f"big blocks so far (the {ALERT_Q:.0%} point of |OI change| over every strike, side "
@@ -3587,10 +4075,19 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
             "The first block (overnight "
             "change) is never judged; a block after a hole in the log is skipped. Live OI is "
             "provisional: 'half taken back next block' marks a print that reversed. Size is "
-            "not direction — Tradebot's archive found an OI surge precedes SMALLER moves.")
+            "not direction — Tradebot's archive found an OI surge precedes SMALLER moves. " + WHO_NOTE)
     # pop-ups come from the 🔔 strip (index_alerts: every alert kind, one record shared with
     # the Windows notifications) — a second toast here would double the ⚡ ones
     return al
+
+
+WHO_NOTE = ("**Who traded is not in NSE's data.** Every contract has a buyer and a writer; "
+            "The word after → is an inference, not a fact. Opened or closed comes from the OI; buyers or "
+            "writers from the option's IV (dearer = buyers pushing, cheaper = writers). "
+            "Hover it for how it was reached and how weak it is, and the other dotted words for "
+            "their numbers. Never a forecast: "
+            "over 103 sessions the index moved the old arrow's way 46-50% of the time after a "
+            "flagged block.")
 
 
 def _who(state: str, side: str) -> str:
@@ -3757,11 +4254,11 @@ def _day_size(st, code: str, rows: list, latest: dict, day: dt.date, strikes: li
 def _rec_where(r: dict, today: dt.date) -> str:
     d = dt.date.fromisoformat(r["day"])
     when = "earlier today" if d == today else f"{d:%a %d %b}"
-    return f"{when} {r['block']} · {r['K']:,.0f} {_who(r['state'], 'CE' if r.get('side', 'CE') == 'CE' else 'PE')}"
+    return f"{when} {r['block']} · {r['K']:,.0f} {'call' if r.get('side', 'CE') == 'CE' else 'put'}"
 
 
 def _cycle_alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, strikes: list,
-                  latest: dict) -> None:
+                  latest: dict, df: pd.DataFrame | None = None) -> None:
     """🏆 Biggest since the last expiry: today's blocks that beat every block on these
     strikes since the cycle opened (earlier sessions + today's earlier blocks), per side."""
     try:
@@ -3783,8 +4280,11 @@ def _cycle_alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, strik
         ctr = f"{dt.date.fromisoformat(exp):%d %b}"
     except ValueError:
         ctr = exp
-    start = min(cp["logged"] + cp["missing"]) if (cp["logged"] or cp["missing"]) else day
-    why = (f"the first session after the {pe:%d %b} expiry" if pe else
+    # only what is LOGGED can be claimed: with the cycle's first day missing the count starts
+    # on the first logged one (1 Dec 2026: 'since Wed 25 Nov', which the laptop never saw)
+    start = min(cp["logged"]) if cp["logged"] else day
+    late = [d for d in cp["missing"] if d < start]
+    why = (f"the first {'logged ' if late else ''}session after the {pe:%d %b} expiry" if pe else
            "the log's first day — the cycle began earlier")
     since = f"since {start:%a %d %b}"
     if not cp["logged"]:
@@ -3810,6 +4310,8 @@ def _cycle_alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, strik
     with st.container(border=True):
         st.markdown(f"**🏆 Biggest of the cycle — {ctr} contract, {since}"
                     + (" (log start)" if not pe else "")
+                    + (f" ({', '.join(format(d, '%d %b') for d in late)} not logged)" if late
+                       else "")
                     + f" · {n_s} sessions ({sess})** · {len(strikes)} strikes, {span} blocks "
                     f"({len(rec)})"
                     + (" · :orange[expiry day — the cycle's last session]" if expiry_day else ""))
@@ -3822,32 +4324,36 @@ def _cycle_alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, strik
             st.markdown("Nothing today beats the cycle's biggest block yet — "
                         + " · ".join(parts) + ".")
         lines, older = [], []
-        for _, r in rec.sort_values("block", ascending=False).iterrows():
-            dot = "🟢" if r["lean"] > 0 else "🔴" if r["lean"] < 0 else "⚪"
-            eff = ("helps the index UP" if r["lean"] > 0 else "pushes the index DOWN"
-                   if r["lean"] < 0 else "")
+        rec = rec.sort_values("block", ascending=False)
+        evs = (evidence(df, rec, mins, expiry_day, guess=True) if df is not None
+               else [None] * len(rec))
+        for (_, r), ev in zip(rec.iterrows(), evs):
             k = f"{r['K']:,.0f}" + (" ★" if r["K"] == center else "")
             b = dict(r["beat"], side=r["side"])
             ratio = r["a"] / b["a"] if b.get("a") else np.nan
             notes = []
             if r["block"] == stt_all["block"].max() and running is not None:
                 notes.append("block still running — may shrink or be taken back")
+            elif df is not None:
+                bn = back_note(taken_back(df, r["K"], r["side"], r["t"], r["d_oi"]))
+                if bn:
+                    notes.append(bn)
             if expiry_day:
-                notes.append("expiry day: positions settling")
-            ln = (f"{dot} **{block_span([r['block']], mins).iloc[0]} · {k} · "
-                  f"{_who(r['state'], r['side'])} {r['d_oi']:+,.0f}** — biggest "
+                notes.append(expiry_note(r["d_oi"]))
+            ln = (f"▪ **{block_span([r['block']], mins).iloc[0]} · {k}** · "
+                  f"{event_text(r['side'], r['d_oi'], ev, True)} — biggest "
                   f"{'call' if r['side'] == 'CE' else 'put'} block {since}"
                   f" ({ratio:.1f}× the previous record {b['d_oi']:+,.0f}, {_rec_where(b, day)})"
-                  + (f" · {eff}" if eff else "")
                   + (f" · :orange[{' · '.join(notes)}]" if notes else ""))
             # newest record per side stands; the ones it broke since are folded away
             (older if r["side"] in {x[0] for x in lines} else lines).append((r["side"], ln))
+        st.markdown(TIP_CSS, unsafe_allow_html=True)
         for _, ln in lines:
-            st.markdown(ln)
+            tip_line(st, ln)
         if older:
             with st.expander(f"{len(older)} earlier record(s) today, since broken"):
                 for _, ln in older:
-                    st.markdown(ln)
+                    tip_line(st, ln)
         miss = (f" Not in the log: {', '.join(format(d, '%a %d %b') for d in cp['missing'])} — "
                 "a bigger block on a missing day would not be known." if cp["missing"] else "")
         st.caption(
@@ -3862,7 +4368,10 @@ def _cycle_alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, strik
             f"out. Each earlier session is measured on ITS OWN {len(strikes)} strikes around its "
             "first reading (near the money that day), today on today's; the expiry on screen. "
             "OI activity grows toward expiry, so records cluster in the last sessions, and big "
-            "CLOSING blocks there are often rollover, not a view. Size is not direction." + miss)
+            "CLOSING blocks there are often rollover, not a view. Size is not direction."
+            + (" **Records come easily on expiry day**: 26 five-minute records in 7 expiry "
+               "index-days against 31 in 45 others (to 1 Dec 2026)." if expiry_day else "")
+            + " " + WHO_NOTE + miss)
 
 
 def _fut_strip(st, code: str, fut_rows: list, mins: int, x_enc, blocks: list, n: int,
@@ -4437,7 +4946,7 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
         "line is not bullish by itself: dark red rising = shorts being added. **Green / red is "
         "the PRICE direction of the block; OI only decides build-up or covering.** A hole in "
         "the log (or a late start) is its own dashed piece: its total is known, not who did it. "
-        "A reading that breaks OI − change = yesterday's close is dropped. **Trust**: live "
+        "A one-off reading that breaks OI − change = yesterday's close is dropped. **Trust**: live "
         "futures OI is NSE's running estimate; the note under each panel says how it has ended "
         "against the official count on the sessions BEFORE this one. Only the end of the day "
         "can be checked, so neither the level nor the shape of the line is proven. The diamond "
@@ -4623,6 +5132,7 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         # the user reads the day's flow before the per-strike lines (13 Nov 2026)
         al = unusual_blocks(stt_all, mins)
         flagged = set(zip(al["K"], al["side"], al["block"])) if not al.empty else set()
+        stt = add_proof(stt, df, mins, expiry_day, by)
         stt["word"] = stt["state"].map(PLAIN_STATE).fillna("")
         # ◀ on the strike nearest the index in EVERY view (grids, day totals, panels, table),
         # so with strikes added toward the index the eye finds the money in each one (user,
@@ -4796,7 +5306,8 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
             _state_grid(st, d, order, x_enc, n, Y_W, 40 * len(ks))
         st.markdown(":green-background[ helps the index UP ] &nbsp; "
                     ":red-background[ pushes the index DOWN ] &nbsp; "
-                    ":gray-background[ no clear effect ]")
+                    ":gray-background[ no clear effect ] &nbsp; **faded = can't tell who** "
+                    "(most cells: the colour is then only the premium, i.e. the index)")
         st.caption(
             "**Buyers in** = new longs (they paid) · **Writers in** = new shorts (they sold the "
             "option) · **Writers out** = shorts buying back · **Buyers out** = longs selling."
@@ -4809,7 +5320,7 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
             f"= 13:15–{(dt.datetime(2000, 1, 1, 13, 15) + dt.timedelta(minutes=mins)):%H:%M}, "
             "the change between the last reading before 13:15 and the last reading in it. "
             "The 09:15 column counts from yesterday's close; the newest column is 'so far'.")
-        _backward_grids(st, df, ks, mins, by, center, order, pick, Y_W, klab)
+        _backward_grids(st, df, ks, mins, by, center, order, pick, Y_W, klab, expiry_day)
 
         # 2) the day added up, per strike
         with st.expander(f"Day total per strike — who did what, added up ({pick})"):
@@ -4890,9 +5401,9 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                 + ("**bulls ahead**." if last["net"] > 0 else "**bears ahead**."
                    if last["net"] < 0 else "even."))
 
-        _alerts(st, code, stt_all, mins, center, bmap, latest, al)
+        _alerts(st, code, stt_all, mins, center, bmap, latest, al, df)
         try:
-            _cycle_alerts(st, code, stt_all, mins, center, sorted(bmap), latest)
+            _cycle_alerts(st, code, stt_all, mins, center, sorted(bmap), latest, df)
         except Exception as exc:                             # noqa: BLE001 - never block the page
             st.caption(f"🏆 Cycle record not shown: {type(exc).__name__}: {exc}")
         try:
@@ -5740,6 +6251,7 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
         st.caption(f"⏱ The timer ({stamp}) is at or past the last reading ({last_hm}), so this "
                    "is the latest picture. Pull it back to rewind.")
         pinned = False
+    may_truth = official_ok(st, code)
     if pinned:
         rows = rewind(rows, stamp)
         fut_rows = rewind(fut_rows, stamp)
@@ -5757,6 +6269,16 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
                    "'latest' to come back.")
     else:
         st.session_state["if_view_now"] = None
+    # one 'yesterday's OI' for everything below (see settle_base); the evening file of the
+    # PREVIOUS session decides when it is in
+    rows, bases_, unsettled = steady_rows(rows, base_truth(code, day, expiry)
+                                          if may_truth else None)
+    latest = rebase_row(latest, bases_)
+    if unsettled:
+        st.warning("⚠️ **NSE is serving two different figures for yesterday's OI right now.** "
+                   "OI changes 'since yesterday' (the 09:15 column, day totals, ΔOI) can be "
+                   "wrong until one of them holds; changes between later blocks are not "
+                   "affected.")
     first = rows[0] if rows else None
     fut = (lat.get("fut") if live else None) or (fut_rows[-1] if fut_rows else None)
     if not pinned:
