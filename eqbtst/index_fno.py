@@ -2117,6 +2117,10 @@ TOP_MIN_ABS = 100         # contracts: smaller ones are not listed (Fin Nifty's 
 
 
 TOP_N = (5, 10, 20, 50)    # the ranked list's lengths (user, 2 Dec 2026)
+# the rank before each line: blue (green / red already mean up / down on this page), bold,
+# a fixed width so 1 and 50 line up, a gap before the time (user, 2 Dec 2026)
+RANK_STYLE = ("color:#4da3ff;font-weight:700;display:inline-block;min-width:3.2em;"
+              "font-variant-numeric:tabular-nums")
 RANK_BY = {"x": "most unusual for its time (×)", "oi": "most contracts"}
 SESSION_CLOSE = dt.time(15, 30)
 
@@ -2591,7 +2595,8 @@ def alert_lines(al: pd.DataFrame, center, running_block=None, expiry_day: bool =
             xs = (f"{r['ratio']:.0f}" if r["ratio"] >= ALERT_X else f"{r['ratio']:.1f}") + \
                 f"× the day's big blocks so far ({r['typical']:,.0f})"
         lines.append(
-            ("▪ " if not ranked else f"▪ #{i} ")
+            ("▪ " if not ranked else
+             f'<span style="{RANK_STYLE}">{int(r["rank"]) if "rank" in r else i} →</span> ')
             + f"**{blk} · {k} · {event_text(r['side'], r['d_oi'], ev, tips).replace(' · ', '** · ', 1)}"
             f" — {xs}"
             + (f", {r['share']:.1%} of the ladder's {'call' if r['side'] == 'CE' else 'put'} OI"
@@ -4293,6 +4298,10 @@ def _top_box(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict
             f"biggest {span} blocks by contracts")
 
     def show(rows: pd.DataFrame) -> None:
+        # the top N are picked by rank, then listed newest first like every other list on the
+        # page (user, 2 Dec 2026); #k keeps each one's rank
+        rows = (rows.assign(rank=range(1, len(rows) + 1))
+                .sort_values(["block", "rank"], ascending=[False, True]))
         lines = alert_lines(rows, center, running, expiry_day, mins, df, True, ranked=True)
         for ln, k in zip(lines, rows["K"]):
             tip_line(st, ln + (f" · :gray[{bmap[k]}]" if k in bmap else ""))
@@ -4337,8 +4346,8 @@ def _top_box(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict
             "Ranked by the raw OI change in contracts; the × after it is still the alert's "
             "measure. Busy hours — the open, an expiry afternoon — fill this list.")
     st.caption((f"Listed for a quiet day: {quiet_note}. " if quiet_note else "")
-               + f"#1 = top of the {'whole day' if hsel == 'day' else 'hour'}; ties go to the "
-               f"newer block. {rule} Hours run from the open: 09:15–10:15 … 15:15–15:30 (15 "
+               + f"Newest first; the number before → is the rank, 1 = the top of the {'whole day' if hsel == 'day' else 'hour'}"
+               " (ties go to the newer block). " + f"{rule} Hours run from the open: 09:15–10:15 … 15:15–15:30 (15 "
                "min). A block after a hole in the log is left out; a running block is judged "
                f"on what it holds so far; blocks under {TOP_MIN_ABS} contracts are not listed."
                + first_txt + " " + WHO_NOTE)

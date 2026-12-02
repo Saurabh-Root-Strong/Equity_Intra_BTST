@@ -2939,13 +2939,21 @@ def test_ranked_lines_keep_the_order_and_show_decimals():
                                      (3, 25_700.0, "PE"): 9_000.0})
     oi = f.ranked_blocks(stt, 15, "oi", n=5)
     ln = f.alert_lines(oi, 25_600.0, None, False, 15, df, False, ranked=True)
-    assert ln[0].startswith("▪ #1 **09:30") and ln[1].startswith("▪ #2 ")
+    assert _ranked(ln[0]) == [(1, "09:30")] and _ranked(ln[1])[0][0] == 2
+    assert "#4da3ff" in ln[0] and "▪" not in ln[0]
     assert "no × yet" in ln[0]
     x = f.ranked_blocks(stt, 15, "x", n=3)
     lx = f.alert_lines(x, 25_600.0, None, False, 15, df)
     r0 = x.iloc[0]["ratio"]
     assert (f"{r0:.1f}×" if r0 < f.ALERT_X else f"{r0:.0f}×") in "".join(lx)
     assert all(lx_.count("**") % 2 == 0 for lx_ in ln + lx)
+
+
+def _ranked(text: str) -> list:
+    """[(rank, 'HH:MM')] of the ranked lines, in the order shown: '7 → **15:15–15:30 ...'."""
+    import re
+    return [(int(k), hm) for k, hm in re.findall(
+        r'<span style="' + re.escape(f.RANK_STYLE) + r'">(\d+) →</span> \*\*(\d\d:\d\d)–', text)]
 
 
 def test_rank_box_choices(monkeypatch):
@@ -2961,10 +2969,16 @@ def test_rank_box_choices(monkeypatch):
         f._top_box(s, "NIFTY", stt, 15, 25_600.0, bmap, lat, df)
         return s, "\n".join(out)
     _, b = run()
-    assert "📊 The 5 most unusual 15 min blocks so far" in b and b.count("▪ #") == 5
+    assert "📊 The 5 most unusual 15 min blocks so far" in b and len(_ranked(b)) == 5
     assert "never ranked" in b and "+51,500)" in b and "more ranked below" in b
+    assert "▪" not in "".join(x for x in b.split("\n") if _ranked(x))   # the rank replaces it
     _, b = run(if_top_n_NIFTY=20, if_top_by_NIFTY="oi")
-    assert "biggest 15 min blocks by contracts so far" in b and b.count("▪ #") == 20 and "▪ #1 **09:30" in b
+    got = _ranked(b)
+    starts = [hm for _, hm in got]
+    assert starts == sorted(starts, reverse=True)                 # newest first
+    assert sorted(k for k, _ in got) == list(range(1, 21))
+    assert got[0][0] != 1 and (1, "09:30") in got                 # the biggest is 09:30
+    assert "biggest 15 min blocks by contracts so far" in b
     _, b = run(if_top_h_NIFTY="each", if_top_n_NIFTY=5)
     hrs = [x for x in b.split("\n") if x.startswith("**") and "–" in x and "top" in x]
     assert hrs[0].startswith("**11:15–12:15**") and hrs[-1].startswith("**09:15–10:15**")
@@ -2972,7 +2986,7 @@ def test_rank_box_choices(monkeypatch):
     _, b = run(if_top_h_NIFTY=1)
     assert "in 10:15–11:15" in b and "never ranked" not in b
     s, b = run(if_top_h_NIFTY=6, if_top_by_NIFTY="nope")    # remembered values gone stale
-    assert "Whole day" not in b and b.count("▪ #") == 5 and "if_top_h_NIFTY" not in s.session_state
+    assert "Whole day" not in b and len(_ranked(b)) == 5 and "if_top_h_NIFTY" not in s.session_state
 
 
 def test_flagged_day_offers_the_ranking(monkeypatch):
@@ -2983,7 +2997,7 @@ def test_flagged_day_offers_the_ranking(monkeypatch):
     al = f._alerts(s, "NIFTY", stt, 15, 25_600.0, {k: "Best" for k in ks}, lat, df=df)
     body = "\n".join(out)
     assert not al.empty and "Unusual blocks today" in body
-    assert "[expander] 📊 Rank every block today" in body and "▪ #1" in body
+    assert "[expander] 📊 Rank every block today" in body and _ranked(body)
 
 
 def test_stage_box(monkeypatch):
@@ -3053,7 +3067,7 @@ def test_a_quiet_day_lists_its_biggest_blocks(monkeypatch):
     body = "\n".join(out)
     assert got.empty                                                    # nothing flagged
     assert "No unusual block yet today — the" in body and "none reaches 4×" in body
-    assert "▪ #1 " in body and "Show top" not in body
+    assert _ranked(body) and "Show top" not in body
     assert "× the day's big blocks so far" in body and "Best" in body
     assert "no alert went out" in body
     # nothing of 100+ contracts: says so, lists nothing
