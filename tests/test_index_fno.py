@@ -2873,8 +2873,10 @@ def test_stage_box(monkeypatch):
     f._cycle_alerts(s, "NIFTY", stt, 5, 26_000.0, [26_000.0], lat, df)
     body = "\n".join(out)
     assert "Biggest for this stage of the week — 08 Dec contract, 4 sessions before expiry" in body
-    assert "against 2 earlier weeks (Wed 18 Nov, Wed 25 Nov*)" in body
-    assert "* = that week's session at this stage is not in the log" in body
+    assert "against 2 earlier weeks (Wed 18 Nov, Wed 25 Nov†)" in body
+    assert "† = that week's session at this stage is not in the log" in body
+    for x in out:                     # a stray * turns the bold heading into italics
+        assert x.count("**") % 2 == 0 and x.replace("**", "").count("*") == 0, x
     assert "block for 4 sessions before expiry in 3 weeks" in body
     assert "Wed 25 Nov 10:15 · 25,900 call" in body and "Left out: 24 Nov expiry: x" in body
     s, out = _box()
@@ -2899,6 +2901,42 @@ def test_first_monthly_session_says_why_nothing_is_compared(monkeypatch):
     f._cycle_alerts(s, "BANKNIFTY", stt, 5, 26_000.0, [26_000.0],
                     {"t": "2026-12-01T09:55:00", "e": "2026-12-29"}, df)
     assert "nothing earlier to beat" not in out[0] and "not compared" in out[0]
+
+
+def test_a_quiet_day_lists_its_biggest_blocks(monkeypatch):
+    ks = [25_200.0 + 100 * j for j in range(17)]
+    rows = [_crow(f"{9 + (15 + m) // 60:02d}:{(15 + m) % 60:02d}:30", {
+        (K, sd): (50.0 + m % 3, 1e5 + 200.0 * m + (3_000.0 * min(max(m - 30, 0), 4)
+                                                   if K == 26_000.0 and sd == "CE" else 0.0),
+                  0.0, 1e5 + 1e3 * m, 12.0) for K in ks for sd in ("CE", "PE")})
+        for m in range(45)]
+    df = f.frame(rows)
+    stt = f.strike_states(df, ks, 5)
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 12, 2, 16, 0))
+    lat = {"t": "2026-12-01T09:59:30", "e": "2026-12-08"}
+    top = f.top_blocks(stt, 5)
+    assert top.iloc[0]["K"] == 26_000.0 and top.iloc[0]["side"] == "CE"
+    assert 0 < len(top) <= f.TOP_SHOW and (top["d_oi"].abs() >= f.TOP_MIN_ABS).all()
+    assert top["ratio"].is_monotonic_decreasing
+    assert pd.Timestamp("2026-12-01 09:15") not in set(top["block"])     # first block never
+    s, out = _box()
+    got = f._alerts(s, "NIFTY", stt, 5, 26_000.0, {26_000.0: "Best"}, lat,
+                    al=pd.DataFrame(columns=["block"]), df=df)
+    body = "\n".join(out)
+    assert got.empty                                                    # nothing flagged
+    assert "No unusual block yet today — the" in body and "none reaches 4×" in body
+    assert "× the day's big blocks so far" in body and "Best" in body
+    assert "no alert went out" in body
+    # nothing of 100+ contracts: says so, lists nothing
+    monkeypatch.setattr(f, "TOP_MIN_ABS", 10**12)
+    s, out = _box()
+    f._alerts(s, "NIFTY", stt, 5, 26_000.0, {}, lat, al=pd.DataFrame(columns=["block"]), df=df)
+    assert len(out) == 1 and "no block of" in out[0]
+    # too early in the day: unchanged
+    s, out = _box()
+    f._alerts(s, "NIFTY", stt[stt["block"] <= stt["block"].min() + pd.Timedelta(minutes=5)], 5,
+              26_000.0, {}, lat, al=pd.DataFrame(columns=["block"]), df=df)
+    assert "start from the third" in out[0]
 
 
 def test_tug_of_war_names_no_winner():

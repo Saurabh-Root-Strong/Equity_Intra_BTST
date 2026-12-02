@@ -2112,6 +2112,17 @@ ALERT_MIN_CELLS = 20     # strike-side-blocks the 'typical' must rest on (one fu
 ALERT_GAP_X = 2.0        # a block whose last reading is 2+ blocks after the previous one absorbed
 #                          a capture gap: its change is not one block's, never flagged
 ALERT_SHOW = 8
+TOP_SHOW = 5              # a quiet day: the biggest blocks so far, though none is unusual
+TOP_MIN_ABS = 100         # contracts: smaller ones are not listed (Fin Nifty's '+16')
+
+
+def top_blocks(states: pd.DataFrame, minutes: int, n: int = TOP_SHOW) -> pd.DataFrame:
+    """The day's `n` biggest blocks by the ⚡ measure (× the day's big blocks so far), with no
+    bar: what the box lists when nothing is unusual (user, 2 Dec 2026). Same judging rules
+    as unusual_blocks (first block, holes and too-thin baselines never count)."""
+    al = unusual_blocks(states, minutes, x=0.0, min_share=0.0)
+    al = al[al["d_oi"].abs() >= TOP_MIN_ABS]
+    return al.sort_values("ratio", ascending=False).head(n)
 
 
 def unusual_blocks(states: pd.DataFrame, minutes: int, x: float = ALERT_X,
@@ -4122,9 +4133,31 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
             st.caption(f"⚡ Unusual-block alerts start from the third {span} block (the "
                        "first holds the overnight change; the second is the first yardstick).")
         else:
-            st.caption(f"⚡ No unusual block yet today — no {span} block ≥ {ALERT_X:.0f}× the "
-                       f"day's big blocks so far on any of the {len(bmap)} strikes (an alert "
-                       "lands here and as a pop-up while the session is live).")
+            top = top_blocks(stt_all, mins)
+            note = (f"no {span} block is ≥ {ALERT_X:.0f}× the day's big blocks so far on any "
+                    f"of the {len(bmap)} strikes, so nothing is flagged and no alert went out")
+            if top.empty:
+                st.caption(f"⚡ No unusual block yet today — {note}; no block of "
+                           f"{TOP_MIN_ABS}+ contracts to list either.")
+                return al
+            expiry_day = str(latest.get("e", ""))[:10] == str(latest.get("t", ""))[:10]
+            now = _view_now(st)
+            live = (str(latest.get("t", ""))[:10] == now.date().isoformat()
+                    and SESSION_OPEN <= now.time() <= dt.time(15, 31))
+            last_block = stt_all["block"].max()
+            running = (last_block if live and now < last_block + pd.Timedelta(minutes=mins)
+                       else None)
+            srt = top.sort_values(["block", "ratio"], ascending=[False, False])
+            lines = alert_lines(srt, center, running, expiry_day, mins, df, True)
+            with st.container(border=True):
+                st.markdown(f"**⚡ No unusual block yet today — the {len(top)} biggest so far, "
+                            f"{span} blocks** · :gray[none reaches {ALERT_X:.0f}×]")
+                st.markdown(TIP_CSS, unsafe_allow_html=True)
+                for ln, k in zip(lines, srt["K"]):
+                    tip_line(st, ln + (f" · :gray[{bmap[k]}]" if k in bmap else ""))
+                st.caption(f"Listed for a quiet day: {note}. Same measure as the alert — the "
+                           "block's OI change against the 90% point of every earlier block "
+                           "today — newest first. " + WHO_NOTE)
         return al
     last_block = stt_all["block"].max()
     expiry_day = str(latest.get("e", ""))[:10] == str(latest.get("t", ""))[:10]
@@ -4377,9 +4410,9 @@ def _stage_alerts(st, code, stt_all, mins, center, strikes, latest, df, sp, day,
     except ValueError:
         ctr = exp
     stage = stage_name(sp["left"])
-    wk = ", ".join(format(d, "%a %d %b") + ("*" if d in sp.get("later", []) else "")
+    wk = ", ".join(format(d, "%a %d %b") + ("†" if d in sp.get("later", []) else "")
                    for d in sp["weeks"])
-    star = (" * = that week's session at this stage is not in the log, so its next session "
+    star = (" † = that week's session at this stage is not in the log, so its next session "
             "stands in: busier, so harder to beat." if sp.get("later") else "")
     skip = "; ".join(f"{dt.date.fromisoformat(E):%d %b} expiry: {why}"
                      for E, why in sp["skipped"])
