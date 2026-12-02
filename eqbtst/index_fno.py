@@ -2290,10 +2290,10 @@ def probable(d_oi: float, cuts: list, ev: dict, other_iv: float, expiry_day: boo
 
     Opened / closed is a fact (the OI sign). Buyers or writers: did the option get dearer or
     cheaper for its risk — the sign of its IV, by majority of the block and its re-cuts. IV,
-    not premium: against NSE's participant file (73 sessions to 30 Nov 2026), where the two
-    disagreed IV had the Clients' net side right on 64-66% of days, premium on 34-36%. IV
-    against the ATM strikes did better there but is less stable on one-minute data (5-min
-    blocks: 61-63% of re-cuts keep the word, plain IV 71-73%), so it is shown, not used.
+    not premium, because a premium mostly follows the index. NOT VALIDATED: summed over 15-min
+    blocks (78 non-expiry sessions to Nov 2026) its side matched the Clients' net side in NSE's
+    participant file on 45-46% of days against 43-48% by chance, and that file cannot say who
+    started a trade. With the IV shifted in time 59-81% of the 'strong' labels still appear.
 
     strong = evidence() confirmed it. fair = IV moved enough, 4 of the 5 cuts agree, the OI
     sign holds in all of them, nothing else disqualifies the block. weak = the rest. No hit
@@ -2406,8 +2406,10 @@ def ev_tips(side: str, ev: dict) -> dict:
         s += {"strong": "Strong: every check passed. ",
               "fair": f"Fair: the IV is clear, but {_why(ev)}. ",
               "weak": f"Weak: {_why(ev)}. "}[ev["strength"]]
-        t["who"] = s + ("On whole-day totals the IV rule matched the Clients' net side on "
-                        "60-62% of days. It is not a forecast of the index.")
+        t["who"] = s + ("How far to trust the word: added up over the day, this rule matched "
+                        "the Clients' side in NSE's evening file on 45-46% of 78 days, where "
+                        "chance alone gives 43-48%. Buyers or writers is close to a coin flip, "
+                        "even when it says Strong. It is not a forecast of the index.")
     return t
 
 
@@ -2667,6 +2669,10 @@ def day_ladder(df: pd.DataFrame, step: float, band: int = BAND) -> list:
     return [k for k in want if k in have]
 
 
+def _cyc_key(code: str, day: dt.date, expiry: str, step: float, minutes: int) -> str:
+    return f"v2_{code}_{day:%Y%m%d}_{expiry}_{minutes}_step{step:g}_b{BAND}"   # v2: take-backs out
+
+
 def day_side_max(code: str, day: dt.date, expiry: str, step: float, minutes: int) -> dict:
     """side_max for a FINISHED logged session of one expiry on its own ladder (day_ladder),
     cached on disk by the log file's name and size (a re-written log is measured again)."""
@@ -2676,7 +2682,7 @@ def day_side_max(code: str, day: dt.date, expiry: str, step: float, minutes: int
         sig = [f.name, f.stat().st_size]
     except OSError:
         return {}
-    key = f"v2_{code}_{day:%Y%m%d}_{expiry}_{minutes}_step{step:g}_b{BAND}"   # v2: take-backs out
+    key = _cyc_key(code, day, expiry, step, minutes)
     store = DATA_DIR / "cycle_max.json"
     if not _CYCLE:
         try:
@@ -2684,7 +2690,7 @@ def day_side_max(code: str, day: dt.date, expiry: str, step: float, minutes: int
         except (OSError, ValueError):
             pass
     hit = _CYCLE.get(key)
-    if hit and hit.get("sig") == sig:
+    if hit and hit.get("sig") == sig and "n" in hit:          # n: readings (stage_prior)
         return hit["max"]
     # read ONCE, uncached, and let go: _rows keeps every parsed log in memory, and a monthly
     # cycle is up to ~20 logs (18 Nov 2026: MemoryError on a laptop with 0.8 GB free)
@@ -2695,6 +2701,7 @@ def day_side_max(code: str, day: dt.date, expiry: str, step: float, minutes: int
             by_t[r["t"]] = r
     rows = [by_t[t] for t in sorted(by_t)]
     del by_t
+    n = len(rows)
     mx = {}
     if rows:
         df = frame(rows)
@@ -2704,7 +2711,7 @@ def day_side_max(code: str, day: dt.date, expiry: str, step: float, minutes: int
             mx = side_max(strike_states(df[df["K"].isin(ks)], ks, minutes), minutes, day)
         del df
     gc.collect()
-    _CYCLE[key] = {"sig": sig, "max": mx}
+    _CYCLE[key] = {"sig": sig, "max": mx, "n": n}
     try:
         tmp = store.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(_CYCLE), encoding="utf-8")
@@ -2729,6 +2736,77 @@ def cycle_prior(code: str, day: dt.date, expiry: str, step: float, minutes: int)
                 best[side] = r
     return dict(prev_exp=pe, logged=sorted(days), missing=missing, max=best,
                 start_is_log=pe is None)
+
+
+# ── weekly series: the same STAGE of earlier weeks (user, 2 Dec 2026) ───────────────────────
+# A weekly cycle is 4-5 sessions and OI activity grows every day toward expiry (Nifty's biggest
+# 5-min block, median: 15,848 on the cycle's first session, 30,098 / 62,149 / 184,674 on the
+# next three). So 'bigger than every earlier block of this cycle' fired on 88-100% of Nifty's
+# second and third sessions, and on the first session there was nothing at all to compare.
+# A weekly contract is therefore judged against the SAME STAGE of earlier weeks — sessions
+# left to expiry, so a holiday week's expiry day still meets expiry days — on each week's own
+# ladder. Checked before building: '5x the strike's own OI' never happened once in the log,
+# and the monthly contract is another contract, read only every ~3 minutes.
+STAGE_WEEKS = 4           # earlier expiries looked at
+STAGE_MIN = 2             # comparable sessions needed, else no record (and the page says so)
+STAGE_MIN_READINGS = 250  # a session read less than this is partial (30 Nov 2026: 89 readings)
+WEEKLY_GAP = 10           # days between two expiries up to this = a weekly series
+
+
+def day_readings(code: str, day: dt.date, expiry: str, step: float, minutes: int) -> int:
+    """How many readings of `expiry` the session's log holds (via day_side_max's cache)."""
+    day_side_max(code, day, expiry, step, minutes)
+    return int((_CYCLE.get(_cyc_key(code, day, expiry, step, minutes)) or {}).get("n") or 0)
+
+
+def stage_prior(code: str, day: dt.date, expiry: str, step: float, minutes: int) -> dict | None:
+    """None unless the contract is a WEEKLY one. Else {left, weeks:[sessions compared],
+    later:[those of them a session nearer expiry], skipped:[(expiry, why)], max:{side:
+    record}}: the biggest block per side on the session with the same number of sessions left
+    to its own expiry, in each of the last STAGE_WEEKS weeks logged in full. When that session
+    is missing, the week's NEXT session stands in (1 Dec 2026: holiday weeks and laptop sleep
+    left only 1 of 4 first sessions): busier, so harder to beat — records only get rarer,
+    never easier. Never an EARLIER session. Point in time: only sessions before `day`."""
+    from .index_mgmt import _sessions_after
+    try:
+        e = dt.date.fromisoformat(str(expiry)[:10])
+    except ValueError:
+        return None
+    pe = prev_expiry(code, day)
+    if pe is None or (e - pe).days > WEEKLY_GAP:
+        return None
+    left = _sessions_after(day, e)
+    days = [d for d in logged_days(code) if d < day]
+    near = {d: (logged_expiries(code, d) or [None])[0] for d in days}
+    earlier = sorted({x for x in near.values() if x and x <= pe.isoformat()}, reverse=True)
+    weeks, later, skipped, best = [], [], [], {}
+    for E in earlier[:STAGE_WEEKS]:
+        Ed = dt.date.fromisoformat(E)
+        at = {_sessions_after(d, Ed): d for d in days if near[d] == E and d <= Ed}
+        why = "not logged"
+        for lf in (left, left - 1):
+            d = at.get(lf)
+            if d is None or lf < 0:
+                continue
+            mx = day_side_max(code, d, E, step, minutes)
+            if day_readings(code, d, E, step, minutes) >= STAGE_MIN_READINGS:
+                break
+            why, d = f"{d:%a %d %b} only partly logged", None
+        if d is None or lf < 0:
+            skipped.append((E, why))
+            continue
+        weeks.append(d)
+        if lf != left:
+            later.append(d)
+        for side, r in mx.items():
+            if r and r.get("a", 0) > best.get(side, {}).get("a", 0):
+                best[side] = r
+    return dict(left=left, weeks=sorted(weeks), later=sorted(later), skipped=skipped, max=best)
+
+
+def stage_name(left: int) -> str:
+    return {0: "expiry day", 1: "the day before expiry"}.get(
+        left, f"{left} sessions before expiry")
 
 
 # ── wrong-side strikes (user, 19 Nov 2026) ───────────────────────────────────────────────
@@ -4257,6 +4335,92 @@ def _rec_where(r: dict, today: dt.date) -> str:
     return f"{when} {r['block']} · {r['K']:,.0f} {'call' if r.get('side', 'CE') == 'CE' else 'put'}"
 
 
+def _record_lines(st, rec, stt_all, mins, center, df, day, expiry_day, running, what) -> None:
+    """The 🏆 lines, newest record per side first; the ones broken since folded away."""
+    lines, older = [], []
+    rec = rec.sort_values("block", ascending=False)
+    evs = (evidence(df, rec, mins, expiry_day, guess=True) if df is not None
+           else [None] * len(rec))
+    for (_, r), ev in zip(rec.iterrows(), evs):
+        k = f"{r['K']:,.0f}" + (" ★" if r["K"] == center else "")
+        b = dict(r["beat"], side=r["side"])
+        ratio = r["a"] / b["a"] if b.get("a") else np.nan
+        notes = []
+        if r["block"] == stt_all["block"].max() and running is not None:
+            notes.append("block still running — may shrink or be taken back")
+        elif df is not None:
+            bn = back_note(taken_back(df, r["K"], r["side"], r["t"], r["d_oi"]))
+            if bn:
+                notes.append(bn)
+        if expiry_day:
+            notes.append(expiry_note(r["d_oi"]))
+        ln = (f"▪ **{block_span([r['block']], mins).iloc[0]} · {k}** · "
+              f"{event_text(r['side'], r['d_oi'], ev, True)} — biggest "
+              f"{'call' if r['side'] == 'CE' else 'put'} block {what}"
+              f" ({ratio:.1f}× the previous record {b['d_oi']:+,.0f}, {_rec_where(b, day)})"
+              + (f" · :orange[{' · '.join(notes)}]" if notes else ""))
+        (older if r["side"] in {x[0] for x in lines} else lines).append((r["side"], ln))
+    st.markdown(TIP_CSS, unsafe_allow_html=True)
+    for _, ln in lines:
+        tip_line(st, ln)
+    if older:
+        with st.expander(f"{len(older)} earlier record(s) today, since broken"):
+            for _, ln in older:
+                tip_line(st, ln)
+
+
+def _stage_alerts(st, code, stt_all, mins, center, strikes, latest, df, sp, day, exp, span,
+                  step) -> None:
+    """🏆 for a WEEKLY contract: biggest for this stage of the week (see stage_prior)."""
+    try:
+        ctr = f"{dt.date.fromisoformat(exp):%d %b}"
+    except ValueError:
+        ctr = exp
+    stage = stage_name(sp["left"])
+    wk = ", ".join(format(d, "%a %d %b") + ("*" if d in sp.get("later", []) else "")
+                   for d in sp["weeks"])
+    star = (" * = that week's session at this stage is not in the log, so its next session "
+            "stands in: busier, so harder to beat." if sp.get("later") else "")
+    skip = "; ".join(f"{dt.date.fromisoformat(E):%d %b} expiry: {why}"
+                     for E, why in sp["skipped"])
+    rule = (f"Each block is set against the biggest {span} block, per side, on the session "
+            f"that stood at the same stage ({stage}) in each of the last {STAGE_WEEKS} weeks "
+            "logged in full, and against today's earlier blocks. A weekly cycle is too short "
+            "for 'since the last expiry': activity grows every day toward expiry, so that "
+            "rule fired on 88-100% of Nifty's second and third sessions. Each earlier week is "
+            f"measured on its own {len(strikes)} strikes near its own price; partly logged "
+            "sessions are left out (they would make records easy). Size is not direction.")
+    if len(sp["weeks"]) < STAGE_MIN:
+        st.caption(f"🏆 **Biggest for this stage of the week — {ctr} contract, {stage}**: "
+                   f"needs {STAGE_MIN} earlier weeks at the same stage in full; the log has "
+                   f"{len(sp['weeks'])}" + (f" ({wk})" if wk else "")
+                   + (f" — {skip}" if skip else "") + ". " + rule + star)
+        return
+    rec = cycle_records(stt_all, sp["max"], mins)
+    now = _view_now(st)
+    running = (stt_all["block"].max() if day == now.date()
+               and now < stt_all["block"].max() + pd.Timedelta(minutes=mins) else None)
+    for side in ("CE", "PE"):
+        if side in sp["max"]:
+            sp["max"][side]["side"] = side
+    expiry_day = exp == day.isoformat()
+    with st.container(border=True):
+        st.markdown(f"**🏆 Biggest for this stage of the week — {ctr} contract, {stage} · "
+                    f"against {len(sp['weeks'])} earlier weeks ({wk})** · {len(strikes)} "
+                    f"strikes, {span} blocks ({len(rec)})")
+        if rec.empty:
+            parts = []
+            for side, nm in (("CE", "calls"), ("PE", "puts")):
+                r = sp["max"].get(side)
+                if r:
+                    parts.append(f"{nm} **{r['d_oi']:+,.0f}** ({_rec_where(r, day)})")
+            st.markdown(f"Nothing today beats the biggest block of the earlier weeks at this "
+                        f"stage yet — " + " · ".join(parts) + ".")
+        _record_lines(st, rec, stt_all, mins, center, df, day, expiry_day, running,
+                      f"for {stage} in {len(sp['weeks']) + 1} weeks")
+        st.caption(rule + star + (f" Left out: {skip}." if skip else "") + " " + WHO_NOTE)
+
+
 def _cycle_alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, strikes: list,
                   latest: dict, df: pd.DataFrame | None = None) -> None:
     """🏆 Biggest since the last expiry: today's blocks that beat every block on these
@@ -4271,6 +4435,10 @@ def _cycle_alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, strik
     span = "1 hr" if mins == 60 else f"{mins} min"
     ks_ = sorted(strikes)
     step = float(pd.Series(np.diff(ks_)).mode().iloc[0]) if len(ks_) > 1 else 0.0
+    sp = stage_prior(code, day, exp, step, mins)
+    if sp is not None:
+        return _stage_alerts(st, code, stt_all, mins, center, strikes, latest, df, sp, day,
+                             exp, span, step)
     cp = cycle_prior(code, day, exp, step, mins)
     pe = cp["prev_exp"]
     # WORDING (user, 20 Nov 2026): 'since the 17 Nov expiry' read as the contract itself
@@ -4291,8 +4459,9 @@ def _cycle_alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, strik
         first_day = pe and not cp["missing"]
         st.caption(f"🏆 **Biggest of the cycle — {ctr} contract**: "
                    + ("today is the first session after the "
-                      f"{pe:%d %b} expiry, so there is nothing earlier to beat"
-                      if first_day else "no earlier session of this cycle is in the log")
+                      f"{pe:%d %b} expiry: the contract traded before, but as the next one "
+                      "out, quieter and read only every ~3 minutes, so those days are not "
+                      "compared" if first_day else "no earlier session of this cycle is in the log")
                    + "; the day alert above is the whole story today. From the next session "
                    "on, a block bigger than every earlier block of the cycle is flagged here.")
         return
@@ -4323,37 +4492,7 @@ def _cycle_alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, strik
                     parts.append(f"{nm} **{r['d_oi']:+,.0f}** ({_rec_where(r, day)})")
             st.markdown("Nothing today beats the cycle's biggest block yet — "
                         + " · ".join(parts) + ".")
-        lines, older = [], []
-        rec = rec.sort_values("block", ascending=False)
-        evs = (evidence(df, rec, mins, expiry_day, guess=True) if df is not None
-               else [None] * len(rec))
-        for (_, r), ev in zip(rec.iterrows(), evs):
-            k = f"{r['K']:,.0f}" + (" ★" if r["K"] == center else "")
-            b = dict(r["beat"], side=r["side"])
-            ratio = r["a"] / b["a"] if b.get("a") else np.nan
-            notes = []
-            if r["block"] == stt_all["block"].max() and running is not None:
-                notes.append("block still running — may shrink or be taken back")
-            elif df is not None:
-                bn = back_note(taken_back(df, r["K"], r["side"], r["t"], r["d_oi"]))
-                if bn:
-                    notes.append(bn)
-            if expiry_day:
-                notes.append(expiry_note(r["d_oi"]))
-            ln = (f"▪ **{block_span([r['block']], mins).iloc[0]} · {k}** · "
-                  f"{event_text(r['side'], r['d_oi'], ev, True)} — biggest "
-                  f"{'call' if r['side'] == 'CE' else 'put'} block {since}"
-                  f" ({ratio:.1f}× the previous record {b['d_oi']:+,.0f}, {_rec_where(b, day)})"
-                  + (f" · :orange[{' · '.join(notes)}]" if notes else ""))
-            # newest record per side stands; the ones it broke since are folded away
-            (older if r["side"] in {x[0] for x in lines} else lines).append((r["side"], ln))
-        st.markdown(TIP_CSS, unsafe_allow_html=True)
-        for _, ln in lines:
-            tip_line(st, ln)
-        if older:
-            with st.expander(f"{len(older)} earlier record(s) today, since broken"):
-                for _, ln in older:
-                    tip_line(st, ln)
+        _record_lines(st, rec, stt_all, mins, center, df, day, expiry_day, running, since)
         miss = (f" Not in the log: {', '.join(format(d, '%a %d %b') for d in cp['missing'])} — "
                 "a bigger block on a missing day would not be known." if cp["missing"] else "")
         st.caption(
@@ -5397,9 +5536,9 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                 "**green up** = call buyers in, call writers out, put writers in, put buyers out; "
                 "**red down** = call writers in, call buyers out, put buyers in, put writers "
                 f"out. White tick = the difference. Last block ({last['blk']}): "
-                f"{last['bull']:,.0f} bullish vs {last['bear']:,.0f} bearish contracts → "
-                + ("**bulls ahead**." if last["net"] > 0 else "**bears ahead**."
-                   if last["net"] < 0 else "even."))
+                f"{last['bull']:,.0f} bullish vs {last['bear']:,.0f} bearish contracts. "
+                "These colours come from the premium, which mostly follows the index: they "
+                "restate where the index went in the block, not who is winning.")
 
         _alerts(st, code, stt_all, mins, center, bmap, latest, al, df)
         try:

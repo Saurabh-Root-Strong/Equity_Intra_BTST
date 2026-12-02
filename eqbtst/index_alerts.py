@@ -26,6 +26,10 @@ FAILURE RULES
   * an alert says OI, premium, IV and volume, then the inferred word
     (index_fno.probable; what it is worth is in the page's hover). No arrow: after a flagged block the index went the
     old arrow's way 46-50% of the time (103 sessions, 1 Dec 2026)
+  * a block is flagged while it RUNS, on what it holds so far: the text says 'block still
+    running'. Once it has ended (+2 min) the stored text is replaced ONCE by the final numbers
+    (finalize; never a second notification), or says that it no longer qualifies. Until
+    1 Dec 2026 the half-finished text stayed for good (21 of 21 in a three-session replay)
   * ↩ UNDONE: half of an alerted OI change gone within the hour is an alert of its own
   * while NSE serves two figures for yesterday's OI, the opening-block alert stays silent
   * the toast is a fire-and-forget PowerShell call; it failing never touches capture
@@ -68,6 +72,9 @@ SCAN_EVERY = 120.0        # s per index
 STALE_MIN = 6             # the last reading must be this fresh to scan
 FRESH_MIN = 20            # older events are recorded, not pushed
 SCAN_FROM, SCAN_TO = dt.time(9, 20), dt.time(15, 31)
+FINAL_TO = dt.time(15, 50)           # after SCAN_TO only the last blocks' texts are settled
+SETTLED = pd.Timedelta(minutes=2)    # a block is final this long after its end (f.evidence)
+RUNNING = " · block still running"
 SIZE_LEVELS = ((1.75, "wild"), (1.25, "busy"))
 SIZE_UNTIL = dt.time(11, 0)          # after this the range is most of the day, not a forecast
 SETTLE_FROM = dt.time(14, 0)         # expiry day: block alerts not pushed from here
@@ -180,6 +187,56 @@ def open_history(code: str, day: dt.date) -> list:
     return out
 
 
+def block_done(day: dt.date, blk: str, last_t) -> bool:
+    """Has the block (its 'HH:MM' start) ended, with SETTLED more minutes read? The session's
+    last block has no later reading: 15:28 is as late as it gets."""
+    end = pd.Timestamp(f"{day} {blk}") + pd.Timedelta(minutes=MINS)
+    shut = pd.Timestamp(f"{day} 15:30")
+    return pd.Timestamp(last_t) >= min(end + SETTLED, shut - SETTLED)
+
+
+def unsettled(day: dt.date, code: str, last_t) -> list:
+    """The stored ⚡ / 🏆 alerts whose block has ended but whose text is still the half one."""
+    return [r for r in load(day, code, latest=True)
+            if r.get("kind") in ("block", "cycle") and r.get("blk") and not r.get("final")
+            and block_done(day, r["blk"], last_t)]
+
+
+def finalize(code: str, day: dt.date, rows: list, events: list, ok: set,
+             now: dt.datetime) -> int:
+    """Replace the text of every `unsettled` alert with what the whole block holds: once, under
+    the same id, keeping whether it was pushed. An id the scan no longer returns (and whose
+    rule did run: `ok`) says so. Returns how many."""
+    if not rows:
+        return 0
+    last_t = str(rows[-1].get("t", ""))[:19]
+    new = {e["id"]: e for e in events}
+    write = []
+    for old in unsettled(day, code, last_t):
+        e = new.get(old["id"])
+        keep = dict(old, final=True, kt=last_t, t1=old.get("t1") or old["t"],
+                    seen=now.isoformat(timespec="seconds"))
+        if e is not None:
+            write.append(dict(keep, text=e["text"], t=e["t"], d_oi=e["d_oi"]))
+        elif old["kind"] in ok:
+            s = f.strike_states(f.frame(rows), [old["K"]], MINS)
+            z = s[(s["side"] == old["side"])
+                  & (s["block"] == pd.Timestamp(f"{day} {old['blk']}"))]
+            x = float(z["d_oi"].iloc[0]) if len(z) else np.nan
+            what = "unusual" if old["kind"] == "block" else "the biggest of its cycle"
+            write.append(dict(
+                keep, gone=True,
+                text=f"{f.DISPLAY.get(code, code)} {old['blk']} · {old['K']:,.0f} "
+                     f"{'call' if old['side'] == 'CE' else 'put'}: flagged at OI "
+                     f"{old['d_oi']:+,.0f} while the block ran, "
+                     + (f"{x:+,.0f} when it ended" if np.isfinite(x) else "no figure at its end")
+                     + f". No longer {what}."))
+    if write:
+        with path(day).open("a", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in write))
+    return len(write)
+
+
 def _ev(code, kind, key, t, text, push=True, r=None) -> dict:
     e = dict(id=f"{code}:{kind}:{key}", code=code, kind=kind, t=str(pd.Timestamp(t))[:19],
              text=text, push=push)
@@ -194,7 +251,7 @@ def undo_events(code: str, day: dt.date, rows: list) -> list:
     From the stored alerts, not from a fresh scan: a record fully taken back drops out of the
     scan (judgeable calls it a corrected print), and that is the one worth telling."""
     old = [e for e in load(day, code, latest=True)
-           if e.get("kind") in ("block", "cycle") and e.get("d_oi")]
+           if e.get("kind") in ("block", "cycle") and e.get("d_oi") and not e.get("gone")]
     if not old or not rows:
         return []
     df, out, nm = f.frame(rows), [], f.DISPLAY.get(code, code)
@@ -214,9 +271,11 @@ def undo_events(code: str, day: dt.date, rows: list) -> list:
     return out
 
 
-def scan(code: str, day: dt.date, rows: list) -> list:
+def scan(code: str, day: dt.date, rows: list, ok: set | None = None) -> list:
     """Every alert the day's rows hold so far (point in time: only `rows`). Pure apart from
-    the cycle's cached past-day maxima and DCM's ADR."""
+    the cycle's cached past-day maxima and DCM's ADR. `ok` collects the kinds whose rule ran
+    to the end: only of those can a missing alert be said to have gone."""
+    ok = set() if ok is None else ok
     from .index_scorecard import ladder_for
     out: list = []
     if not rows:
@@ -224,6 +283,10 @@ def scan(code: str, day: dt.date, rows: list) -> list:
     rows, _, unsettled = f.steady_rows(rows, f.base_truth(
         code, day, str(rows[-1].get("e", ""))[:10]))
     latest = rows[-1]
+
+    def running(r) -> str:
+        done = block_done(day, f"{pd.Timestamp(r['block']):%H:%M}", latest["t"])
+        return "" if done else RUNNING
     ks, centre, step = ladder_for(rows, code, day)
     if not ks:
         return out
@@ -277,19 +340,30 @@ def scan(code: str, day: dt.date, rows: list) -> list:
 
         for _, r in al.iterrows():
             ln = plain(f.alert_lines(pd.DataFrame([r]), centre, None, expiry_day, MINS, df)[0])
+            ln += running(r)
             settle = expiry_day and pd.Timestamp(r["block"]).time() >= SETTLE_FROM
             big = (r["ratio"] >= PUSH_BLOCK_X and (r["share"] or 0) >= PUSH_BLOCK_SHARE
                    and abs(r["d_oi"]) >= PUSH_MIN_ABS and not r["undone"])
             key = f"{r['K']:.0f}:{r['side']}:{r['block']:%H%M}"
             out.append(_ev(code, "block", key, r["t"], f"{nm} {ln}",
                            push=bool(big and not settle), r=r))
+        ok.add("block")
         # 🏆 biggest of the cycle
         try:
-            cp = f.cycle_prior(code, day, exp, float(step or 0), MINS)
-            if cp["logged"]:
-                rec = f.cycle_records(stt, cp["max"], MINS)
-                rec = rec[rec["a"] >= REC_MIN_ABS]
+            sp = f.stage_prior(code, day, exp, float(step or 0), MINS)
+            if sp is not None:                 # weekly: the same stage of earlier weeks
+                prior = sp["max"] if len(sp["weeks"]) >= f.STAGE_MIN else None
+                what = (f"for {f.stage_name(sp['left'])} in {len(sp['weeks']) + 1} weeks "
+                        f"({exp} contract)")
+                bar = PUSH_CYCLE_X
+            else:
+                cp = f.cycle_prior(code, day, exp, float(step or 0), MINS)
+                prior = cp["max"] if cp["logged"] else None
+                what = f"of the {exp} contract's cycle"
                 bar = PUSH_CYCLE_X_EXP if expiry_day else PUSH_CYCLE_X
+            if prior is not None:
+                rec = f.cycle_records(stt, prior, MINS)
+                rec = rec[rec["a"] >= REC_MIN_ABS]
                 for (_, r), ev in zip(rec.iterrows(), f.evidence(
                         df, rec, MINS, expiry_day, guess=True)):
                     b = r["beat"]
@@ -298,11 +372,12 @@ def scan(code: str, day: dt.date, rows: list) -> list:
                         expiry_day and pd.Timestamp(r["block"]).time() >= SETTLE_FROM))
                     out.append(_ev(
                         code, "cycle", key, r["t"],
-                        f"{nm} biggest {'call' if r['side'] == 'CE' else 'put'} block of the "
-                        f"{exp} contract's cycle: {pd.Timestamp(r['block']):%H:%M} · "
+                        f"{nm} biggest {'call' if r['side'] == 'CE' else 'put'} block "
+                        f"{what}: {pd.Timestamp(r['block']):%H:%M} · "
                         f"{r['K']:,.0f} · {f.event_text(r['side'], r['d_oi'], ev)} "
-                        f"({r['a'] / b['a']:.1f}x the previous record).", push=push,
-                        r=r))
+                        f"({r['a'] / b['a']:.1f}x the previous record)."
+                        + running(r), push=push, r=r))
+                ok.add("cycle")
         except Exception as exc:                             # noqa: BLE001
             f._log_error("alerts", f"{code} cycle: {type(exc).__name__}: {exc}")
 
@@ -376,7 +451,9 @@ def record(code: str, day: dt.date, events: list, now: dt.datetime) -> list:
             if row["pushed"]:
                 push.append(row)
         elif e["push"] and fresh and not old.get("pushed"):
-            row = dict(e, seen=stamp, pushed=True, upgraded=True)
+            row = dict(e, seen=stamp, pushed=True, upgraded=True,
+                       t1=old.get("t1") or old["t"])           # the first sighting stays
+            row.update({k: old[k] for k in ("final", "kt") if k in old})
             write.append(row)
             push.append(row)
     if write:
@@ -390,9 +467,10 @@ def record(code: str, day: dt.date, events: list, now: dt.datetime) -> list:
 def tick(now: dt.datetime | None = None) -> None:
     """Called from the capture writer's loop. Rate-limited per index; never raises."""
     now = now or f._now()
-    if now.weekday() >= 5 or not SCAN_FROM <= now.time() <= SCAN_TO:
+    if now.weekday() >= 5 or not SCAN_FROM <= now.time() <= FINAL_TO:
         return
     day = now.date()
+    closing = now.time() > SCAN_TO
     pushed: list = []
     for code in f.CODES:
         if time.time() - _LAST.get(code, 0.0) < SCAN_EVERY:
@@ -406,9 +484,16 @@ def tick(now: dt.datetime | None = None) -> None:
             if not rows:
                 continue
             last_t = dt.datetime.fromisoformat(str(rows[-1].get("t", ""))[:19])
+            ok: set = set()
+            if closing:                # no new alerts: only settle what is still half-written
+                if unsettled(day, code, last_t):
+                    finalize(code, day, rows, scan(code, day, rows, ok), ok, now)
+                continue
             if now - last_t > dt.timedelta(minutes=STALE_MIN):
                 continue                                 # frozen feed: say nothing
-            pushed += record(code, day, scan(code, day, rows), now)
+            ev = scan(code, day, rows, ok)
+            pushed += record(code, day, ev, now)
+            finalize(code, day, rows, ev, ok, now)
             pushed += record(code, day, undo_events(code, day, rows), now)
             _beat(code, now)
         except Exception as exc:                             # noqa: BLE001 - never stop capture
@@ -436,10 +521,13 @@ def render_strip(st, code: str, day: dt.date, latest: dict, live: bool,
                  rewound: bool = False) -> None:
     """🔔 Today's alerts for this index, newest first, up to the reading on screen (rewind-
     safe); a pop-up (and an optional beep) for each new one while live."""
-    rows = load(day, code, latest=True)
     upto = str(latest.get("t", ""))[:19]
-    rows = sorted((r for r in rows if r.get("t", "") <= upto), key=lambda r: r["t"],
-                  reverse=True)
+    by: dict = {}                      # the newest row KNOWN by the reading on screen, per id
+    for r in load(day, code):
+        if (r.get("kt") or r.get("t", "")) <= upto:
+            by[r.get("id")] = r
+    rows = sorted((dict(r, t=r.get("t1") or r["t"]) for r in by.values()),
+                  key=lambda r: r["t"], reverse=True)
     s = settings()
     with st.container(border=True):
         c1, c2, c3 = st.columns([5, 2, 1])

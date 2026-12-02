@@ -2746,6 +2746,167 @@ def test_hover_box_escapes_and_stays_off_for_notifications():
     assert got[1][1]["unsafe_allow_html"] and "<style" not in got[1][0]
 
 
+def _stage_world(monkeypatch, logged, n=None, gap=7):
+    """logged = {day: nearest expiry}; sessions left = weekdays (no holidays)."""
+    import eqbtst.index_mgmt as im
+    days = sorted(logged)
+    monkeypatch.setattr(f, "logged_days", lambda code: days + [dt.date(2026, 12, 2)])
+    monkeypatch.setattr(f, "logged_expiries", lambda code, d: [logged.get(d, "2026-12-08")])
+    monkeypatch.setattr(f, "prev_expiry", lambda code, d: dt.date(2026, 12, 8)
+                        - dt.timedelta(days=gap))
+    monkeypatch.setattr(im, "_sessions_after", lambda d, e: int(np.busday_count(
+        d + dt.timedelta(days=1), e + dt.timedelta(days=1))))
+    mx = {d: {"CE": dict(a=1000.0 * (i + 1), day=str(d)), "PE": dict(a=500.0, day=str(d))}
+          for i, d in enumerate(days)}
+    monkeypatch.setattr(f, "day_side_max", lambda code, d, e, s, m: mx[d])
+    monkeypatch.setattr(f, "day_readings", lambda code, d, e, s, m: (n or {}).get(d, 300))
+
+
+def test_stage_prior_matches_the_stage_and_skips_what_it_cannot_trust(monkeypatch):
+    D = dt.date
+    logged = {D(2026, 11, 4): "2026-11-10", D(2026, 11, 11): "2026-11-17",   # first sessions
+              D(2026, 11, 12): "2026-11-17",                                 # a second one
+              D(2026, 11, 18): "2026-11-24", D(2026, 11, 25): "2026-12-01",
+              D(2026, 10, 28): "2026-11-03"}
+    _stage_world(monkeypatch, logged, n={D(2026, 11, 18): 89})
+    sp = f.stage_prior("NIFTY", D(2026, 12, 2), "2026-12-08", 100.0, 5)
+    assert sp["left"] == 4
+    assert sp["weeks"] == [D(2026, 11, 4), D(2026, 11, 11), D(2026, 11, 25)]   # 4 expiries looked
+    assert sp["later"] == [] and 4000.0 not in [r["a"] for r in sp["max"].values()]
+    assert sp["skipped"] == [("2026-11-24", "Wed 18 Nov only partly logged")]   # no 19 Nov
+    assert sp["max"]["CE"]["a"] == 6000.0 and sp["max"]["PE"]["a"] == 500.0  # 25 Nov's
+    # the first session missing: the NEXT one stands in, never an earlier one
+    _stage_world(monkeypatch, {D(2026, 11, 12): "2026-11-17", D(2026, 11, 10): "2026-11-17",
+                               D(2026, 11, 26): "2026-12-01", D(2026, 11, 19): "2026-11-24",
+                               D(2026, 11, 18): "2026-11-24"},
+                 n={D(2026, 11, 18): 50})
+    sp = f.stage_prior("NIFTY", D(2026, 12, 2), "2026-12-08", 100.0, 5)
+    assert sp["weeks"] == [D(2026, 11, 12), D(2026, 11, 19), D(2026, 11, 26)]
+    assert sp["later"] == sp["weeks"]          # 11 Nov missing (10 Nov is earlier: not used)
+    # point in time: on 25 Nov itself that day is not compared
+    sp = f.stage_prior("NIFTY", D(2026, 11, 25), "2026-12-01", 100.0, 5)
+    assert D(2026, 11, 25) not in sp["weeks"]
+    # the next session stands in; two sessions later does not, and is said
+    _stage_world(monkeypatch, {D(2026, 11, 26): "2026-12-01"})
+    sp = f.stage_prior("NIFTY", D(2026, 12, 2), "2026-12-08", 100.0, 5)
+    assert sp["weeks"] == sp["later"] == [D(2026, 11, 26)] and sp["skipped"] == []
+    _stage_world(monkeypatch, {D(2026, 11, 27): "2026-12-01"})
+    sp = f.stage_prior("NIFTY", D(2026, 12, 2), "2026-12-08", 100.0, 5)
+    assert sp["weeks"] == [] and sp["skipped"] == [("2026-12-01", "not logged")]
+    # expiry day has no 'next session': only expiry days
+    _stage_world(monkeypatch, {D(2026, 11, 30): "2026-12-01"})
+    assert f.stage_prior("NIFTY", D(2026, 12, 8), "2026-12-08", 100.0, 5)["weeks"] == []
+
+
+def test_stage_prior_never_uses_this_weeks_own_days(monkeypatch):
+    D = dt.date
+    _stage_world(monkeypatch, {D(2026, 12, 3): "2026-12-08", D(2026, 11, 26): "2026-12-01",
+                               D(2026, 11, 19): "2026-11-24", D(2026, 11, 12): "2026-11-17",
+                               D(2026, 11, 5): "2026-11-10"})
+    monkeypatch.setattr(f, "logged_days", lambda code: [D(2026, 11, 5), D(2026, 11, 12),
+                                                          D(2026, 11, 19), D(2026, 11, 26),
+                                                          D(2026, 12, 3), D(2026, 12, 4)])
+    sp = f.stage_prior("NIFTY", D(2026, 12, 4), "2026-12-08", 100.0, 5)
+    assert all(E != "2026-12-08" for E, _ in sp["skipped"]) and D(2026, 12, 3) not in sp["weeks"]
+    assert len(sp["weeks"]) + len(sp["skipped"]) == f.STAGE_WEEKS
+
+
+def test_stage_prior_is_only_for_weekly_contracts(monkeypatch):
+    _stage_world(monkeypatch, {dt.date(2026, 11, 25): "2026-12-01"}, gap=35)
+    assert f.stage_prior("BANKNIFTY", dt.date(2026, 12, 2), "2026-12-08", 100.0, 5) is None
+    _stage_world(monkeypatch, {dt.date(2026, 11, 25): "2026-12-01"}, gap=10)
+    assert f.stage_prior("NIFTY", dt.date(2026, 12, 2), "2026-12-08", 100.0, 5) is not None
+    assert f.stage_prior("NIFTY", dt.date(2026, 12, 2), "bad", 100.0, 5) is None
+    monkeypatch.setattr(f, "prev_expiry", lambda code, d: None)
+    assert f.stage_prior("NIFTY", dt.date(2026, 12, 2), "2026-12-08", 100.0, 5) is None
+    assert f.stage_name(0) == "expiry day" and f.stage_name(1) == "the day before expiry"
+    assert f.stage_name(4) == "4 sessions before expiry"
+
+
+def test_day_readings_counts_the_contract_and_is_cached(tmpdir_fno, monkeypatch):
+    rows = [_crow(f"09:{20 + i:02d}:00", {(26_000.0, "CE"): (50.0, 1e6 + i, 0.0, 1e6, 12.0)},
+                  d="2026-11-25", e="2026-12-01") for i in range(7)]
+    rows += [dict(rows[0], t="2026-11-25T09:30:00", e="2026-12-08")]      # another contract
+    p = f._path("chain", "NIFTY", dt.date(2026, 11, 25))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    monkeypatch.setattr(f, "_CYCLE", {})
+    assert f.day_readings("NIFTY", dt.date(2026, 11, 25), "2026-12-01", 100.0, 5) == 7
+    hit = f._CYCLE[f._cyc_key("NIFTY", dt.date(2026, 11, 25), "2026-12-01", 100.0, 5)]
+    assert hit["n"] == 7
+    f._CYCLE[f._cyc_key("NIFTY", dt.date(2026, 11, 25), "2026-12-01", 100.0, 5)].pop("n")
+    assert f.day_readings("NIFTY", dt.date(2026, 11, 25), "2026-12-01", 100.0, 5) == 7  # old cache
+    assert f.day_readings("NIFTY", dt.date(2026, 11, 24), "2026-12-01", 100.0, 5) == 0
+
+
+def _box():
+    import contextlib
+    out = []
+
+    class S:
+        session_state: dict = {}
+
+        def markdown(self, x, **k):
+            out.append(x)
+        caption = markdown
+
+        def container(self, **k):
+            return contextlib.nullcontext()
+
+        def expander(self, *a, **k):
+            return contextlib.nullcontext()
+    return S(), out
+
+
+def test_stage_box(monkeypatch):
+    df = _ev_rows(div=0.1, upto=40)
+    stt = f.strike_states(df, [26_000.0], 5)
+    lat = {"t": "2026-12-01T09:55:00", "e": "2026-12-08"}
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 12, 1, 16, 0))
+    rec = dict(day="2026-11-25", block="10:15", K=25_900.0, d_oi=100.0, a=100.0,
+               state="Short build-up", lean=-1.0)
+    sp = dict(left=4, weeks=[dt.date(2026, 11, 18), dt.date(2026, 11, 25)],
+              later=[dt.date(2026, 11, 25)], skipped=[("2026-11-24", "x")], max={"CE": rec})
+    monkeypatch.setattr(f, "stage_prior", lambda *a: sp)
+    monkeypatch.setattr(f, "cycle_prior", lambda *a: pytest.fail("monthly rule used"))
+    s, out = _box()
+    f._cycle_alerts(s, "NIFTY", stt, 5, 26_000.0, [26_000.0], lat, df)
+    body = "\n".join(out)
+    assert "Biggest for this stage of the week — 08 Dec contract, 4 sessions before expiry" in body
+    assert "against 2 earlier weeks (Wed 18 Nov, Wed 25 Nov*)" in body
+    assert "* = that week's session at this stage is not in the log" in body
+    assert "block for 4 sessions before expiry in 3 weeks" in body
+    assert "Wed 25 Nov 10:15 · 25,900 call" in body and "Left out: 24 Nov expiry: x" in body
+    s, out = _box()
+    f._cycle_alerts(s, "NIFTY", stt, 5, 26_000.0, [26_000.0], lat, df)
+    sp["weeks"] = sp["weeks"][:1]
+    s, out = _box()
+    f._cycle_alerts(s, "NIFTY", stt, 5, 26_000.0, [26_000.0], lat, df)
+    assert "needs 2 earlier weeks" in out[0] and "the log has 1 (Wed 18 Nov)" in out[0]
+    sp.update(weeks=sp["weeks"] * 2, max={"CE": dict(rec, a=9e9, d_oi=9e9)})
+    s, out = _box()
+    f._cycle_alerts(s, "NIFTY", stt, 5, 26_000.0, [26_000.0], lat, df)
+    assert any("Nothing today beats the biggest block of the earlier weeks" in x for x in out)
+
+
+def test_first_monthly_session_says_why_nothing_is_compared(monkeypatch):
+    df = _ev_rows(div=0.1, upto=40)
+    stt = f.strike_states(df, [26_000.0], 5)
+    monkeypatch.setattr(f, "stage_prior", lambda *a: None)
+    monkeypatch.setattr(f, "cycle_prior", lambda *a: dict(prev_exp=dt.date(2026, 11, 30),
+                        logged=[], missing=[], max={}, start_is_log=False))
+    s, out = _box()
+    f._cycle_alerts(s, "BANKNIFTY", stt, 5, 26_000.0, [26_000.0],
+                    {"t": "2026-12-01T09:55:00", "e": "2026-12-29"}, df)
+    assert "nothing earlier to beat" not in out[0] and "not compared" in out[0]
+
+
+def test_tug_of_war_names_no_winner():
+    import inspect
+    src = inspect.getsource(f)
+    assert "bears ahead" not in src and "bulls ahead" not in src
+
+
 def test_grid_fades_what_cannot_be_told():
     df = _ev_rows(upto=40)
     s = f.strike_states(df, [26_000.0], 5)
