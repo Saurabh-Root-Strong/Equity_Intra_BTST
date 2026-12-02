@@ -2116,17 +2116,56 @@ TOP_SHOW = 5              # a quiet day: the biggest blocks so far, though none 
 TOP_MIN_ABS = 100         # contracts: smaller ones are not listed (Fin Nifty's '+16')
 
 
+TOP_N = (5, 10, 20, 50)    # the ranked list's lengths (user, 2 Dec 2026)
+RANK_BY = {"x": "most unusual for its time (×)", "oi": "most contracts"}
+SESSION_CLOSE = dt.time(15, 30)
+
+
+def session_hour(block) -> int:
+    """0 = 09:15-10:15 ... 6 = 15:15-15:30: hours counted from the open, like the blocks
+    (every block size — 5, 15, 30, 60 min — fits whole inside one of them)."""
+    b = pd.Timestamp(block)
+    return int((b - b.normalize() - pd.Timedelta(hours=SESSION_OPEN.hour,
+                                                  minutes=SESSION_OPEN.minute))
+               // pd.Timedelta(hours=1))
+
+
+def hour_label(h: int) -> str:
+    d0 = dt.date(2000, 1, 1)
+    a = dt.datetime.combine(d0, SESSION_OPEN) + dt.timedelta(hours=int(h))
+    b = min(a + dt.timedelta(hours=1), dt.datetime.combine(d0, SESSION_CLOSE))
+    return f"{a:%H:%M}–{b:%H:%M}" + (" (15 min)" if b - a == dt.timedelta(minutes=15) else "")
+
+
+def ranked_blocks(states: pd.DataFrame, minutes: int, by: str = "x", hour: int | None = None,
+                  n: int | None = None) -> pd.DataFrame:
+    """Every block of the day ranked, best first, with an `hour` column (session_hour).
+    by="x": the ⚡ measure (× the day's big blocks so far) — 'unusual for its time'; a block
+    with no yardstick yet (the day's second) cannot be ranked so. by="oi": |OI change| in
+    contracts — that second block counts (ratio NaN). Never ranked either way: the first
+    block (it holds the change since yesterday's close) and a block after a hole in the log
+    (several blocks' change). Under TOP_MIN_ABS contracts never listed. Ties: newer first."""
+    al = unusual_blocks(states, minutes, x=0.0, min_share=0.0, keep_thin=by == "oi")
+    al = al[al["d_oi"].abs() >= TOP_MIN_ABS].copy()
+    al["hour"] = [session_hour(b) for b in al["block"]]
+    if hour is not None:
+        al = al[al["hour"] == hour]
+    if by == "oi":
+        al = (al.assign(_a=al["d_oi"].abs())
+              .sort_values(["_a", "block"], ascending=[False, False]).drop(columns="_a"))
+    else:
+        al = al.dropna(subset=["ratio"]).sort_values(["ratio", "block"], ascending=[False, False])
+    al = al.reset_index(drop=True)
+    return al if n is None else al.head(n)
+
+
 def top_blocks(states: pd.DataFrame, minutes: int, n: int = TOP_SHOW) -> pd.DataFrame:
-    """The day's `n` biggest blocks by the ⚡ measure (× the day's big blocks so far), with no
-    bar: what the box lists when nothing is unusual (user, 2 Dec 2026). Same judging rules
-    as unusual_blocks (first block, holes and too-thin baselines never count)."""
-    al = unusual_blocks(states, minutes, x=0.0, min_share=0.0)
-    al = al[al["d_oi"].abs() >= TOP_MIN_ABS]
-    return al.sort_values("ratio", ascending=False).head(n)
+    """The day's `n` most unusual blocks (see ranked_blocks, by="x")."""
+    return ranked_blocks(states, minutes, "x", n=n)
 
 
 def unusual_blocks(states: pd.DataFrame, minutes: int, x: float = ALERT_X,
-                   min_share: float = ALERT_MIN_SHARE) -> pd.DataFrame:
+                   min_share: float = ALERT_MIN_SHARE, keep_thin: bool = False) -> pd.DataFrame:
     """Blocks where one strike-side's OI change dwarfs the day so far: ≥ `x` times the
     90th-percentile |OI change| over EVERY strike-side-block before it (the whole ladder,
     not the strike's own past — a strike that was dead all morning has no 'own typical'),
@@ -2136,7 +2175,9 @@ def unusual_blocks(states: pd.DataFrame, minutes: int, x: float = ALERT_X,
     close, so the overnight change sits in it. A block after a hole in the log is skipped
     (its change belongs to several blocks). The newest block is judged on what it holds so
     far. `undone` = the next block took back at least half of it (NSE's live OI is
-    provisional; a print that reverses was a correction, not a position)."""
+    provisional; a print that reverses was a correction, not a position).
+    keep_thin: also return the blocks whose yardstick is too thin to judge, with ratio and
+    typical NaN and no bar (the ranked list by contracts only)."""
     cols = ["block", "t", "K", "side", "d_oi", "state", "lean", "ratio", "typical", "share",
             "gap", "undone"]
     if states.empty:
@@ -2157,12 +2198,13 @@ def unusual_blocks(states: pd.DataFrame, minutes: int, x: float = ALERT_X,
         if b == first_blk:
             continue
         base = s.loc[(s["block"] < b) & (s["block"] != first_blk), "a"]
-        if len(base) < ALERT_MIN_CELLS:
+        thin = len(base) < ALERT_MIN_CELLS
+        if thin and not keep_thin:
             continue
-        typ = max(float(base.quantile(ALERT_Q)), 1.0)
+        typ = np.nan if thin else max(float(base.quantile(ALERT_Q)), 1.0)
         for _, r in s[s["block"] == b].iterrows():
             floor_ = min_share * float(side_oi.get(r["side"], 0.0))
-            if r["a"] < x * typ or r["a"] < floor_ or r["a"] <= 0:
+            if r["a"] <= 0 or (not thin and (r["a"] < x * typ or r["a"] < floor_)):
                 continue
             gap = (pd.notna(r["prev_t"]) and
                    (r["t"] - r["prev_t"]) > pd.Timedelta(minutes=ALERT_GAP_X * minutes))
@@ -2172,7 +2214,7 @@ def unusual_blocks(states: pd.DataFrame, minutes: int, x: float = ALERT_X,
                           and abs(r["next_d"]) >= 0.5 * r["a"])
             share = r["a"] / side_oi[r["side"]] if side_oi.get(r["side"]) else np.nan
             out.append((b, r["t"], r["K"], r["side"], r["d_oi"], r["state"], r["lean"],
-                        r["a"] / typ, typ, share, False, undone))
+                        np.nan if thin else r["a"] / typ, typ, share, False, undone))
     return pd.DataFrame(out, columns=cols)
 
 
@@ -2519,16 +2561,17 @@ def expiry_note(d_oi: float) -> str:
 
 def alert_lines(al: pd.DataFrame, center, running_block=None, expiry_day: bool = False,
                 minutes: int | None = None, df: pd.DataFrame | None = None,
-                tips: bool = False) -> list:
-    """One plain line per unusual block, newest first: what changed, how unusual, and the most
+                tips: bool = False, ranked: bool = False) -> list:
+    """One plain line per unusual block, newest first (ranked=True: in the order given,
+    numbered #1, #2 ...): what changed, how unusual, and the most
     probable 'who' with what it is worth. No arrow: over 103 sessions the index went the arrow's way 79-84%
     of the time BEFORE the block and 46-50% after it (1 Dec 2026).
     `running_block` = the block still being filled (live session only)."""
     lines = []
-    srt = al.sort_values(["block", "ratio"], ascending=[False, False])
+    srt = al if ranked else al.sort_values(["block", "ratio"], ascending=[False, False])
     evs = evidence(df, srt, minutes, expiry_day, guess=True) if df is not None and minutes else \
         [None] * len(srt)
-    for (_, r), ev in zip(srt.iterrows(), evs):
+    for i, ((_, r), ev) in enumerate(zip(srt.iterrows(), evs), 1):
         blk = (block_span([r["block"]], minutes).iloc[0] if minutes
                else pd.Timestamp(r["block"]).strftime("%H:%M"))
         k = f"{r['K']:,.0f}" + (" ★" if r["K"] == center else "")
@@ -2542,9 +2585,15 @@ def alert_lines(al: pd.DataFrame, center, running_block=None, expiry_day: bool =
             notes.append(back_note(tb))
         if expiry_day and pd.Timestamp(r["block"]).time() >= dt.time(14, 0):
             notes.append(expiry_note(r["d_oi"]))
+        if pd.isna(r["ratio"]):
+            xs = "no × yet (too few earlier blocks to measure it against)"
+        else:   # under the bar one decimal: a ranking of '2×, 2×, 2×' hides its own order
+            xs = (f"{r['ratio']:.0f}" if r["ratio"] >= ALERT_X else f"{r['ratio']:.1f}") + \
+                f"× the day's big blocks so far ({r['typical']:,.0f})"
         lines.append(
-            f"▪ **{blk} · {k} · {event_text(r['side'], r['d_oi'], ev, tips).replace(' · ', '** · ', 1)}"
-            f" — {r['ratio']:.0f}× the day's big blocks so far ({r['typical']:,.0f})"
+            ("▪ " if not ranked else f"▪ #{i} ")
+            + f"**{blk} · {k} · {event_text(r['side'], r['d_oi'], ev, tips).replace(' · ', '** · ', 1)}"
+            f" — {xs}"
             + (f", {r['share']:.1%} of the ladder's {'call' if r['side'] == 'CE' else 'put'} OI"
                if pd.notna(r["share"]) else "")
             + (f" · :orange[{' · '.join(notes)}]" if notes else ""))
@@ -4155,31 +4204,14 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
             st.caption(f"⚡ Unusual-block alerts start from the third {span} block (the "
                        "first holds the overnight change; the second is the first yardstick).")
         else:
-            top = top_blocks(stt_all, mins)
             note = (f"no {span} block is ≥ {ALERT_X:.0f}× the day's big blocks so far on any "
                     f"of the {len(bmap)} strikes, so nothing is flagged and no alert went out")
-            if top.empty:
+            if ranked_blocks(stt_all, mins, "oi").empty:
                 st.caption(f"⚡ No unusual block yet today — {note}; no block of "
                            f"{TOP_MIN_ABS}+ contracts to list either.")
                 return al
-            expiry_day = str(latest.get("e", ""))[:10] == str(latest.get("t", ""))[:10]
-            now = _view_now(st)
-            live = (str(latest.get("t", ""))[:10] == now.date().isoformat()
-                    and SESSION_OPEN <= now.time() <= dt.time(15, 31))
-            last_block = stt_all["block"].max()
-            running = (last_block if live and now < last_block + pd.Timedelta(minutes=mins)
-                       else None)
-            srt = top.sort_values(["block", "ratio"], ascending=[False, False])
-            lines = alert_lines(srt, center, running, expiry_day, mins, df, True)
             with st.container(border=True):
-                st.markdown(f"**⚡ No unusual block yet today — the {len(top)} biggest so far, "
-                            f"{span} blocks** · :gray[none reaches {ALERT_X:.0f}×]")
-                st.markdown(TIP_CSS, unsafe_allow_html=True)
-                for ln, k in zip(lines, srt["K"]):
-                    tip_line(st, ln + (f" · :gray[{bmap[k]}]" if k in bmap else ""))
-                st.caption(f"Listed for a quiet day: {note}. Same measure as the alert — the "
-                           "block's OI change against the 90% point of every earlier block "
-                           "today — newest first. " + WHO_NOTE)
+                _top_box(st, code, stt_all, mins, center, bmap, latest, df, note)
         return al
     last_block = stt_all["block"].max()
     expiry_day = str(latest.get("e", ""))[:10] == str(latest.get("t", ""))[:10]
@@ -4209,9 +4241,107 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
             "change) is never judged; a block after a hole in the log is skipped. Live OI is "
             "provisional: 'half taken back next block' marks a print that reversed. Size is "
             "not direction — Tradebot's archive found an OI surge precedes SMALLER moves. " + WHO_NOTE)
+    if not ranked_blocks(stt_all, mins, "oi").empty:
+        with st.expander("📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour "
+                         "by hour", expanded=False):
+            _top_box(st, code, stt_all, mins, center, bmap, latest, df)
     # pop-ups come from the 🔔 strip (index_alerts: every alert kind, one record shared with
     # the Windows notifications) — a second toast here would double the ⚡ ones
     return al
+
+
+def _running_block(st, stt_all: pd.DataFrame, latest: dict, mins: int):
+    """The block still being filled (live session, as of the ⏱ view), else None."""
+    now = _view_now(st)
+    live = (str(latest.get("t", ""))[:10] == now.date().isoformat()
+            and SESSION_OPEN <= now.time() <= dt.time(15, 31))
+    last = stt_all["block"].max()
+    return last if live and now < last + pd.Timedelta(minutes=mins) else None
+
+
+def _pick(st, where, kind: str, key: str, label: str, opts: list, default, **kw):
+    """A segmented control / selectbox whose remembered value may have left the options
+    (another session, index or ranking): forget it rather than let Streamlit error."""
+    if st.session_state.get(key, default) not in opts:
+        st.session_state.pop(key, None)
+    if kind == "seg":                  # `where` draws it (a column: no session_state)
+        return where.segmented_control(label, opts, default=default, key=key, **kw)
+    return where.selectbox(label, opts, index=opts.index(default), key=key, **kw)
+
+
+def _top_box(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
+             latest: dict, df: pd.DataFrame | None, quiet_note: str | None = None) -> None:
+    """The day's blocks ranked (user, 2 Dec 2026): top 5/10/20/50, by × or by contracts,
+    for the whole day, hour by hour, or one hour. quiet_note = nothing was flagged today
+    (the box stands in for the ⚡ list)."""
+    span = "1 hr" if mins == 60 else f"{mins} min"
+    expiry_day = str(latest.get("e", ""))[:10] == str(latest.get("t", ""))[:10]
+    running = _running_block(st, stt_all, latest, mins)
+    c1, c2, c3 = st.columns([2, 3, 2])
+    n = _pick(st, c1, "seg", f"if_top_n_{code}", "Show top", list(TOP_N), TOP_SHOW) or TOP_SHOW
+    by = _pick(st, c2, "seg", f"if_top_by_{code}", "Rank by", list(RANK_BY), "x",
+               format_func=RANK_BY.get,
+               help="× = the block's OI change against the 90% point of every block before it "
+                    "today: the alert's measure, fair to a quiet afternoon. Contracts = the raw "
+                    "OI change: favours the busy open and the expiry afternoon.") or "x"
+    allr = ranked_blocks(stt_all, mins, by)
+    hours = sorted(set(allr["hour"]), reverse=True)
+    hsel = _pick(st, c3, "box", f"if_top_h_{code}", "Hours", ["day", "each"] + hours, "day",
+                 format_func=lambda h: ("Whole day" if h == "day" else "Hour by hour"
+                                        if h == "each" else hour_label(h)))
+    what = (f"most unusual {span} blocks" if by == "x" else
+            f"biggest {span} blocks by contracts")
+
+    def show(rows: pd.DataFrame) -> None:
+        lines = alert_lines(rows, center, running, expiry_day, mins, df, True, ranked=True)
+        for ln, k in zip(lines, rows["K"]):
+            tip_line(st, ln + (f" · :gray[{bmap[k]}]" if k in bmap else ""))
+
+    head = "⚡ No unusual block yet today — " if quiet_note else ""
+    if hsel == "day":
+        rows = allr.head(n)
+        title = f"the {len(rows)} {what} so far"
+    elif hsel == "each":
+        title = f"the {what}, top {n} in each hour"
+    else:
+        rows = allr[allr["hour"] == hsel].head(n)
+        title = f"the {len(rows)} {what} in {hour_label(hsel)}"
+    st.markdown(f"**{head or '📊 '}{title if head else title[0].upper() + title[1:]}**"
+                + (f" · :gray[none reaches {ALERT_X:.0f}×]" if quiet_note else ""))
+    st.markdown(TIP_CSS, unsafe_allow_html=True)
+    if hsel == "each":
+        for h in hours:                        # newest hour first; headings, not expanders
+            g = allr[allr["hour"] == h]        # (this box may sit inside one)
+            st.markdown(f"**{hour_label(h)}** · :gray[top {min(n, len(g))} of {len(g)}"
+                        + (" · hour still running" if running is not None
+                           and session_hour(running) == h else "") + "]")
+            show(g.head(n))
+    else:
+        show(rows)
+        if len(allr if hsel == "day" else allr[allr["hour"] == hsel]) > len(rows):
+            st.caption(f":gray[{len(allr if hsel == 'day' else allr[allr['hour'] == hsel]) - len(rows)}"
+                       " more ranked below these — pick a bigger top.]")
+    # the first block is never ranked: say what it held, so the open is not invisible
+    first = stt_all[stt_all["block"] == stt_all["block"].min()].dropna(subset=["d_oi"])
+    fb = first.iloc[int(np.argmax(first["d_oi"].abs().to_numpy()))] if not first.empty else None
+    first_txt = ""
+    if fb is not None and hsel in ("day", "each", 0) and abs(fb["d_oi"]) >= TOP_MIN_ABS:
+        first_txt = (f" The first block ({block_span([fb['block']], mins).iloc[0]}) is never "
+                     "ranked: it holds the change since yesterday's close, overnight included "
+                     f"(its biggest: {fb['K']:,.0f} {'call' if fb['side'] == 'CE' else 'put'} "
+                     f"{fb['d_oi']:+,.0f}).")
+    rule = ("× ranks each block against the 90% point of every strike's |OI change| in every "
+            "block BEFORE it today, so the same size counts for more in a quiet hour than in "
+            "the opening rush; the day's second block has no yardstick yet and is not ranked "
+            "by ×." if by == "x" else
+            "Ranked by the raw OI change in contracts; the × after it is still the alert's "
+            "measure. Busy hours — the open, an expiry afternoon — fill this list.")
+    st.caption((f"Listed for a quiet day: {quiet_note}. " if quiet_note else "")
+               + f"#1 = top of the {'whole day' if hsel == 'day' else 'hour'}; ties go to the "
+               f"newer block. {rule} Hours run from the open: 09:15–10:15 … 15:15–15:30 (15 "
+               "min). A block after a hole in the log is left out; a running block is judged "
+               f"on what it holds so far; blocks under {TOP_MIN_ABS} contracts are not listed."
+               + first_txt + " " + WHO_NOTE)
 
 
 WHO_NOTE = ("**Who traded is not in NSE's data.** Every contract has a buyer and a writer; "

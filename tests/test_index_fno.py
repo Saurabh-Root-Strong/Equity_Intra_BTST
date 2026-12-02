@@ -2856,8 +2856,134 @@ def _box():
             return contextlib.nullcontext()
 
         def expander(self, *a, **k):
+            out.append("[expander] " + (a[0] if a else ""))
             return contextlib.nullcontext()
+
+        def columns(self, n):
+            return [self] * (n if isinstance(n, int) else len(n))
+
+        def segmented_control(self, label, opts, default=None, key=None, **k):
+            v = self.session_state.get(key, default)
+            assert v in opts, (key, v)
+            return v
+
+        def selectbox(self, label, opts, index=0, key=None, **k):
+            v = self.session_state.get(key, opts[index])
+            assert v in opts, (key, v)
+            return v
     return S(), out
+
+
+def _day_states(n_blocks=8, mins=15, big=None, busy=()):
+    """17 strikes x 2 sides, a reading a minute from 09:15 for n_blocks blocks; OI grows
+    100/min everywhere, the 09:15 block carries +50,000 (overnight) and `big` =
+    {(block_index, K, side): extra OI added over that block}; `busy` blocks: 20x the flow."""
+    big = big or {}
+    ks = [25_600.0 + 50 * i for i in range(17)]
+    oi = {(k, s): 1e6 for k in ks for s in ("CE", "PE")}
+    out = []
+    for m in range(n_blocks * mins):
+        b = m // mins
+        q = {}
+        for (k, s) in oi:
+            oi[(k, s)] += 100.0 * (20 if b in busy else 1) + big.get((b, k, s), 0.0) / mins + (50_000.0 if m == 0 else 0)
+            q[(k, s)] = (100.0 + m, oi[(k, s)], oi[(k, s)] - 1e6, 1e6 + 1000 * m, 15.0)
+        t = (dt.datetime(2026, 12, 1, 9, 15) + dt.timedelta(minutes=m)).strftime("%H:%M:30")
+        out.append(_crow(t, q))
+    df = f.frame(out)
+    return df, f.strike_states(df, ks, mins), ks
+
+
+def test_session_hours():
+    assert f.session_hour(pd.Timestamp("2026-12-01 09:15")) == 0
+    assert f.session_hour(pd.Timestamp("2026-12-01 10:14")) == 0
+    assert f.session_hour(pd.Timestamp("2026-12-01 10:15")) == 1
+    assert f.session_hour(pd.Timestamp("2026-12-01 15:15")) == 6
+    assert f.hour_label(0) == "09:15–10:15" and f.hour_label(6) == "15:15–15:30 (15 min)"
+    for m in f.BLOCKS:                    # every block size fits whole inside one hour
+        assert 60 % m == 0
+
+
+def test_ranked_blocks_by_x_and_by_contracts():
+    df, stt, ks = _day_states(16, 5, {(1, 25_600.0, "CE"): 30_000.0,
+                                     (14, 25_700.0, "PE"): 9_000.0,
+                                     (2, 25_650.0, "CE"): 20_000.0}, busy=(1,))
+    x = f.ranked_blocks(stt, 5, "x")
+    oi = f.ranked_blocks(stt, 5, "oi")
+    first = stt["block"].min()
+    second = sorted(stt["block"].unique())[1]
+    assert first not in set(x["block"]) and first not in set(oi["block"])   # overnight block
+    assert second not in set(x["block"])                  # no yardstick: not ranked by ×
+    assert oi.iloc[0]["block"] == second and oi.iloc[0]["K"] == 25_600.0         # but by contracts
+    assert pd.isna(oi.iloc[0]["ratio"])
+    assert x["ratio"].is_monotonic_decreasing
+    assert oi["d_oi"].abs().is_monotonic_decreasing
+    # the quiet hour's smaller block beats the busier one by ×, not by contracts
+    blk = sorted(stt["block"].unique())
+
+    def at(t, b, k, sd):
+        return t.index[(t["block"] == blk[b]) & (t["K"] == k) & (t["side"] == sd)][0]
+    assert at(x, 14, 25_700.0, "PE") == 0                    # quiet hour: #1 by ×
+    assert at(x, 2, 25_650.0, "CE") > 0
+    assert at(oi, 2, 25_650.0, "CE") < at(oi, 14, 25_700.0, "PE")
+    # hour filter and n
+    h1 = f.ranked_blocks(stt, 5, "oi", hour=1, n=3)
+    assert len(h1) == 3 and set(h1["hour"]) == {1}
+    assert f.top_blocks(stt, 5, 4).equals(x.head(4))
+    # the alert itself is unchanged: no thin block, no NaN ratio
+    assert f.unusual_blocks(stt, 5, x=0.0, min_share=0.0)["ratio"].notna().all()
+
+
+def test_ranked_lines_keep_the_order_and_show_decimals():
+    df, stt, _ = _day_states(6, 15, {(1, 25_600.0, "CE"): 30_000.0,
+                                     (3, 25_700.0, "PE"): 9_000.0})
+    oi = f.ranked_blocks(stt, 15, "oi", n=5)
+    ln = f.alert_lines(oi, 25_600.0, None, False, 15, df, False, ranked=True)
+    assert ln[0].startswith("▪ #1 **09:30") and ln[1].startswith("▪ #2 ")
+    assert "no × yet" in ln[0]
+    x = f.ranked_blocks(stt, 15, "x", n=3)
+    lx = f.alert_lines(x, 25_600.0, None, False, 15, df)
+    r0 = x.iloc[0]["ratio"]
+    assert (f"{r0:.1f}×" if r0 < f.ALERT_X else f"{r0:.0f}×") in "".join(lx)
+    assert all(lx_.count("**") % 2 == 0 for lx_ in ln + lx)
+
+
+def test_rank_box_choices(monkeypatch):
+    df, stt, ks = _day_states(10, 15, {(1, 25_600.0, "CE"): 30_000.0,
+                                       (6, 25_700.0, "PE"): 9_000.0})
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 12, 1, 16, 0))
+    lat = {"t": "2026-12-01T11:44:30", "e": "2026-12-08"}
+    bmap = {k: "Best" for k in ks}
+
+    def run(**ss):
+        s, out = _box()
+        s.session_state.update(ss)
+        f._top_box(s, "NIFTY", stt, 15, 25_600.0, bmap, lat, df)
+        return s, "\n".join(out)
+    _, b = run()
+    assert "📊 The 5 most unusual 15 min blocks so far" in b and b.count("▪ #") == 5
+    assert "never ranked" in b and "+51,500)" in b and "more ranked below" in b
+    _, b = run(if_top_n_NIFTY=20, if_top_by_NIFTY="oi")
+    assert "biggest 15 min blocks by contracts so far" in b and b.count("▪ #") == 20 and "▪ #1 **09:30" in b
+    _, b = run(if_top_h_NIFTY="each", if_top_n_NIFTY=5)
+    hrs = [x for x in b.split("\n") if x.startswith("**") and "–" in x and "top" in x]
+    assert hrs[0].startswith("**11:15–12:15**") and hrs[-1].startswith("**09:15–10:15**")
+    assert "[expander]" not in b                           # headings: no nested expanders
+    _, b = run(if_top_h_NIFTY=1)
+    assert "in 10:15–11:15" in b and "never ranked" not in b
+    s, b = run(if_top_h_NIFTY=6, if_top_by_NIFTY="nope")    # remembered values gone stale
+    assert "Whole day" not in b and b.count("▪ #") == 5 and "if_top_h_NIFTY" not in s.session_state
+
+
+def test_flagged_day_offers_the_ranking(monkeypatch):
+    df, stt, ks = _day_states(8, 15, {(5, 25_600.0, "CE"): 200_000.0})
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 12, 1, 16, 0))
+    lat = {"t": "2026-12-01T11:14:30", "e": "2026-12-08"}
+    s, out = _box()
+    al = f._alerts(s, "NIFTY", stt, 15, 25_600.0, {k: "Best" for k in ks}, lat, df=df)
+    body = "\n".join(out)
+    assert not al.empty and "Unusual blocks today" in body
+    assert "[expander] 📊 Rank every block today" in body and "▪ #1" in body
 
 
 def test_stage_box(monkeypatch):
@@ -2927,6 +3053,7 @@ def test_a_quiet_day_lists_its_biggest_blocks(monkeypatch):
     body = "\n".join(out)
     assert got.empty                                                    # nothing flagged
     assert "No unusual block yet today — the" in body and "none reaches 4×" in body
+    assert "▪ #1 " in body and "Show top" not in body
     assert "× the day's big blocks so far" in body and "Best" in body
     assert "no alert went out" in body
     # nothing of 100+ contracts: says so, lists nothing
