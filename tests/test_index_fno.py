@@ -2565,7 +2565,8 @@ def test_no_arrow_and_no_name_in_records_and_alerts(tmpdir_fno, monkeypatch):
     for word in ("helps the index", "pushes the index", "settling", "writers in",
                  "🔴", "🟢"):
         assert word not in body.lower() and word not in body, word
-    assert ">call buyers in<span" in body                     # the bare word; the rest is hover
+    assert "▲ call buyers in</span><span" in body        # the word, coloured; the rest is hover
+    assert "#21c354" in body and "textbook" in body
     assert "most probable" not in body and "(fair" not in body and "(weak" not in body
     assert "Fair: the IV is clear, but the premium moved the other way" in body
     assert body.count('class="ift"') == 4 and "</span>" in body
@@ -2651,8 +2652,9 @@ def test_probable_on_the_real_line_and_its_boxes():
     a, b = f.event_text("CE", 1.0, e), f.event_text("CE", 1.0, e, True)
     import re
     assert "<" not in a
-    assert re.sub(r"</?span[^>]*>", "", re.sub(r'<span class="ift">.*?</span>', "", b)) == a
-    assert b.count("<span") == b.count("</span>") == 8
+    assert re.sub(r"</?span[^>]*>", "", re.sub(r'<span class="ift">.*?</span>', "", b)).replace(
+        "▲ ", "") == a
+    assert b.count("<span") == b.count("</span>") == 9 and "▲" not in a and "color" not in a
     # first block of the day: nothing before it to compare with
     c = s[(s["side"] == "CE")].sort_values("block").head(1)
     e0 = f.evidence(df, c, 5, False, guess=True)[0]
@@ -2937,6 +2939,22 @@ def test_a_quiet_day_lists_its_biggest_blocks(monkeypatch):
     f._alerts(s, "NIFTY", stt[stt["block"] <= stt["block"].min() + pd.Timedelta(minutes=5)], 5,
               26_000.0, {}, lat, al=pd.DataFrame(columns=["block"]), df=df)
     assert "start from the third" in out[0]
+
+
+@pytest.mark.parametrize("side,state,lean", [
+    ("CE", "Long build-up", 1), ("CE", "Short covering", 1), ("CE", "Short build-up", -1),
+    ("CE", "Long unwinding", -1), ("PE", "Short build-up", 1), ("PE", "Long unwinding", 1),
+    ("PE", "Long build-up", -1), ("PE", "Short covering", -1)])
+def test_textbook_colour(side, state, lean):
+    assert f.textbook_lean(side, state) == lean
+    ev = dict(d_px=1.0, div=0.3, vol=10.0, state=None, why="x", guess=state, strength="weak",
+              votes=(3, 5), basis="IV", px=(1.0, 2.0), iv=(10.0, 10.3), doi=5.0, d_u=1.0,
+              atm=0.1)
+    html = f.event_text(side, 5.0, ev, True)
+    assert (f.LEAN_COLOR[lean > 0] in html) and ("▲" if lean > 0 else "▼") in html
+    assert ("Green" if lean > 0 else "Red") in f.ev_tips(side, ev)["who"]
+    plain = f.event_text(side, 5.0, ev)
+    assert "▲" not in plain and "▼" not in plain and "<" not in plain
 
 
 def test_tug_of_war_names_no_winner():

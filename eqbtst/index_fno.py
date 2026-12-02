@@ -2417,10 +2417,16 @@ def ev_tips(side: str, ev: dict) -> dict:
         s += {"strong": "Strong: every check passed. ",
               "fair": f"Fair: the IV is clear, but {_why(ev)}. ",
               "weak": f"Weak: {_why(ev)}. "}[ev["strength"]]
+        up = textbook_lean(side, ev["guess"]) > 0
         t["who"] = s + ("How far to trust the word: added up over the day, this rule matched "
                         "the Clients' side in NSE's evening file on 45-46% of 78 days, where "
                         "chance alone gives 43-48%. Buyers or writers is close to a coin flip, "
-                        "even when it says Strong. It is not a forecast of the index.")
+                        "even when it says Strong. "
+                        f"{'Green' if up else 'Red'} is only what the word means by the "
+                        f"textbook ({'up' if up else 'down'} for the index: call buying, put "
+                        "writing and their unwinding are read as up). After a flagged block the "
+                        "index went that way 46-50% of the time: a colour to read the word by, "
+                        "not a forecast.")
     return t
 
 
@@ -2461,7 +2467,23 @@ def event_text(side: str, d_oi: float, ev: dict | None, tips: bool = False) -> s
     #          "fair": f"fair: IV is clear, but {_why(ev)}",
     #          "weak": f"weak: {_why(ev)}"}[ev["strength"]]
     # f"most probable: {nm} {PLAIN_STATE[ev['guess']].lower()} ({worth})"
-    return s + " → " + _tip(f"{nm} {PLAIN_STATE[ev['guess']].lower()}", tp.get("who", ""), tips)
+    word = f"{nm} {PLAIN_STATE[ev['guess']].lower()}"
+    if tips:                     # the page only: the textbook colour (user, 2 Dec 2026)
+        up = textbook_lean(side, ev["guess"]) > 0
+        word = (f'<span style="color:{LEAN_COLOR[up]};font-weight:600">'
+                f'{"▲" if up else "▼"} {word}</span>')
+    return s + " → " + _tip(word, tp.get("who", ""), tips)
+
+
+LEAN_COLOR = {True: "#21c354", False: "#ff4b4b"}
+
+
+def textbook_lean(side: str, state: str) -> int:
+    """+1 / -1: what the word means for the index BY THE TEXTBOOK — call buying, call
+    covering, put writing, put unwinding = up. Shown as colour for reading the word, never as
+    a call: after a flagged block the index went that way 46-50% of the time (103 sessions)."""
+    up = state in ("Long build-up", "Short covering")
+    return 1 if up == (side == "CE") else -1
 
 
 def taken_back(df: pd.DataFrame, K: float, side: str, t, d_oi: float,
