@@ -265,7 +265,8 @@ def undo_events(code: str, day: dt.date, rows: list) -> list:
         if tb and tb["t"] is not None:
             out.append(_ev(code, "undo", f"{K:.0f}:{side}:{blk}", tb["t"],
                            f"{nm} {blk} · {K:,.0f} {'call' if side == 'CE' else 'put'} OI "
-                           f"{e['d_oi']:+,.0f}: half of it was gone by "
+                           f"{e['d_oi']:+,.0f}: half of it was "
+                           f"{'gone' if e['d_oi'] > 0 else 'refilled'} by "
                            f"{pd.Timestamp(tb['t']):%H:%M}.",
                            push=any(x.get("pushed") for x in es)))
     return out

@@ -2535,8 +2535,11 @@ def textbook_lean(side: str, state: str) -> int:
 
 def taken_back(df: pd.DataFrame, K: float, side: str, t, d_oi: float,
                within: int = 60) -> dict | None:
-    """Was a flagged OI change undone? {t: when half of it was first gone (within `within`
-    minutes) or None, left: share still there at the last reading}. Only OI after `t`."""
+    """Was a block's OI change undone? {t: when half of it was first gone (within `within`
+    minutes) or None, t0: when all of it was first gone (any time) or None, left: share of the
+    change still standing at the last reading (can be < 0 or > 1), d_oi}. Only OI after `t`.
+    NSE's OI is one net number per strike: this says how much of the CHANGE still stands, not
+    whose contracts closed."""
     g = df[(df["K"] == K) & (df["side"] == side)].dropna(subset=["oi"]).sort_values("t")
     t = pd.Timestamp(t)
     a, z = g[g["t"] <= t], g[g["t"] > t]
@@ -2544,17 +2547,105 @@ def taken_back(df: pd.DataFrame, K: float, side: str, t, d_oi: float,
         return None
     left = 1 + (z["oi"] - a["oi"].iloc[-1]) / d_oi
     half = z["t"][(left <= 0.5) & (z["t"] <= t + pd.Timedelta(minutes=within))]
-    return dict(t=half.iloc[0] if len(half) else None, left=float(left.iloc[-1]))
+    full = z["t"][left <= 0]
+    return dict(t=half.iloc[0] if len(half) else None, t0=full.iloc[0] if len(full) else None,
+                left=float(left.iloc[-1]), d_oi=float(d_oi), end=float(a["oi"].iloc[-1]),
+                now=float(z["oi"].iloc[-1]), tn=z["t"].iloc[-1])
+
+
+def back_tip(tb: dict | None, side: str) -> str:
+    """The hover for back_note, in plain words with the strike's own numbers (user, 3 Dec
+    2026). '' for an old record without them."""
+    if not tb or tb.get("end") is None or not tb.get("d_oi"):
+        return ""
+    nm = "call" if side == "CE" else "put"
+    d, end, now, left = tb["d_oi"], tb["end"], tb["now"], tb["left"]
+    a, pre, since = abs(d), end - d, now - end
+    hm = lambda x: pd.Timestamp(x).strftime("%H:%M")  # noqa: E731
+    if d > 0:
+        s = (f"In this block the strike's open {nm}s went up by {a:,.0f} ({pre:,.0f} → "
+             f"{end:,.0f}): {a:,.0f} new contracts were opened. Now, at {hm(tb['tn'])}, there "
+             f"are {now:,.0f} ({since:+,.0f} since the block ended). ")
+        if left >= 1.5:
+            s += f"More were opened after it: {since:,.0f} on top of the block's {a:,.0f}."
+        elif left <= 0:
+            s += (f"So all {a:,.0f} have closed again"
+                  + (f" by {hm(tb['t0'])}" if tb.get("t0") is not None else "")
+                  + (f", and {-left * a:,.0f} more besides: fewer open {nm}s now than before "
+                     "the block." if left < -0.05 else "."))
+        elif left < 1:
+            s += (f"So {left * a:,.0f} of the {a:,.0f} still stand ({left:.0%}) and "
+                  f"{(1 - left) * a:,.0f} have closed again.")
+        else:
+            s += f"So all {a:,.0f} still stand, and {since:,.0f} more were opened."
+    else:
+        s = (f"In this block the strike's open {nm}s went down by {a:,.0f} ({pre:,.0f} → "
+             f"{end:,.0f}): {a:,.0f} contracts were closed. Now, at {hm(tb['tn'])}, there are "
+             f"{now:,.0f} ({since:+,.0f} since the block ended). ")
+        if left >= 1.5:
+            s += f"Closing went on after it: {-since:,.0f} more closed."
+        elif left <= 0:
+            s += (f"So new contracts replaced all {a:,.0f}"
+                  + (f" by {hm(tb['t0'])}" if tb.get("t0") is not None else "")
+                  + (f", and {-left * a:,.0f} more were opened on top: more open {nm}s now than "
+                     "before the block." if left < -0.05 else "."))
+        elif left < 1:
+            s += (f"So {(1 - left) * a:,.0f} of them have been replaced by new contracts and "
+                  f"{left * a:,.0f} are still closed ({left:.0%}).")
+        else:
+            s += f"So none were replaced, and {-since:,.0f} more closed."
+    return s + (" NSE gives one total per strike: this shows how that total moved, not "
+                "whether the same traders came back or left.")
+
+
+NOTE_ORANGE = "#ffbd45"   # Streamlit's dark-theme orange text, for notes that carry a hover
+
+
+def _notes(notes: list) -> str:
+    """' · ' + the line's notes in orange: markdown's :orange[] unless one carries a hover
+    box (HTML inside :orange[] is not safe), then the same colour as a span."""
+    if not notes:
+        return ""
+    j = " · ".join(notes)
+    return (f' · <span style="color:{NOTE_ORANGE}">{j}</span>' if 'class="ifh"' in j
+            else f" · :orange[{j}]")
 
 
 def back_note(tb: dict | None) -> str:
+    """What became of a block's OI change since it ended, in contracts (user, 3 Dec 2026: '0%
+    there now' hid a closing block refilled and then built 25,242 BEYOND where it started).
+    An opening block (+) can be partly or wholly closed again, or grow on; a closing block (−)
+    can be refilled — partly, back to where it started, or past it — or go on closing.
+    Empty while it mostly stands (75-150% left) and half was never gone."""
     if not tb:
         return ""
-    if tb["t"] is not None:
-        return (f"half of it was gone by {pd.Timestamp(tb['t']):%H:%M}"
-                + (f", {max(tb['left'], 0):.0%} there now" if tb["left"] < 1.5 else
-                   ", built again since"))
-    return f"{max(tb['left'], 0):.0%} of it still there" if tb["left"] < 0.75 else ""
+    d = tb.get("d_oi")
+    left = tb["left"]
+    if d is None:                                         # an old record: share only
+        return (f"{max(left, 0):.0%} of it still there" if left < 0.75 else "")
+    hm = lambda x: pd.Timestamp(x).strftime("%H:%M")      # noqa: E731
+    a, since, opened = abs(d), (left - 1) * d, d > 0
+    if tb["t"] is None and 0.75 <= left < 1.5:
+        return ""
+    if left >= 1.5:                                       # it went on, the same way
+        s = (f"built again: {since:+,.0f} more since" if opened else
+             f"closing went on: {since:+,.0f} more since")
+        return (f"half of it was gone by {hm(tb['t'])}, " if tb["t"] is not None and opened
+                else f"half refilled by {hm(tb['t'])}, " if tb["t"] is not None else "") + s
+    if left <= 0:                                         # all of it undone
+        when = f" by {hm(tb['t0'])}" if tb.get("t0") is not None else ""
+        beyond = -left * a
+        if opened:
+            return (f"all of it closed again{when}"
+                    + (f" · OI now {beyond:,.0f} below where it started" if left < -0.05 else ""))
+        return (f"refilled{when}"
+                + (f" · now {beyond:+,.0f} above where it started" if left < -0.05
+                   else " · back where it started"))
+    pre = (f"half of it was gone by {hm(tb['t'])} · " if opened else
+           f"half refilled by {hm(tb['t'])} · ") if tb["t"] is not None else ""
+    return pre + (f"{since:+,.0f} since · {left * a:,.0f} of it still there ({left:.0%})"
+                  if opened else
+                  f"{since:+,.0f} since · {left * a:,.0f} still closed ({left:.0%})")
 
 
 def expiry_note(d_oi: float) -> str:
@@ -2587,7 +2678,7 @@ def alert_lines(al: pd.DataFrame, center, running_block=None, expiry_day: bool =
         if r["undone"]:
             notes.append("half taken back next block")
         elif back_note(tb):
-            notes.append(back_note(tb))
+            notes.append(_tip(back_note(tb), back_tip(tb, r["side"]), tips))
         if expiry_day and pd.Timestamp(r["block"]).time() >= dt.time(14, 0):
             notes.append(expiry_note(r["d_oi"]))
         if pd.isna(r["ratio"]):
@@ -2602,7 +2693,7 @@ def alert_lines(al: pd.DataFrame, center, running_block=None, expiry_day: bool =
             f" — {xs}"
             + (f", {r['share']:.1%} of the ladder's {'call' if r['side'] == 'CE' else 'put'} OI"
                if pd.notna(r["share"]) else "")
-            + (f" · :orange[{' · '.join(notes)}]" if notes else ""))
+            + _notes(notes))
         if lines[-1].count("**") % 2:                # no ' · ' in the text: close the bold
             lines[-1] = lines[-1].replace(" → ", "** → ", 1)
     return lines
@@ -4373,7 +4464,7 @@ def _top_box(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict
 
 
 WHO_NOTE = ("**Who traded is not in NSE's data.** Every contract has a buyer and a writer; "
-            "The word after → is an inference, not a fact. Opened or closed comes from the OI; buyers or "
+            "the word after → is an inference, not a fact. Opened or closed comes from the OI; buyers or "
             "writers from the option's IV (dearer = buyers pushing, cheaper = writers). "
             "Hover it for how it was reached and how weak it is, and the other dotted words for "
             "their numbers. Never a forecast: "
@@ -4562,16 +4653,16 @@ def _record_lines(st, rec, stt_all, mins, center, df, day, expiry_day, running, 
         if r["block"] == stt_all["block"].max() and running is not None:
             notes.append("block still running — may shrink or be taken back")
         elif df is not None:
-            bn = back_note(taken_back(df, r["K"], r["side"], r["t"], r["d_oi"]))
-            if bn:
-                notes.append(bn)
+            tb = taken_back(df, r["K"], r["side"], r["t"], r["d_oi"])
+            if back_note(tb):
+                notes.append(_tip(back_note(tb), back_tip(tb, r["side"]), True))
         if expiry_day:
             notes.append(expiry_note(r["d_oi"]))
         ln = (f"▪ **{block_span([r['block']], mins).iloc[0]} · {k}** · "
               f"{event_text(r['side'], r['d_oi'], ev, True)} — biggest "
               f"{'call' if r['side'] == 'CE' else 'put'} block {what}"
               f" ({ratio:.1f}× the previous record {b['d_oi']:+,.0f}, {_rec_where(b, day)})"
-              + (f" · :orange[{' · '.join(notes)}]" if notes else ""))
+              + _notes(notes))
         (older if r["side"] in {x[0] for x in lines} else lines).append((r["side"], ln))
     st.markdown(TIP_CSS, unsafe_allow_html=True)
     for _, ln in lines:
@@ -4620,7 +4711,9 @@ def _stage_alerts(st, code, stt_all, mins, center, strikes, latest, df, sp, day,
     with st.container(border=True):
         st.markdown(f"**🏆 Biggest for this stage of the week — {ctr} contract, {stage} · "
                     f"against {len(sp['weeks'])} earlier weeks ({wk})** · {len(strikes)} "
-                    f"strikes, {span} blocks ({len(rec)})")
+                    f"strikes, {span} blocks · "
+                    + (f"{len(rec)} record{'s' if len(rec) > 1 else ''} today" if len(rec)
+                       else "no record today yet"))
         if rec.empty:
             parts = []
             for side, nm in (("CE", "calls"), ("PE", "puts")):

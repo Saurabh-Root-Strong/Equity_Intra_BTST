@@ -2509,23 +2509,77 @@ def test_evidence_expiry_afternoon_names_nobody():
     assert _ev(df, hm="14:10", exp=False)["state"] == "Short build-up"
 
 
+def test_back_note_hover_in_plain_words():
+    def df(ois):
+        return f.frame([_crow(f"09:{20 + i:02d}:00", {(26_000.0, "CE"): (50.0, o, 0.0, 1e6,
+                                                                          12.0)})
+                        for i, o in enumerate(ois)])
+    t = "2026-12-01T09:24:00"
+    tip = f.back_tip(f.taken_back(df([0] * 4 + [100, 90, 40]), 26_000.0, "CE", t, 100.0), "CE")
+    assert "went up by 100 (0 → 100)" in tip and "there are 40 (-60 since" in tip
+    assert "40 of the 100 still stand (40%) and 60 have closed again" in tip
+    assert "not whether the same traders" in tip
+    tip = f.back_tip(f.taken_back(df([100] * 4 + [0, 20, 60, 130]), 26_000.0, "CE", t, -100.0),
+                     "PE")
+    assert "open puts went down by 100 (100 → 0)" in tip
+    assert "new contracts replaced all 100 by 09:27, and 30 more were opened on top" in tip
+    tip = f.back_tip(f.taken_back(df([100] * 4 + [0, 20, 60]), 26_000.0, "CE", t, -100.0), "CE")
+    assert "60 of them have been replaced by new contracts and 40 are still closed (40%)" in tip
+    tip = f.back_tip(f.taken_back(df([0] * 4 + [100, 50, -20]), 26_000.0, "CE", t, 100.0), "CE")
+    assert "all 100 have closed again by 09:26, and 20 more besides" in tip
+    tip = f.back_tip(f.taken_back(df([0] * 4 + [100, 260]), 26_000.0, "CE", t, 100.0), "CE")
+    assert "More were opened after it: 160" in tip
+    tip = f.back_tip(f.taken_back(df([200] * 4 + [100, 40]), 26_000.0, "CE", t, -100.0), "CE")
+    assert "Closing went on after it: 60 more closed" in tip
+    assert f.back_tip(None, "CE") == "" and f.back_tip(dict(t=None, left=0.4), "CE") == ""
+    # on the line: a hover in orange on the page, plain in a notification
+    al = pd.DataFrame([dict(block=pd.Timestamp("2026-12-01 09:20"), t=pd.Timestamp(t),
+                            K=26_000.0, side="CE", d_oi=100.0, state="Long build-up", lean=1.0,
+                            ratio=5.0, typical=20.0, share=np.nan, gap=False, undone=False)])
+    d = df([0] * 4 + [100, 90, 40])
+    page = f.alert_lines(al, 0, None, False, None, d, True)[0]
+    assert f'<span style="color:{f.NOTE_ORANGE}">' in page and 'class="ifh"' in page
+    assert ":orange[" not in page and "40 of the 100 still stand" in page
+    assert page.count("**") % 2 == 0
+    plain = f.alert_lines(al, 0, None, False, None, d, False)[0]
+    assert (":orange[half of it was gone by 09:26 · -60 since · 40 of it still there (40%)]"
+            in plain and "<" not in plain)
+    assert f._notes([]) == "" and f._notes(["a", "b"]) == " · :orange[a · b]"
+
+
 def test_taken_back_and_notes():
     def df(ois):
         return f.frame([_crow(f"09:{20 + i:02d}:00" if i < 40 else f"10:{i - 40:02d}:00", {
             (26_000.0, "CE"): (50.0, o, 0.0, 1e6, 12.0)}) for i, o in enumerate(ois)])
     t = "2026-12-01T09:24:00"
     tb = f.taken_back(df([0, 0, 0, 0, 100, 100, 80, 50, 40, 160]), 26_000.0, "CE", t, 100.0)
-    assert str(tb["t"])[11:16] == "09:27" and f.back_note(tb).endswith("built again since")
+    assert str(tb["t"])[11:16] == "09:27"
+    assert f.back_note(tb) == "half of it was gone by 09:27, built again: +60 more since"
     tb = f.taken_back(df([0, 0, 0, 0, 100, 90, 40]), 26_000.0, "CE", t, 100.0)
-    assert "half of it was gone by 09:26" in f.back_note(tb) and "40%" in f.back_note(tb)
+    assert f.back_note(tb) == "half of it was gone by 09:26 · -60 since · 40 of it still there (40%)"
     tb = f.taken_back(df([100, 100, 100, 100, 0, 20, 60]), 26_000.0, "CE", t, -100.0)
     assert tb["t"] is not None                                # a closing block refilled
     tb = f.taken_back(df([0, 0, 0, 0, 100, 95, 110]), 26_000.0, "CE", t, 100.0)
     assert tb["t"] is None and f.back_note(tb) == ""
     tb = f.taken_back(df([0] * 4 + [100] * 70 + [10]), 26_000.0, "CE", t, 100.0)
-    assert tb["t"] is None and "10% of it still there" in f.back_note(tb)   # after the hour
+    assert tb["t"] is None and f.back_note(tb) == "-90 since · 10 of it still there (10%)"
     assert f.taken_back(df([0, 0, 0, 0, 100]), 26_000.0, "CE", t, 100.0) is None
     assert f.back_note(None) == ""
+    # closing blocks (user, 3 Dec 2026: 25,600 call -16,073 then +41,315 showed '0% there now')
+    tb = f.taken_back(df([100] * 4 + [0, 20, 60, 130]), 26_000.0, "CE", t, -100.0)
+    assert tb["left"] == pytest.approx(-0.3)                  # never clamped
+    assert f.back_note(tb) == "refilled by 09:27 · now +30 above where it started"
+    tb = f.taken_back(df([100] * 4 + [0, 50, 100]), 26_000.0, "CE", t, -100.0)
+    assert f.back_note(tb) == "refilled by 09:26 · back where it started"
+    tb = f.taken_back(df([100] * 4 + [0, 20, 60]), 26_000.0, "CE", t, -100.0)
+    assert f.back_note(tb) == "half refilled by 09:26 · +60 since · 40 still closed (40%)"
+    tb = f.taken_back(df([200] * 4 + [100, 40]), 26_000.0, "CE", t, -100.0)
+    assert f.back_note(tb) == "closing went on: -60 more since"
+    tb = f.taken_back(df([0] * 4 + [100, 50, -20]), 26_000.0, "CE", t, 100.0)
+    assert f.back_note(tb) == "all of it closed again by 09:26 · OI now 20 below where it started"
+    assert f.back_note(dict(t=None, left=0.4)) == "40% of it still there"   # an old record
+    for ois, d in (([100] * 4 + [0, 20, 60, 130], -100.0), ([0] * 4 + [100, 50, -20], 100.0)):
+        assert "0% there now" not in f.back_note(f.taken_back(df(ois), 26_000.0, "CE", t, d))
     assert "settle" in f.expiry_note(-5) and "settle" not in f.expiry_note(5)
 
 
@@ -2569,7 +2623,8 @@ def test_no_arrow_and_no_name_in_records_and_alerts(tmpdir_fno, monkeypatch):
     assert "#21c354" in body and "textbook" in body
     assert "most probable" not in body and "(fair" not in body and "(weak" not in body
     assert "Fair: the IV is clear, but the premium moved the other way" in body
-    assert body.count('class="ift"') == 4 and "</span>" in body
+    assert body.count('class="ift"') == 5 and "</span>" in body   # 4 + the note's hover
+    assert "since the block ended" in body
     assert "since Thu 26 Nov" in body and "25 Nov not logged" in body
     assert "since Wed 25 Nov" not in body and "opened on the contract's last day" in body
     assert all(x.count("**") % 2 == 0 for x in text)
