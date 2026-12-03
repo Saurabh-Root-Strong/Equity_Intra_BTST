@@ -2989,6 +2989,44 @@ def test_rank_box_choices(monkeypatch):
     assert "Whole day" not in b and len(_ranked(b)) == 5 and "if_top_h_NIFTY" not in s.session_state
 
 
+def test_rank_box_one_side(monkeypatch):
+    """Puts alone (user, 3 Dec 2026: calls took the whole top 10): the same ranking with the
+    calls taken out — one yardstick per block, so the puts keep their order."""
+    import re
+    df, stt, ks = _day_states(10, 15, {(1, 25_600.0, "CE"): 30_000.0,
+                                       (6, 25_700.0, "PE"): 9_000.0,
+                                       (4, 25_650.0, "PE"): 5_000.0})
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 12, 1, 16, 0))
+    lat = {"t": "2026-12-01T11:44:30", "e": "2026-12-08"}
+
+    def run(**ss):
+        s, out = _box()
+        s.session_state.update(ss)
+        f._top_box(s, "NIFTY", stt, 15, 25_600.0, {}, lat, df)
+        return "\n".join(out)
+    both = run()                                          # default: both sides, as before
+    assert "most unusual 15 min blocks" in both and "among" not in both
+    assert {"call OI", "put OI"} <= {w for w in ("call OI", "put OI") if w in both}
+    b = run(if_top_side_NIFTY="PE", if_top_n_NIFTY=10)
+    lines = [x for x in b.split("\n") if _ranked(x)]
+    assert len(lines) == 10 and all("put OI" in x for x in lines)
+    assert "most unusual 15 min put blocks" in b and "among puts only" in b
+    assert sorted(k for k, _ in _ranked(b)) == list(range(1, 11))
+    hms = [hm for _, hm in _ranked(b)]
+    assert hms == sorted(hms, reverse=True)               # still newest first
+    x = f.ranked_blocks(stt, 15, "x")
+    want = x[x["side"] == "PE"].head(10)
+    got = sorted(_ranked(b))                              # by rank
+    assert [hm for _, hm in got] == [pd.Timestamp(t).strftime("%H:%M") for t in want["block"]]
+    assert re.search(r"its biggest: [\d,]+ put", b)        # the open's note: that side too
+    c = run(if_top_side_NIFTY="CE")
+    assert all("call OI" in x for x in c.split("\n") if _ranked(x))
+    # nothing on that side: says so, no crash
+    monkeypatch.setattr(f, "TOP_MIN_ABS", 10**12)
+    e = run(if_top_side_NIFTY="PE")
+    assert "no 15 min put block of" in e and not _ranked(e)
+
+
 def test_flagged_day_offers_the_ranking(monkeypatch):
     df, stt, ks = _day_states(8, 15, {(5, 25_600.0, "CE"): 200_000.0})
     monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 12, 1, 16, 0))

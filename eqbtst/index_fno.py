@@ -2122,6 +2122,7 @@ TOP_N = (5, 10, 20, 50)    # the ranked list's lengths (user, 2 Dec 2026)
 RANK_STYLE = ("color:#4da3ff;font-weight:700;display:inline-block;min-width:3.2em;"
               "font-variant-numeric:tabular-nums")
 RANK_BY = {"x": "most unusual for its time (×)", "oi": "most contracts"}
+RANK_SIDE = {"both": "both", "CE": "calls", "PE": "puts"}   # user, 3 Dec 2026: a quiet put day
 SESSION_CLOSE = dt.time(15, 30)
 
 
@@ -4277,25 +4278,39 @@ def _pick(st, where, kind: str, key: str, label: str, opts: list, default, **kw)
 def _top_box(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
              latest: dict, df: pd.DataFrame | None, quiet_note: str | None = None) -> None:
     """The day's blocks ranked (user, 2 Dec 2026): top 5/10/20/50, by × or by contracts,
-    for the whole day, hour by hour, or one hour. quiet_note = nothing was flagged today
+    for the whole day, hour by hour, or one hour; both sides, calls or puts (default both).
+    Calls and puts in a block share one yardstick, so a side keeps its order. quiet_note = nothing was flagged today
     (the box stands in for the ⚡ list)."""
     span = "1 hr" if mins == 60 else f"{mins} min"
     expiry_day = str(latest.get("e", ""))[:10] == str(latest.get("t", ""))[:10]
     running = _running_block(st, stt_all, latest, mins)
-    c1, c2, c3 = st.columns([2, 3, 2])
+    c1, c2, c3, c4 = st.columns([2, 3, 2, 2])
     n = _pick(st, c1, "seg", f"if_top_n_{code}", "Show top", list(TOP_N), TOP_SHOW) or TOP_SHOW
     by = _pick(st, c2, "seg", f"if_top_by_{code}", "Rank by", list(RANK_BY), "x",
                format_func=RANK_BY.get,
                help="× = the block's OI change against the 90% point of every block before it "
                     "today: the alert's measure, fair to a quiet afternoon. Contracts = the raw "
                     "OI change: favours the busy open and the expiry afternoon.") or "x"
+    side = _pick(st, c3, "seg", f"if_top_side_{code}", "Side", list(RANK_SIDE), "both",
+                 format_func=RANK_SIDE.get,
+                 help="Calls or puts alone: the same ranking with the other side taken out "
+                      "(one yardstick for both, so the order does not change). 1 = that "
+                      "side's top.") or "both"
     allr = ranked_blocks(stt_all, mins, by)
+    if side != "both":
+        allr = allr[allr["side"] == side].reset_index(drop=True)
     hours = sorted(set(allr["hour"]), reverse=True)
-    hsel = _pick(st, c3, "box", f"if_top_h_{code}", "Hours", ["day", "each"] + hours, "day",
+    hsel = _pick(st, c4, "box", f"if_top_h_{code}", "Hours", ["day", "each"] + hours, "day",
                  format_func=lambda h: ("Whole day" if h == "day" else "Hour by hour"
                                         if h == "each" else hour_label(h)))
-    what = (f"most unusual {span} blocks" if by == "x" else
-            f"biggest {span} blocks by contracts")
+    sw = {"both": "", "CE": "call ", "PE": "put "}[side]
+    what = (f"most unusual {span} {sw}blocks" if by == "x" else
+            f"biggest {span} {sw}blocks by contracts")
+    if allr.empty:                             # e.g. puts alone, early in the day
+        st.markdown(f"**{'⚡ No unusual block yet today — ' if quiet_note else '📊 '}"
+                    f"no {span} {sw}block of {TOP_MIN_ABS}+ contracts ranked yet today**")
+        st.caption("Pick another side, or wait for a few more blocks.")
+        return
 
     def show(rows: pd.DataFrame) -> None:
         # the top N are picked by rank, then listed newest first like every other list on the
@@ -4332,6 +4347,8 @@ def _top_box(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict
                        " more ranked below these — pick a bigger top.]")
     # the first block is never ranked: say what it held, so the open is not invisible
     first = stt_all[stt_all["block"] == stt_all["block"].min()].dropna(subset=["d_oi"])
+    if side != "both":
+        first = first[first["side"] == side]
     fb = first.iloc[int(np.argmax(first["d_oi"].abs().to_numpy()))] if not first.empty else None
     first_txt = ""
     if fb is not None and hsel in ("day", "each", 0) and abs(fb["d_oi"]) >= TOP_MIN_ABS:
@@ -4347,7 +4364,9 @@ def _top_box(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict
             "measure. Busy hours — the open, an expiry afternoon — fill this list.")
     st.caption((f"Listed for a quiet day: {quiet_note}. " if quiet_note else "")
                + f"Newest first; the number before → is the rank, 1 = the top of the {'whole day' if hsel == 'day' else 'hour'}"
-               " (ties go to the newer block). " + f"{rule} Hours run from the open: 09:15–10:15 … 15:15–15:30 (15 "
+               " (ties go to the newer block)"
+               + (f", among {RANK_SIDE[side]} only" if side != "both" else "") + ". "
+               + f"{rule} Hours run from the open: 09:15–10:15 … 15:15–15:30 (15 "
                "min). A block after a hole in the log is left out; a running block is judged "
                f"on what it holds so far; blocks under {TOP_MIN_ABS} contracts are not listed."
                + first_txt + " " + WHO_NOTE)
