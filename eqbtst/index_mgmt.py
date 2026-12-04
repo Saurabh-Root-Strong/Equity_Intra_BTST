@@ -1570,6 +1570,205 @@ def oi_flow_blocks(oi_tape: list, buckets: dict, weights: dict, oi_base: dict,
     return dict(flow=fl, price=pr, sharp=sharp, options=of, osharp=osharp)
 
 
+# RANKING EVERY BLOCK (user, 4 Dec 2026: "make this like Index F&O Management"). The unusual
+# list above names only blocks past 3x; this ranks every block of one bucket — top 5/10/20/50,
+# whole day or hour by hour — by the SAME yardstick (net rupees against the median of the
+# blocks before it today), so a block at 3x or more here is exactly a block in that list.
+FLOW_TOP_MIN_CR = 1.0     # ₹ Cr: a block that moved less is not ranked (a judgement: noise)
+FLOW_RANK_BY = {"x": "most unusual for its time (×)", "cr": "most rupees"}
+# a block whose bullish-minus-bearish rupees are under this share of all its directional
+# rupees reads "two-sided" (10:04 3 Dec: ₹172 bullish vs ₹114 bearish). A judgement.
+FLOW_TWO_SIDED = 1 / 3
+FLOW_RANK_SIDE = {"both": "both", "bull": "bullish", "bear": "bearish"}
+_FLOW_RANK_COLS = ["end", "start", "block", "hour", "net", "added", "closed", "bull", "bear",
+                   "lean", "main", "main_cr", "stocks", "x", "move", "rank",
+                   "long build", "short covering", "short build", "long unwind"]
+
+
+def q_word(q: str, txt: str | None = None) -> str:
+    """A quadrant name (or txt) in the SAME colour as its bars in the block chart (user,
+    4 Dec 2026): long build dark green, short covering light green, short build red, long
+    unwind orange, anything else grey. Bold, so it reads as the line's key word."""
+    c = _Q_COLOR.get(q, "#9aa4b2")
+    return f'<span style="color:{c};font-weight:700">{txt or q}</span>'
+
+
+def ranked_flow_blocks(flow: pd.DataFrame, price: pd.DataFrame, bucket: str, minutes: int,
+                       by: str = "x", side: str = "both",
+                       min_cr: float = FLOW_TOP_MIN_CR) -> pd.DataFrame:
+    """Every futures block of one bucket, best first (oi_flow_blocks' frames in). Pure.
+
+    x = |net| / median |net| of the bucket's EARLIER blocks today, once FLOW_SHARP_MIN exist
+    (NaN before: not ranked by x). lean = bullish minus bearish rupees in the block (long build
+    + short covering against short build + long unwind; 'price unchanged' sits in neither).
+    move = the bucket's futures % since yesterday at this block's end minus the reading before
+    it. side 'bull' / 'bear' keeps blocks leaning that way, ranked 1.. among themselves (one
+    yardstick, so the order does not change). Ties go to the newer block."""
+    from .index_fno import session_hour
+    fl = flow[flow["bucket"] == bucket] if not flow.empty else flow
+    if fl.empty:
+        return pd.DataFrame(columns=_FLOW_RANK_COLS)
+    q = (fl.pivot_table(index="end", columns="quadrant", values="cr", aggfunc="sum")
+         .reindex(columns=list(QUADRANTS)).fillna(0.0).sort_index())
+    meta = fl.groupby("end").agg(start=("start", "min"), stocks=("stocks", "sum")).loc[q.index]
+    net = q.sum(axis=1)
+    hist = net.abs()
+    x = []
+    for j in range(len(net)):
+        h = hist.iloc[:j]
+        typ = h.median() if len(h) >= FLOW_SHARP_MIN else np.nan
+        x.append(float(hist.iloc[j] / typ) if typ and typ > 0 else np.nan)
+    main = q.abs().idxmax(axis=1)
+    out = pd.DataFrame({
+        "end": q.index, "start": meta["start"].to_numpy(),
+        "net": net.to_numpy(),
+        "added": q.clip(lower=0).sum(axis=1).to_numpy(),
+        "closed": q.clip(upper=0).sum(axis=1).to_numpy(),
+        "bull": (q["long build"] - q["short covering"]).to_numpy(),
+        "bear": (q["short build"] - q["long unwind"]).to_numpy(),
+        "main": main.to_numpy(),
+        "main_cr": [q.at[e, m] for e, m in zip(q.index, main)],
+        "stocks": meta["stocks"].astype(int).to_numpy(), "x": x,
+        **{k: q[k].to_numpy() for k in ("long build", "short covering", "short build",
+                                         "long unwind")}})
+    out["lean"] = out["bull"] - out["bear"]
+    out["block"] = pd.to_datetime(out["end"]).dt.floor(f"{minutes}min")
+    out["hour"] = [session_hour(b) for b in out["block"]]
+    mv = np.nan
+    if isinstance(price, pd.DataFrame) and bucket in getattr(price, "columns", []):
+        p = price[bucket].astype(float)
+        mv = p.diff().reindex(out["end"]).to_numpy()
+    out["move"] = mv
+    out = out[out["net"].abs() >= min_cr]
+    if side == "bull":
+        out = out[out["lean"] > 0]
+    elif side == "bear":
+        out = out[out["lean"] < 0]
+    if by == "x":
+        out = out.dropna(subset=["x"]).sort_values(["x", "end"], ascending=[False, False])
+    else:
+        out = (out.assign(_a=out["net"].abs()).sort_values(["_a", "end"], ascending=[False, False])
+               .drop(columns="_a"))
+    out = out.reset_index(drop=True)
+    out["rank"] = range(1, len(out) + 1)
+    return out[_FLOW_RANK_COLS]
+
+
+def whole_index_flow(flow: pd.DataFrame, price: pd.DataFrame, buckets: dict, weights: dict,
+                     label: str) -> tuple:
+    """(flow, price) with every bucket folded into one more bucket `label` — the whole index
+    (user, 4 Dec 2026: 'Next 10, Rest 30 or all'). Rupees and stock counts add across
+    buckets block by block; the futures move is the buckets' moves weighted by their index
+    weight (renormalised over the buckets that printed). The result ranks on ITS OWN
+    yardstick: the median of the whole index's earlier blocks. Pure."""
+    fl = flow
+    if not flow.empty:
+        allf = (flow[flow["bucket"].isin(list(buckets))]
+                .groupby(["end", "quadrant"], as_index=False)
+                .agg(start=("start", "min"), cr=("cr", "sum"), stocks=("stocks", "sum"))
+                .assign(bucket=label))
+        fl = pd.concat([flow, allf[flow.columns]], ignore_index=True)
+    pr = price
+    if isinstance(price, pd.DataFrame) and not price.empty:
+        cols = [b for b in buckets if b in price.columns]
+        w = pd.Series({b: sum(weights.get(s) or 0.0 for s in buckets[b]) for b in cols})
+        if cols and w.sum() > 0:
+            p = price[cols].astype(float)
+            ww = p.notna().mul(w, axis=1)
+            pr = price.copy()
+            pr[label] = (p.fillna(0.0).mul(w, axis=1).sum(axis=1)
+                         / ww.sum(axis=1).replace(0, np.nan))
+    return fl, pr
+
+
+def bucket_split(flow: pd.DataFrame, labels: list) -> dict:
+    """{block end: [(bucket, bullish ₹ Cr, bearish ₹ Cr), …] in `labels` order} — where a
+    whole-index block's rupees came from (user, 4 Dec 2026). A bucket with nothing in a
+    block is listed at 0 / 0. Pure."""
+    f = flow[flow["bucket"].isin(labels)] if not flow.empty else flow
+    if f.empty:
+        return {}
+    q = (f.pivot_table(index=["end", "bucket"], columns="quadrant", values="cr",
+                       aggfunc="sum").reindex(columns=list(QUADRANTS)).fillna(0.0))
+    bull = (q["long build"] - q["short covering"]).to_dict()
+    bear = (q["short build"] - q["long unwind"]).to_dict()
+    return {e: [(b, float(bull.get((e, b), 0.0)), float(bear.get((e, b), 0.0)))
+                for b in labels] for e in f["end"].unique()}
+
+
+_UP, _DN = "#3dd68c", "#ff6b6b"      # hover-box green / red: readable on its dark fill
+
+
+def _split_tip(split: list, lean: float) -> str:
+    """The 'by bucket' rows of a whole-index block's hover box; the bucket that gave the
+    most of the block's lean (in its direction) is marked."""
+    if not split or not lean:
+        drove = None
+    else:
+        same = [(b, (bu - be) * np.sign(lean)) for b, bu, be in split]
+        best = max(same, key=lambda kv: kv[1])
+        drove = best[0] if best[1] > 0 else None
+    rows = []
+    for b, bu, be in split:
+        ln_ = bu - be
+        w = ("bullish" if ln_ > 0 else "bearish" if ln_ < 0 else "even")
+        c = _UP if ln_ > 0 else _DN if ln_ < 0 else "#9aa4b2"
+        rows.append(f"<b>{b}</b> · bullish ₹{bu:,.0f} vs bearish ₹{be:,.0f} · "
+                    f'<span style="color:{c};font-weight:700">{w} ₹{abs(ln_):,.0f}</span>'
+                    + (" ← most of it" if b == drove else ""))
+    return "<b>By bucket</b><br>" + "<br>".join(rows)
+
+
+def flow_rank_lines(rows: pd.DataFrame, running=None, split: dict | None = None) -> list:
+    """One line per ranked block, NEWEST FIRST (the list style of the F&O page), each led by
+    its blue rank 'N →'. running = the end of a block still being filled, else None.
+    split = bucket_split(...) for a whole-index ranking: each block's hover box then says
+    which bucket its rupees came from. Pure."""
+    from .index_fno import RANK_STYLE
+
+    def col(v, s):
+        return s if not v or pd.isna(v) else (f":green[{s}]" if v > 0 else f":red[{s}]")
+    out = []
+    rows = rows.rename(columns=lambda c: c.replace(" ", "_"))   # itertuples drops spaced names
+    for r in rows.sort_values(["end", "rank"], ascending=[False, True]).itertuples():
+        word = "opened" if r.net > 0 else "closed"
+        xs = (f"{r.x:.1f}× this session's typical block" if pd.notna(r.x) else
+              "too early for a yardstick")
+        # ONE direction clause with its own sum (user, 4 Dec 2026: "leans bullish ₹151 …
+        # biggest part long build ₹142" read as two different claims): the verdict, then
+        # bullish vs bearish rupees, then the four kinds behind them, biggest first
+        gross = r.bull + r.bear
+        lw = ("bullish" if r.lean > 0 else "bearish" if r.lean < 0 else "even")
+        two = gross > 0 and abs(r.lean) < FLOW_TWO_SIDED * gross
+        verdict = (f":gray[two-sided]" + (f", slightly {col(r.lean, lw)}" if r.lean else "")
+                   if two else f"leans {col(r.lean, f'**{lw}**')}")
+        d = r._asdict()
+        kinds = sorted(((k, abs(d[k.replace(' ', '_')])) for k in
+                        ("long build", "short covering", "short build", "long unwind")),
+                       key=lambda kv: -kv[1])
+        # the four kinds sit in a hover box on the bullish-vs-bearish sum (user, 4 Dec 2026:
+        # inline they read as clutter): biggest first, in the chart's colours
+        parts = [f"{q_word(k)} ₹{v:,.0f} Cr · "
+                 f"{'bullish' if k in BULL else 'bearish'}" for k, v in kinds if v >= 0.5]
+        sp = (split or {}).get(pd.Timestamp(r.end)) if split else None
+        tip = ("<br>".join(parts) + "<br>" if parts else "") + (
+            _split_tip(sp, r.lean) + "<br>" if sp else "") + (
+            f"{r.stocks} stock positions moved in the block. Bullish = long build + short "
+            "covering, bearish = short build + long unwind, each from a stock's OI change "
+            "against its own futures price move.")
+        sums = f"bullish ₹{r.bull:,.0f} vs bearish ₹{r.bear:,.0f} Cr"
+        ln = (f'<span style="{RANK_STYLE}">{int(r.rank)} →</span> '
+              f"**{pd.Timestamp(r.start):%H:%M}–{pd.Timestamp(r.end):%H:%M} · "
+              f"₹{abs(r.net):,.0f} Cr net {word}** — {xs} · {verdict}: "
+              f'<span class="ifh" tabindex="0">{sums}<span class="ift">{tip}</span></span>')
+        if pd.notna(r.move):
+            ln += f" · futures {col(r.move, f'{r.move:+.2f}%')} in the block"
+        if running is not None and pd.Timestamp(r.end) == pd.Timestamp(running):
+            ln += " · :gray[still running — judged on what it holds so far]"
+        out.append(ln)
+    return out
+
+
 BULL = ("long build", "short covering")       # price UP: buyers adding, or sellers leaving
 BEAR = ("short build", "long unwind")         # price DOWN: sellers adding, or buyers leaving
 
@@ -4046,13 +4245,18 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
     with st.expander(f"{bk} detail — the four kinds of trading behind each block"):
         _quadrant_bars(st, g, top, x, mins, unchanged, bk)
     sh = [r for r in res["sharp"] if r["bucket"] == bk]
+    _flow_rank(st, snap, res, bk, mins, quiet=not sh, buckets=buckets)
     if sh:
-        st.markdown("**Unusual blocks today**")
-        for r in sh[-8:]:
+        st.markdown(f"**⚡ Unusual blocks today — {bk}, newest first**")
+        for r in reversed(sh[-8:]):
             word = ("closed" if r["net"] < 0 else "opened")
             st.markdown(f"- **{r['end']:%H:%M}** — ₹{abs(r['net']):,.0f} Cr net {word} "
                         f"({r['times']:.1f}× this session's typical block); biggest part "
-                        f"**{r['main']}** ₹{abs(r['main_cr']):,.0f} Cr")
+                        f"{q_word(r['main'])} ₹{abs(r['main_cr']):,.0f} Cr",
+                        unsafe_allow_html=True)
+        if len(sh) > 8:
+            st.caption(f":gray[{len(sh) - 8} earlier unusual block(s) not listed — the ranking "
+                       "above holds every block.]")
         st.caption(f"'Unusual' = net positions opened or closed in a block at least "
                    f"{FLOW_SHARP_X:.0f}× the median block so far today (judged once "
                    f"{FLOW_SHARP_MIN} blocks exist). That threshold is a judgement, not "
@@ -4066,6 +4270,121 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
     _option_positioning_view(st, snap, labels, buckets, res["price"])
     with st.expander("Calls and puts block by block (detail behind the line above)"):
         _options_flow_chart(st, snap, res, bk, mins, labels, buckets)
+
+
+def _flow_rank(st, snap: dict, res: dict, bk: str, mins: int, quiet: bool,
+               buckets: dict | None = None) -> None:
+    """📊 every futures block of a bucket ranked, like the Index F&O page's box: any bucket
+    or the whole index (starts on the chart's bucket), top 5/10/20/50, by × or by rupees,
+    both / bullish / bearish, whole day / hour by hour / one hour. Folded on a day with
+    unusual blocks (the ⚡ list below says it), open on a quiet one, where it stands in for
+    that list."""
+    from .index_fno import TOP_N, TOP_SHOW, TIP_CSS, _pick, hour_label, session_hour, tip_line
+    code = snap["code"]
+    buckets = buckets or {bk: []}
+    all_lbl = f"All {sum(len(m) for m in buckets.values())}"
+    flow, price = res["flow"], res["price"]
+    if len(buckets) > 1:
+        flow, price = whole_index_flow(flow, price, buckets, snap.get("weights") or {}, all_lbl)
+    choices = [b for b in buckets
+               if not ranked_flow_blocks(flow, price, b, mins, "cr").empty]
+    if len(buckets) > 1 and not ranked_flow_blocks(flow, price, all_lbl, mins, "cr").empty:
+        choices.append(all_lbl)
+    if not choices:
+        return
+    now = _now()
+    last_end = pd.Timestamp(res["flow"]["end"].max())
+    running = (last_end if snap.get("live") and snap["day"] == now.date()
+               and now.time() <= dt.time(15, 31)
+               and now < last_end.floor(f"{mins}min") + pd.Timedelta(minutes=mins) else None)
+    with st.expander("📊 Rank every block today — any bucket or the whole index, top 5 / 10 / "
+                     "20 / 50, whole day or hour by hour", expanded=quiet):
+        # its own bucket pick, starting on the chart's (the key carries the chart's bucket,
+        # so changing the chart brings this back in step)
+        bk = _pick(st, st, "seg", f"im_top_bk_{code}_{bk}", "Bucket", choices,
+                   bk if bk in choices else choices[0],
+                   help=f"{all_lbl} = every stock's blocks added together, judged against the "
+                        "whole index's own earlier blocks, so it is NOT the three buckets' "
+                        "lists merged: a block can be ordinary for Top 10 and unusual for the "
+                        "index, or the reverse.") or bk
+        c1, c2, c3, c4 = st.columns([2, 3, 2, 2])
+        n = _pick(st, c1, "seg", f"im_top_n_{code}", "Show top", list(TOP_N), TOP_SHOW) \
+            or TOP_SHOW
+        by = _pick(st, c2, "seg", f"im_top_by_{code}", "Rank by", list(FLOW_RANK_BY), "x",
+                   format_func=FLOW_RANK_BY.get,
+                   help="× = the block's net rupees opened or closed against the median block "
+                        "before it today: the ⚡ list's measure, fair to a quiet afternoon. "
+                        "Rupees = the raw size: favours the busy open and the 15:00 squaring "
+                        "off.") or "x"
+        side = _pick(st, c3, "seg", f"im_top_side_{code}", "Side", list(FLOW_RANK_SIDE), "both",
+                     format_func=FLOW_RANK_SIDE.get,
+                     help="Bullish = more long build + short covering than short build + long "
+                          "unwind in the block; bearish the other way. Same yardstick, so the "
+                          "order does not change; 1 = that side's top.") or "both"
+        allr = ranked_flow_blocks(flow, price, bk, mins, by, side)
+        hours = sorted(set(allr["hour"]), reverse=True)
+        hsel = _pick(st, c4, "box", f"im_top_h_{code}", "Hours", ["day", "each"] + hours, "day",
+                     format_func=lambda h: ("Whole day" if h == "day" else "Hour by hour"
+                                            if h == "each" else hour_label(h)))
+        sw = {"both": "", "bull": "bullish ", "bear": "bearish "}[side]
+        what = (f"most unusual {mins} min {sw}blocks" if by == "x" else
+                f"biggest {mins} min {sw}blocks by rupees")
+        if allr.empty:
+            st.markdown(f"**📊 No {mins} min {sw}block ranked yet in {bk}**")
+            st.caption(("× needs "
+                        f"{FLOW_SHARP_MIN} earlier blocks first — pick 'most rupees', or wait. "
+                        if by == "x" else "") + "Or pick another side.")
+            return
+        st.markdown(TIP_CSS, unsafe_allow_html=True)
+
+        split = (bucket_split(res["flow"], [b for b in buckets if b != all_lbl])
+                 if bk == all_lbl else None)
+
+        def show(rows: pd.DataFrame) -> None:
+            for ln in flow_rank_lines(rows, running, split):
+                tip_line(st, ln)
+
+        if hsel == "each":
+            st.markdown(f"**📊 The {what} in {bk}, top {n} in each hour**")
+            for h in hours:
+                g = allr[allr["hour"] == h]
+                st.markdown(f"**{hour_label(h)}** · :gray[top {min(n, len(g))} of {len(g)}"
+                            + (" · hour still running" if running is not None
+                               and session_hour(running.floor(f"{mins}min")) == h
+                               else "") + "]")
+                show(g.head(n).assign(rank=range(1, min(n, len(g)) + 1)))
+        else:
+            pool = allr if hsel == "day" else allr[allr["hour"] == hsel]
+            rows = pool.head(n).assign(rank=range(1, min(n, len(pool)) + 1))
+            st.markdown(f"**📊 The {len(rows)} {what} in {bk} "
+                        + ("so far" if hsel == "day" else f"in {hour_label(hsel)}") + "**")
+            show(rows)
+            if len(pool) > len(rows):
+                st.caption(f":gray[{len(pool) - len(rows)} more ranked below these — pick a "
+                           "bigger top.]")
+        rule = (f"× ranks each block's net rupees against the median block BEFORE it today "
+                f"(from the {FLOW_SHARP_MIN + 1}th block on: earlier ones have no yardstick "
+                f"and are not ranked by ×); {FLOW_SHARP_X:.0f}× or more = the ⚡ list."
+                if by == "x" else
+                "Ranked by the raw rupees opened or closed; the × after it is still the ⚡ "
+                "measure. Busy times — the open, the 15:00 squaring off — fill this list.")
+        st.caption(
+            "Newest first; the number before → is the rank, 1 = the top of the "
+            f"{'whole day' if hsel == 'day' else 'hour'} (ties go to the newer block)"
+            + (f", among {FLOW_RANK_SIDE[side]} blocks only" if side != "both" else "") + ". "
+            + rule + " The time span runs from the reading before the block to its last "
+            "reading; a block after a logging hole is left out, as in the chart; the day's "
+            "first reading is the baseline, so overnight positioning is never a block. "
+            f"Blocks under ₹{FLOW_TOP_MIN_CR:.0f} Cr are not listed. Two different sums: 'net "
+            "opened / closed' = new positions minus closed ones (how much, either way); "
+            "'bullish vs bearish' = long build + short covering against short build + long "
+            "unwind (which way), with the four parts in brackets, biggest first. A block whose "
+            f"gap is under {FLOW_TWO_SIDED:.0%} of the two added together reads 'two-sided' — "
+            "buyers and sellers both busy. Each part comes from each stock's OI change against "
+            "its OWN futures price move in the block (long build = OI up, price up …) — an "
+            "inference, not who traded. 'Futures' = the "
+            "bucket's weighted futures move in the same block. Never a forecast: on this "
+            "app's tests, positioning followed the price rather than led it.")
 
 
 def _option_positioning_view(st, snap: dict, labels: list, buckets: dict,

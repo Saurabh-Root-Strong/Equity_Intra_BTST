@@ -831,6 +831,176 @@ def test_an_unusual_block_is_flagged_against_the_sessions_typical_block():
     assert s["main"] == "long unwind" and s["net"] < 0 and s["times"] >= im.FLOW_SHARP_X
 
 
+def _sharp_day():
+    day = dt.date(2026, 10, 16)
+    tape, chg, px = [], 0, 100.0
+    for i in range(10):
+        tape.append(_rd(f"2026-10-16T10:{i * 5 + 1:02d}:00", chg, px))
+        chg += 4; px += 0.1
+    tape.append(_rd("2026-10-16T10:51:00", chg - 60, px - 1.0))
+    return im.oi_flow_blocks(tape, {"Top": ["A"]}, {"A": 100.0}, _BASE_A, {}, day, minutes=5)
+
+
+def test_block_ranking_uses_the_unusual_lists_yardstick():
+    res = _sharp_day()
+    r = im.ranked_flow_blocks(res["flow"], res["price"], "Top", 5, "x", min_cr=0)
+    top = r.iloc[0]
+    s = res["sharp"][0]
+    assert top["end"] == s["end"] and top["x"] == pytest.approx(s["times"])
+    assert top["rank"] == 1 and top["main"] == "long unwind" and top["lean"] < 0
+    # only blocks with FLOW_SHARP_MIN earlier blocks carry an x
+    assert len(r) == 10 - im.FLOW_SHARP_MIN
+    assert (r["x"] >= im.FLOW_SHARP_X).sum() == len(res["sharp"])
+    assert top["move"] < 0                                  # futures fell in that block
+
+
+def test_block_ranking_by_rupees_side_filter_and_hours():
+    res = _sharp_day()
+    cr = im.ranked_flow_blocks(res["flow"], res["price"], "Top", 5, "cr", min_cr=0)
+    assert len(cr) == 10 and cr["net"].abs().is_monotonic_decreasing
+    assert set(cr["hour"]) == {0, 1}                        # 09:15-10:15, 10:15-11:15
+    bull = im.ranked_flow_blocks(res["flow"], res["price"], "Top", 5, "cr", "bull", min_cr=0)
+    bear = im.ranked_flow_blocks(res["flow"], res["price"], "Top", 5, "cr", "bear", min_cr=0)
+    assert (bull["lean"] > 0).all() and (bear["lean"] < 0).all()
+    assert len(bull) + len(bear) == 10 and list(bear["rank"]) == list(range(1, len(bear) + 1))
+    assert im.ranked_flow_blocks(res["flow"], res["price"], "Nope", 5).empty
+    assert im.ranked_flow_blocks(res["flow"], res["price"], "Top", 5, "cr").empty  # < ₹1 Cr
+    empty = im.oi_flow_blocks([], {"Top": ["A"]}, {}, {}, {}, dt.date(2026, 10, 16))
+    assert im.ranked_flow_blocks(empty["flow"], empty["price"], "Top", 5).empty
+
+
+def test_block_ranking_lines_are_newest_first_with_a_blue_rank():
+    res = _sharp_day()
+    r = im.ranked_flow_blocks(res["flow"], res["price"], "Top", 5, "cr", min_cr=0).head(3)
+    lines = im.flow_rank_lines(r, running=r["end"].max())
+    ends = sorted(r["end"], reverse=True)
+    assert lines[0].count("→") == 1 and "#4da3ff" in lines[0]
+    assert f"{ends[0]:%H:%M}" in lines[0] and "still running" in lines[0]
+    assert "still running" not in lines[1]
+    assert ":red[" in lines[0]                              # the unwind leans bearish
+    assert "leans" in lines[0] and "bullish ₹" in lines[0] and "vs bearish ₹" in lines[0]
+    assert im.q_word("short build").count(im._Q_COLOR["short build"]) == 1
+    assert "#9aa4b2" in im.q_word("price unchanged")
+
+
+def test_block_line_gives_one_direction_clause_and_flags_a_two_sided_block():
+    t = pd.Timestamp("2026-12-03 10:09")
+    base = dict(start=t - pd.Timedelta(minutes=5), end=t, block=t, hour=0, net=262.0,
+                added=274.0, closed=-12.0, main="long build", main_cr=164.0, stocks=48,
+                x=3.9, move=0.11, rank=4)
+    two = dict(base, **{"long build": 164.0, "short covering": -8.0, "short build": 110.0,
+                        "long unwind": -4.0}, bull=172.0, bear=114.0, lean=58.0)
+    one = dict(base, **{"long build": 142.0, "short covering": -19.0, "short build": 9.0,
+                        "long unwind": 0.0}, bull=161.0, bear=9.0, lean=152.0, rank=3,
+               end=t + pd.Timedelta(minutes=5))
+    l_one, l_two = im.flow_rank_lines(pd.DataFrame([two, one]))     # newest (one) first
+    assert "two-sided" in l_two and "slightly :green[bullish]" in l_two
+    assert "two-sided" not in l_one and "leans :green[**bullish**]" in l_one
+    assert "bullish ₹161 vs bearish ₹9 Cr" in l_one and "biggest part" not in l_one
+    # the four kinds live in the hover box, biggest first, in the chart's colours; a zero
+    # part is left out; nothing of them shows outside the box
+    shown, box = l_one.split('class="ift">', 1)
+    assert 'class="ifh"' in shown and "long build" not in shown
+    i = [box.index(f'color:{im._Q_COLOR[k]}') for k in ("long build", "short covering",
+                                                         "short build")]
+    assert i == sorted(i) and f'color:{im._Q_COLOR["long unwind"]}' not in box
+    assert "48 stock positions" in box
+
+
+def test_whole_index_blocks_add_the_buckets_and_weight_their_moves():
+    day = dt.date(2026, 10, 16)
+    F = lambda px: {"2026-10-27": [1000.0, 0.0, 10.0, px, 100.0],          # noqa: E731
+                    "2026-11-23": [400.0, 0.0, 0.0, px, 100.0]}
+    def rd(t, a, b):   # (contracts change, price) for stocks A and B
+        return dict(t=t, d={"A": [1000.0 + a[0], a[0], 0, 0, 0, 0], "B": [1000.0 + b[0], b[0], 0, 0, 0, 0]},
+                    x={"A": {"F": F(a[1]), "S": None}, "B": {"F": F(b[1]), "S": None}})
+    base = {s: _BASE_A["A"] for s in ("A", "B")}
+    tape = [rd("2026-10-16T10:01:00", (0, 100.0), (0, 100.0)),
+            rd("2026-10-16T10:06:00", (40, 101.0), (-20, 101.0)),   # A long build, B short cover
+            rd("2026-10-16T10:11:00", (40, 100.0), (0, 99.0))]
+    bk = {"Top": ["A"], "Rest": ["B"]}
+    w = {"A": 75.0, "B": 25.0}
+    res = im.oi_flow_blocks(tape, bk, w, base, {}, day, minutes=5)
+    fl, pr = im.whole_index_flow(res["flow"], res["price"], bk, w, "All 2")
+    for end, g in res["flow"].groupby("end"):
+        assert fl[(fl.bucket == "All 2") & (fl.end == end)]["cr"].sum() == pytest.approx(g["cr"].sum())
+    exp = (0.75 * pr["Top"] + 0.25 * pr["Rest"])
+    assert pr["All 2"].tolist() == pytest.approx(exp.tolist())
+    r = im.ranked_flow_blocks(fl, pr, "All 2", 5, "cr", min_cr=0)
+    first = r[r.end == r.end.min()].iloc[0]
+    assert first["long build"] > 0 and first["short covering"] < 0 and first["stocks"] == 2
+    assert len(res["flow"]) == len(fl[fl.bucket != "All 2"])          # buckets left as they were
+    e = im.whole_index_flow(pd.DataFrame(columns=res["flow"].columns), pd.DataFrame(), bk, w, "All 2")
+    assert e[0].empty
+    # where each whole-index block came from, bucket by bucket, in the hover box
+    sp = im.bucket_split(res["flow"], ["Top", "Rest"])
+    e0 = first["end"]
+    (b1, bu1, be1), (b2, bu2, be2) = sp[e0]
+    assert (b1, b2) == ("Top", "Rest")
+    assert bu1 + bu2 == pytest.approx(first["bull"]) and be1 + be2 == pytest.approx(first["bear"])
+    ln = im.flow_rank_lines(r[r.end == e0], split=sp)[0]
+    box = ln.split('class="ift">', 1)[1]
+    assert "By bucket" in box and "<b>Top</b>" in box and "<b>Rest</b>" in box
+    assert box.count("← most of it") == 1
+    assert "By bucket" not in im.flow_rank_lines(r[r.end == e0])[0]      # a single bucket
+
+
+def test_bucket_split_marks_the_bucket_that_gave_most_of_the_lean():
+    tip = im._split_tip([("Top 10", 10.0, 40.0), ("Next 10", 5.0, 1.0), ("Rest 30", 2.0, 12.0)],
+                        lean=-36.0)
+    assert tip.count("← most of it") == 1
+    assert tip.index("← most of it") < tip.index("Next 10")             # Top 10 drove it
+    assert "← most of it" not in im._split_tip([("Top 10", 5.0, 5.0)], lean=0.0)
+    # a bucket leaning the OTHER way never gets the mark
+    tip = im._split_tip([("Top 10", 1.0, 30.0), ("Rest 30", 3.0, 1.0)], lean=5.0)
+    assert tip.index("← most of it") > tip.index("Rest 30")
+
+
+def test_block_ranking_box_renders_and_its_controls_work():
+    from streamlit.testing.v1 import AppTest
+
+    def app():
+        import datetime as dt
+        import streamlit as st
+        from eqbtst import index_mgmt as im
+
+        def rd(t, chg, ltp):
+            F = {"2026-10-27": [1000.0 + chg, chg, 10.0, ltp, 100.0],
+                 "2026-11-23": [400.0, 0.0, 0.0, ltp, 100.0]}
+            return dict(t=t, d={"A": [1000.0 + chg, chg, 0, 0, 0, 0]}, x={"A": {"F": F, "S": None}})
+        base = {"A": dict(fut=250_000.0, ce=0.0, pe=0.0,
+                          fut_by_exp={dt.date(2026, 10, 27): 250_000.0,
+                                      dt.date(2026, 11, 23): 100_000.0})}
+        tape, chg, px = [], 0, 100.0
+        for i in range(10):
+            tape.append(rd(f"2026-10-16T10:{i * 5 + 1:02d}:00", chg, px))
+            chg += 400; px += 0.1                       # ₹1 Cr a block: above the floor
+        tape.append(rd("2026-10-16T10:51:00", chg - 6000, px - 1.0))
+        res = im.oi_flow_blocks(tape, {"Top": ["A"]}, {"A": 100.0}, base, {},
+                                dt.date(2026, 10, 16), minutes=5)
+        snap = dict(code="NIFTY", day=dt.date(2026, 10, 16), live=False)
+        im._flow_rank(st, snap, res, "Top", 5, quiet=True, buckets={"Top": ["A"], "Rest": ["B"]})
+
+    at = AppTest.from_function(app, default_timeout=60).run()
+    assert not at.exception
+    assert any("Rank every block today" in e.label for e in at.expander)
+    md = " ".join(m.value for m in at.markdown)
+    assert "→" in md and "long unwind" in md and "still running" not in md
+    at.selectbox(key="im_top_h_NIFTY").set_value("each").run()
+    assert not at.exception
+    assert "in each hour" in " ".join(m.value for m in at.markdown)
+    at.segmented_control(key="im_top_side_NIFTY").set_value("bull").run()
+    md = " ".join(m.value for m in at.markdown)
+    assert not at.exception and ":red[" not in md and ":green[" in md   # bullish blocks only
+    at.segmented_control(key="im_top_by_NIFTY").set_value("cr").run()
+    assert not at.exception
+    pick = at.segmented_control(key="im_top_bk_NIFTY_Top")
+    assert pick.value == "Top" and list(pick.options) == ["Top", "All 2"]   # Rest: no blocks
+    pick.set_value("All 2").run()
+    assert not at.exception
+    assert "in All 2" in " ".join(m.value for m in at.markdown)
+
+
 def test_options_blocks_value_each_leg_at_the_share_price_and_tag_the_price_move():
     day = dt.date(2026, 10, 16)
     def rd(t, ce_chg, pe_chg, ltp, spot):
