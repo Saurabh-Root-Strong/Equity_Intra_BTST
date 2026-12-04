@@ -4289,9 +4289,10 @@ def _backward_grids(st, df: pd.DataFrame, ks: list, mins: int, by: str, center,
 
 def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
             latest: dict, al: pd.DataFrame | None = None,
-            df: pd.DataFrame | None = None) -> pd.DataFrame:
+            df: pd.DataFrame | None = None, rank: bool = True) -> pd.DataFrame:
     """⚡ Unusual blocks on the whole ladder, newest first; a toast for each new one while
-    the session is live. Returns the flagged rows (K, side, block, ...)."""
+    the session is live. Returns the flagged rows (K, side, block, ...). rank=False leaves
+    the 📊 expander to the caller (the page draws it, and 🏆, above ⚡: user, 4 Dec 2026)."""
     if al is None:
         al = unusual_blocks(stt_all, mins)
     span = "1 hr" if mins == 60 else f"{mins} min"
@@ -4338,13 +4339,24 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
             "change) is never judged; a block after a hole in the log is skipped. Live OI is "
             "provisional: 'half taken back next block' marks a print that reversed. Size is "
             "not direction — Tradebot's archive found an OI surge precedes SMALLER moves. " + WHO_NOTE)
-    if not ranked_blocks(stt_all, mins, "oi").empty:
-        with st.expander("📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour "
-                         "by hour", expanded=False):
-            _top_box(st, code, stt_all, mins, center, bmap, latest, df)
+    if rank:
+        _rank_expander(st, code, stt_all, mins, center, bmap, latest, al, df)
     # pop-ups come from the 🔔 strip (index_alerts: every alert kind, one record shared with
     # the Windows notifications) — a second toast here would double the ⚡ ones
     return al
+
+
+def _rank_expander(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
+                   latest: dict, al: pd.DataFrame | None, df: pd.DataFrame | None) -> None:
+    """📊 the ranking, folded, on a FLAGGED day only (a quiet day shows it open inside the ⚡
+    spot instead) and only when there is a 100+ contract block to rank."""
+    if al is None:
+        al = unusual_blocks(stt_all, mins)
+    if al.empty or ranked_blocks(stt_all, mins, "oi").empty:
+        return
+    with st.expander("📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour "
+                     "by hour", expanded=False):
+        _top_box(st, code, stt_all, mins, center, bmap, latest, df)
 
 
 def _running_block(st, stt_all: pd.DataFrame, latest: dict, mins: int):
@@ -5408,14 +5420,37 @@ def _expiry_ctx(st) -> dict | None:
     return c if c and c.get("choices") else None
 
 
-def _expiry_twin(st, where, ctx: dict | None) -> None:
-    """A second expiry box between the CALLS and PUTS grids. It mirrors the one at the top
-    of the page: picking here hands the choice to the top box and redraws the whole page
-    (the expiry is chosen outside the 15-second fragment, so a fragment redraw is not enough)."""
+def _index_expiry_row(st, code: str, latest: dict, ectx: dict | None, sfx: str) -> None:
+    """The live index level + the expiry box, side by side. Drawn between the CALLS and PUTS
+    grids and again just above the 📊 ranking (user, 4 Dec 2026); `sfx` keeps each box's
+    widget key apart."""
+    c_idx, c_exp, _ = st.columns([1.1, 1.7, 2.2], vertical_alignment="center")
+    _expiry_twin(st, c_exp, ectx, sfx)
+    if not latest.get("u"):
+        return
+    o, now_u = latest.get("o"), latest["u"]
+    try:
+        pc = prev_close(code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
+    except ValueError:
+        pc = None
+    c_idx.metric(DISPLAY.get(code, code), f"{now_u:,.2f}",
+                 (f"{now_u - pc:+,.2f} ({(now_u / pc - 1) * 100:+.2f}%)" if pc else None),
+                 help=f"NSE's index level at {str(latest.get('t', ''))[11:19]}"
+                      + (f". Change vs the previous close {pc:,.2f} (as NSE and "
+                         "brokers show it)" if pc else "")
+                      + (f" · {now_u - o:+,.2f} ({(now_u / o - 1) * 100:+.2f}%) from "
+                         f"the 09:15 open {o:,.2f}" if o else ""))
+
+
+def _expiry_twin(st, where, ctx: dict | None, sfx: str = "_twin") -> None:
+    """A second expiry box (between the CALLS and PUTS grids, and above the 📊 ranking). It
+    mirrors the one at the top of the page: picking here hands the choice to the top box and
+    redraws the whole page (the expiry is chosen outside the 15-second fragment, so a
+    fragment redraw is not enough)."""
     if not ctx:
         return
     ss = st.session_state
-    key = ctx["key"] + "_twin"
+    key = ctx["key"] + sfx
 
     def _picked():
         ss["if_exp_pending"] = (ctx["key"], ss.get(key))
@@ -5730,22 +5765,8 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         for side, title in (("CE", "CALLS"), ("PE", "PUTS")):
             d = stt[stt["side"] == side]
             if side == "PE":
-                c_idx, c_exp, _ = st.columns([1.1, 1.7, 2.2], vertical_alignment="center")
-                _expiry_twin(st, c_exp, ectx)
-            if side == "PE" and latest.get("u"):
                 # the index level between the two grids: calls above it, puts below
-                o, now_u = latest.get("o"), latest["u"]
-                try:
-                    pc = prev_close(code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
-                except ValueError:
-                    pc = None
-                c_idx.metric(DISPLAY.get(code, code), f"{now_u:,.2f}",
-                          (f"{now_u - pc:+,.2f} ({(now_u / pc - 1) * 100:+.2f}%)" if pc else None),
-                          help=f"NSE's index level at {str(latest.get('t', ''))[11:19]}"
-                               + (f". Change vs the previous close {pc:,.2f} (as NSE and "
-                                  "brokers show it)" if pc else "")
-                               + (f" · {now_u - o:+,.2f} ({(now_u / o - 1) * 100:+.2f}%) from "
-                                  f"the 09:15 open {o:,.2f}" if o else ""))
+                _index_expiry_row(st, code, latest, ectx, "_twin")
             st.markdown(f"**{title}**" + (f" · expiry {ectx['label'](ectx['exp'])}"
                                           if ectx else ""))
             _state_grid(st, d, order, x_enc, n, Y_W, 40 * len(ks))
@@ -5846,11 +5867,15 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                 "These colours come from the premium, which mostly follows the index: they "
                 "restate where the index went in the block, not who is winning.")
 
-        _alerts(st, code, stt_all, mins, center, bmap, latest, al, df)
+        # 📊 ranking and 🏆 record above ⚡ unusual blocks, the index + expiry row above
+        # them all (user, 4 Dec 2026)
+        _index_expiry_row(st, code, latest, _expiry_ctx(st), "_twin_alerts")
+        _rank_expander(st, code, stt_all, mins, center, bmap, latest, al, df)
         try:
             _cycle_alerts(st, code, stt_all, mins, center, sorted(bmap), latest, df)
         except Exception as exc:                             # noqa: BLE001 - never block the page
             st.caption(f"🏆 Cycle record not shown: {type(exc).__name__}: {exc}")
+        _alerts(st, code, stt_all, mins, center, bmap, latest, al, df, rank=False)
         try:
             _wrong_side(st, code, df, sorted(bmap), expiry_day)
         except Exception as exc:                             # noqa: BLE001 - never block the page

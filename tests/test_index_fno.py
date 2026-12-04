@@ -818,6 +818,19 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
     assert not [e for e in at.error], [e.value for e in at.error]
     assert any("strikes — calls left" in e.label for e in at.expander)
     assert len(at.dataframe) >= 2
+    # the index + expiry row above the 📊/🏆/⚡ boxes (user, 4 Dec 2026): a third expiry box,
+    # its own key, following the top one; picking there moves the whole page
+    boxes = {b.key: b for b in at.selectbox if b.key and b.key.startswith("if_exp_NIFTY")}
+    top = next(k for k in boxes if not k.endswith("_twin") and "_twin_" not in k)
+    assert top + "_twin" in boxes and top + "_twin_alerts" in boxes
+    assert boxes[top + "_twin_alerts"].value == boxes[top].value
+    pick = dt.date(2026, 11, 17)
+    at.selectbox(key=top + "_twin_alerts").set_value(pick).run()
+    at.run()
+    assert not at.exception, at.exception
+    assert at.selectbox(key=top).value == pick          # (no chain logged for it: no grids)
+    at.selectbox(key=top).set_value(dt.date(2026, 11, 9)).run()
+    assert not at.exception and at.selectbox(key=top + "_twin_alerts").value == dt.date(2026, 11, 9)
     # every metric shown, switches work
     at.segmented_control(key="if_mode_NIFTY").set_value("premium read").run()
     assert not at.exception
@@ -3091,6 +3104,19 @@ def test_flagged_day_offers_the_ranking(monkeypatch):
     body = "\n".join(out)
     assert not al.empty and "Unusual blocks today" in body
     assert "[expander] 📊 Rank every block today" in body and _ranked(body)
+    # the page's order: 📊 first, then ⚡ without a second 📊 (user, 4 Dec 2026)
+    s, out = _box()
+    bm = {k: "Best" for k in ks}
+    f._rank_expander(s, "NIFTY", stt, 15, 25_600.0, bm, lat, None, df)
+    f._alerts(s, "NIFTY", stt, 15, 25_600.0, bm, lat, df=df, rank=False)
+    body = "\n".join(out)
+    assert body.count("📊 Rank every block today") == 1
+    assert body.index("📊 Rank every block") < body.index("Unusual blocks today")
+    # a quiet day: no folded ranking (the ⚡ spot shows it open)
+    _, q, _ = _day_states(8, 15)
+    s, out = _box()
+    f._rank_expander(s, "NIFTY", q, 15, 25_600.0, bm, lat, None, df)
+    assert out == []
 
 
 def test_stage_box(monkeypatch):
