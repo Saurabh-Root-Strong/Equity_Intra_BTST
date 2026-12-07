@@ -1001,6 +1001,132 @@ def test_block_ranking_box_renders_and_its_controls_work():
     assert "in All 2" in " ".join(m.value for m in at.markdown)
 
 
+def _opt_day(stocks=("A",), big=6000):
+    """Ten quiet blocks (+400 calls, +400 puts a block, price edging up), then one block of
+    `big` puts opened while the price rose: put writing. Contracts x 250 x ~100 / 1e7 Cr."""
+    def F(px):
+        return {"2026-10-27": [1000.0, 0.0, 10.0, px, 100.0],
+                "2026-11-23": [400.0, 0.0, 0.0, px, 100.0]}
+    def rd(t, ce, pe, px):
+        return dict(t=t, d={s: [1000.0, 0.0, 5000.0 + ce, ce, 3000.0 + pe, pe] for s in stocks},
+                    x={s: {"F": F(px), "S": px} for s in stocks})
+    tape, ce, pe, px = [], 0, 0, 100.0
+    for i in range(10):
+        tape.append(rd(f"2026-10-16T10:{i * 5 + 1:02d}:00", ce, pe, px))
+        ce += 400; pe += 400; px += 0.1
+    tape.append(rd("2026-10-16T10:51:00", ce, pe + big, px + 0.5))
+    bk = {"Top": [stocks[0]]} if len(stocks) == 1 else {"Top": [stocks[0]], "Rest": list(stocks[1:])}
+    base = {s: _BASE_A["A"] for s in stocks}
+    return im.oi_flow_blocks(tape, bk, {s: 1.0 for s in stocks}, base, {},
+                             dt.date(2026, 10, 16), minutes=5), bk
+
+
+def test_option_reading_names_only_the_two_fairly_clear_cases():
+    r = im.opt_reading("Puts", 10.0, {"price up": 9.0, "price down": 1.0, "price unchanged": 0.0})
+    assert r[0] == "price up" and r[2].startswith("put writing") and r[3] and r[4] == 1
+    r = im.opt_reading("Calls", 10.0, {"price up": 0.0, "price down": 10.0, "price unchanged": 0.0})
+    assert r[2].startswith("call writing") and r[3] and r[4] == -1
+    r = im.opt_reading("Calls", 10.0, {"price up": 10.0, "price down": 0.0, "price unchanged": 0.0})
+    assert r[2].startswith("call buying") and not r[3] and r[4] == 0
+    r = im.opt_reading("Puts", -8.0, {"price up": 0.0, "price down": -8.0, "price unchanged": 0.0})
+    assert "buying back" in r[2] and not r[3]
+    r = im.opt_reading("Puts", 4.0, {"price up": 4.0, "price down": -2.0, "price unchanged": 2.0})
+    assert r[2].startswith("mixed") and not r[3]                     # 4 of 8 gross < 60%
+    r = im.opt_reading("Puts", 2.0, {"price up": 6.0, "price down": -4.0, "price unchanged": 0.0})
+    assert r[2].startswith("put writing")                            # 6 of 10: exactly 60%
+    r = im.opt_reading("Calls", 5.0, {"price up": 0.0, "price down": 0.0, "price unchanged": 5.0})
+    assert r[2].startswith("price unchanged")
+    assert im.opt_reading("Calls", 0.0, {m: 0.0 for m in im.OPT_MOVES})[0] is None
+    # every (leg, opened, rise/fall) has a reading
+    assert len(im.OPT_READ) == 8
+
+
+def test_option_blocks_rank_each_leg_on_its_own_yardstick():
+    res, _ = _opt_day()
+    r = im.ranked_option_blocks(res["options"], res["price"], "Top", 5, "x", min_cr=0)
+    top = r.iloc[0]
+    s = [o for o in res["osharp"] if o["leg"] == "Puts"][-1]
+    assert top["leg"] == "Puts" and top["end"] == s["end"]
+    assert top["x"] == pytest.approx(s["times"]) and top["x"] >= im.OPT_SHARP_X
+    assert top["read"].startswith("put writing") and top["sure"] and top["move"] > 0
+    assert (r["x"] >= im.OPT_SHARP_X).sum() == len(res["osharp"])
+    calls = im.ranked_option_blocks(res["options"], res["price"], "Top", 5, "x", "Calls", min_cr=0)
+    assert set(calls["leg"]) == {"Calls"} and list(calls["rank"]) == list(range(1, len(calls) + 1))
+    cr = im.ranked_option_blocks(res["options"], res["price"], "Top", 5, "cr", min_cr=0)
+    assert len(cr) == 20 and cr["net"].abs().is_monotonic_decreasing     # 10 blocks x 2 legs
+    dflt = im.ranked_option_blocks(res["options"], res["price"], "Top", 5, "cr")
+    assert (dflt["net"].abs() >= im.FLOW_TOP_MIN_CR).all()             # the ₹1 Cr floor
+    assert im.ranked_option_blocks(res["options"].iloc[0:0], res["price"], "Top", 5).empty
+
+
+def test_option_whole_index_adds_buckets_and_the_hover_names_the_bucket():
+    res, bk = _opt_day(stocks=("A", "B", "C"))
+    allo = im.whole_index_options(res["options"], bk, "All 3")
+    for (e, lg), g in res["options"].groupby(["end", "leg"]):
+        assert allo[(allo.bucket == "All 3") & (allo.end == e) & (allo.leg == lg)]["cr"].sum() \
+            == pytest.approx(g["cr"].sum())
+    _, pr = im.whole_index_flow(res["flow"], res["price"], bk, {s: 1.0 for s in "ABC"}, "All 3")
+    r = im.ranked_option_blocks(allo, pr, "All 3", 5, "x", min_cr=0)
+    sp = im.option_bucket_split(res["options"], list(bk))
+    ln = im.option_rank_lines(r.head(1), split=sp)[0]
+    shown, box = ln.split('class="ift">', 1)
+    assert "Puts" in shown and "#4da3ff" in shown and "fairly clear" in shown
+    assert "put writing" in shown and "while price rose" in box
+    assert "By bucket" in box and box.count("← most of it") == 1
+    assert box.index("← most of it") > box.index("<b>Rest</b>")        # two stocks beat one
+    assert "By bucket" not in im.option_rank_lines(r.head(1))[0]
+
+
+def test_option_ranking_box_renders_switches_and_stays_off_on_expiry():
+    from streamlit.testing.v1 import AppTest
+
+    def app():
+        import datetime as dt
+        import streamlit as st
+        from eqbtst import index_mgmt as im
+
+        def F(px):
+            return {"2026-10-27": [1000.0, 0.0, 10.0, px, 100.0],
+                    "2026-11-23": [400.0, 0.0, 0.0, px, 100.0]}
+        def rd(t, ce, pe, px):
+            return dict(t=t, d={s: [1000.0, 0.0, 5000.0 + ce, ce, 3000.0 + pe, pe] for s in "AB"},
+                        x={s: {"F": F(px), "S": px} for s in "AB"})
+        base = {s: dict(fut=250_000.0, ce=0.0, pe=0.0,
+                        fut_by_exp={dt.date(2026, 10, 27): 250_000.0,
+                                    dt.date(2026, 11, 23): 100_000.0}) for s in "AB"}
+        tape, ce, pe, px = [], 0, 0, 100.0
+        for i in range(10):
+            tape.append(rd(f"2026-10-16T10:{i * 5 + 1:02d}:00", ce, pe, px))
+            ce += 600; pe += 500; px += 0.1                 # > ₹1 Cr a block per leg
+        tape.append(rd("2026-10-16T10:51:00", ce + 9000, pe, px - 0.6))   # call writing
+        bk = {"Top": ["A"], "Rest": ["B"]}
+        res = im.oi_flow_blocks(tape, bk, {"A": 1.0, "B": 1.0}, base, {},
+                                dt.date(2026, 10, 16), minutes=5)
+        snap = dict(code="NIFTY", day=dt.date(2026, 10, 16), live=False,
+                    is_expiry=st.session_state.get("exp", False))
+        im._option_rank(st, snap, res, "Top", 5, bk)
+
+    at = AppTest.from_function(app, default_timeout=60).run()
+    assert not at.exception
+    assert any("Rank every option block" in e.label for e in at.expander)
+    md = " ".join(m.value for m in at.markdown)
+    assert "Calls" in md and "call writing" in md and "→" in md
+    at.segmented_control(key="im_otop_side_NIFTY").set_value("Puts").run()
+    md = " ".join(m.value for m in at.markdown)
+    assert not at.exception and "call writing" not in md
+    pick = at.segmented_control(key="im_otop_bk_NIFTY_Top")
+    assert list(pick.options) == ["Top", "Rest", "All 2"]
+    pick.set_value("All 2").run()
+    assert not at.exception and "in All 2" in " ".join(m.value for m in at.markdown)
+    at.selectbox(key="im_otop_h_NIFTY").set_value("each").run()
+    assert not at.exception
+    # the futures box keeps its own keys: the two never share a control
+    assert not any(k.startswith("im_top_") for k in at.session_state.filtered_state)
+    at.session_state["exp"] = True
+    at.run()
+    assert not at.exception and not any("option block" in e.label for e in at.expander)
+
+
 def test_options_blocks_value_each_leg_at_the_share_price_and_tag_the_price_move():
     day = dt.date(2026, 10, 16)
     def rd(t, ce_chg, pe_chg, ltp, spot):

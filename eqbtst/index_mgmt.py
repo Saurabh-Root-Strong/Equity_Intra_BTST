@@ -1719,6 +1719,183 @@ def _split_tip(split: list, lean: float) -> str:
     return "<b>By bucket</b><br>" + "<br>".join(rows)
 
 
+# ── the same ranking for OPTIONS (user, 5 Dec 2026) ──────────────────────────────────────
+# Each block's calls and puts opened / closed across the bucket's stocks (every strike and
+# expiry, valued at the share price: exposure, not premium), split by what each stock's
+# price did in the block. Calls and puts are judged on their OWN yardsticks (a leg's median
+# block before it today), exactly as the 'Unusual option blocks' list is — so a block at
+# OPT_SHARP_X or more here is a block in that list.
+OPT_RANK_SIDE = {"both": "both", "Calls": "calls", "Puts": "puts"}
+OPT_MOVES = ("price up", "price down", "price unchanged")
+OPT_MOSTLY = 0.6     # one price-move group holding this share of the block's rupees names it
+# (leg, opened, price move) -> (usual reading, fairly clear?, lean +1 floor / -1 ceiling).
+# Only two are fairly clear: buying vs writing needs the option's own price, which this log
+# does not keep per strike — the share price settles only these two (see the chart's table).
+OPT_READ = {
+    ("Puts", True, "price up"): ("put writing — sellers building a floor", True, 1),
+    ("Calls", True, "price down"): ("call writing — sellers building a ceiling", True, -1),
+    ("Calls", True, "price up"): ("call buying, or call writing higher up", False, 0),
+    ("Puts", True, "price down"): ("put buying (hedging), or put writing lower down", False, 0),
+    ("Calls", False, "price up"): ("call writers buying back, or buyers taking profit",
+                                   False, 0),
+    ("Puts", False, "price down"): ("put writers buying back, or buyers taking profit",
+                                    False, 0),
+    ("Calls", False, "price down"): ("call buyers cutting losses, or writers booking profit",
+                                     False, 0),
+    ("Puts", False, "price up"): ("puts lifted (hedges off), or writers booking profit",
+                                  False, 0),
+}
+_MOVE_WORD = {"price up": "rose", "price down": "fell", "price unchanged": "was unchanged"}
+_OPT_RANK_COLS = ["end", "start", "block", "hour", "leg", "net", "price up", "price down",
+                  "price unchanged", "stocks", "x", "move", "dom", "share", "read", "sure",
+                  "lean", "rank"]
+
+
+def opt_reading(leg: str, net: float, by_move: dict) -> tuple:
+    """(dominant price move or None, its share, reading, fairly clear?, lean). Pure.
+    Dominant = the move group carrying most rupees in the block's own direction; under
+    OPT_MOSTLY of all its rupees the block is 'mixed'."""
+    gross = sum(abs(v) for v in by_move.values())
+    if not net or not gross:
+        return None, 0.0, "nothing net", False, 0
+    sgn = 1 if net > 0 else -1
+    dom = max(OPT_MOVES, key=lambda m: sgn * by_move.get(m, 0.0))
+    share = max(sgn * by_move.get(dom, 0.0), 0.0) / gross
+    if share < OPT_MOSTLY:
+        return dom, share, "mixed — stocks rising and falling both added to it", False, 0
+    if dom == "price unchanged":
+        return dom, share, "price unchanged — can't tell", False, 0
+    read, sure, lean = OPT_READ[(leg, net > 0, dom)]
+    return dom, share, read, sure, lean
+
+
+def whole_index_options(options: pd.DataFrame, buckets: dict, label: str) -> pd.DataFrame:
+    """options with every bucket folded into one more bucket `label`. Pure."""
+    if options.empty:
+        return options
+    allo = (options[options["bucket"].isin(list(buckets))]
+            .groupby(["end", "leg", "move"], as_index=False)
+            .agg(start=("start", "min"), cr=("cr", "sum"), stocks=("stocks", "sum"))
+            .assign(bucket=label))
+    return pd.concat([options, allo[options.columns]], ignore_index=True)
+
+
+def option_bucket_split(options: pd.DataFrame, labels: list) -> dict:
+    """{(block end, leg): [(bucket, net ₹ Cr), …] in `labels` order}. Pure."""
+    o = options[options["bucket"].isin(labels)] if not options.empty else options
+    if o.empty:
+        return {}
+    net = o.groupby(["end", "leg", "bucket"])["cr"].sum().to_dict()
+    return {(e, lg): [(b, float(net.get((e, lg, b), 0.0))) for b in labels]
+            for e, lg in o[["end", "leg"]].drop_duplicates().itertuples(index=False)}
+
+
+def ranked_option_blocks(options: pd.DataFrame, price: pd.DataFrame, bucket: str,
+                         minutes: int, by: str = "x", side: str = "both",
+                         min_cr: float = FLOW_TOP_MIN_CR) -> pd.DataFrame:
+    """Every calls block and every puts block of one bucket, best first. Pure.
+    x = |net| / median |net| of the SAME leg's earlier blocks today (once FLOW_SHARP_MIN
+    exist). side 'Calls' / 'Puts' keeps one leg, ranked 1.. on its own."""
+    from .index_fno import session_hour
+    o = options[options["bucket"] == bucket] if not options.empty else options
+    if o.empty:
+        return pd.DataFrame(columns=_OPT_RANK_COLS)
+    key = ["end", "leg"]
+    pv = (o.pivot_table(index=key, columns="move", values="cr", aggfunc="sum")
+          .reindex(columns=list(OPT_MOVES)).fillna(0.0).sort_index())
+    meta = o.groupby(key).agg(start=("start", "min"), stocks=("stocks", "sum")).loc[pv.index]
+    df = pv.reset_index()
+    df["start"] = meta["start"].to_numpy()
+    df["stocks"] = meta["stocks"].astype(int).to_numpy()
+    df["net"] = pv.sum(axis=1).to_numpy()
+    df["x"] = np.nan
+    for leg, g in df.groupby("leg"):
+        h = g.sort_values("end")["net"].abs()
+        for j, i in enumerate(h.index):
+            prev = h.iloc[:j]
+            typ = prev.median() if len(prev) >= FLOW_SHARP_MIN else np.nan
+            if typ and typ > 0:
+                df.at[i, "x"] = float(h.loc[i] / typ)
+    reads = [opt_reading(lg, nt, {"price up": u, "price down": d_, "price unchanged": z})
+             for lg, nt, u, d_, z in zip(df["leg"], df["net"], df["price up"],
+                                         df["price down"], df["price unchanged"])]
+    df["dom"], df["share"], df["read"], df["sure"], df["lean"] = map(list, zip(*reads))
+    df["block"] = pd.to_datetime(df["end"]).dt.floor(f"{minutes}min")
+    df["hour"] = [session_hour(b) for b in df["block"]]
+    mv = np.nan
+    if isinstance(price, pd.DataFrame) and bucket in getattr(price, "columns", []):
+        mv = price[bucket].astype(float).diff().reindex(df["end"]).to_numpy()
+    df["move"] = mv
+    df = df[df["net"].abs() >= min_cr]
+    if side in ("Calls", "Puts"):
+        df = df[df["leg"] == side]
+    if by == "x":
+        df = df.dropna(subset=["x"]).sort_values(["x", "end"], ascending=[False, False])
+    else:
+        df = (df.assign(_a=df["net"].abs()).sort_values(["_a", "end"], ascending=[False, False])
+              .drop(columns="_a"))
+    df = df.reset_index(drop=True)
+    df["rank"] = range(1, len(df) + 1)
+    return df[_OPT_RANK_COLS]
+
+
+def option_rank_lines(rows: pd.DataFrame, running=None, split: dict | None = None) -> list:
+    """One line per ranked option block, newest first, blue rank first; the split by price
+    move (and, for the whole index, by bucket) in the hover box. Pure."""
+    from .index_fno import RANK_STYLE
+
+    def col(v, s):
+        return s if not v or pd.isna(v) else (f":green[{s}]" if v > 0 else f":red[{s}]")
+    out = []
+    for r in rows.sort_values(["end", "rank"], ascending=[False, True]).to_dict("records"):
+        word = "opened" if r["net"] > 0 else "closed"
+        leg1 = "call" if r["leg"] == "Calls" else "put"
+        xs = (f"{r['x']:.1f}× this session's typical {leg1} block" if pd.notna(r["x"]) else
+              "too early for a yardstick")
+        if r["sure"]:
+            verdict = (f'<span style="color:{_UP if r["lean"] > 0 else _DN};font-weight:700">'
+                       f"mostly {r['read']}</span> :gray[(fairly clear)]")
+        elif r["dom"] is None or r["read"].startswith(("mixed", "price unchanged")):
+            verdict = f":gray[{r['read']}]"
+        else:
+            verdict = f":gray[can't tell — {r['read']}]"
+        rows_tip = []
+        for m in OPT_MOVES:
+            v = r[m]
+            if abs(v) < 0.5:
+                continue
+            rd = (OPT_READ.get((r["leg"], v > 0, m)) if m != "price unchanged" else None)
+            c = _UP if m == "price up" else _DN if m == "price down" else "#9aa4b2"
+            rows_tip.append(
+                f'<span style="color:{c};font-weight:700">while price {_MOVE_WORD[m]}</span> '
+                f"₹{abs(v):,.0f} Cr {'opened' if v > 0 else 'closed'}"
+                + (f" · {rd[0]} ({'fairly clear' if rd[1] else 'can’t tell'})" if rd else ""))
+        sp = (split or {}).get((pd.Timestamp(r["end"]), r["leg"])) if split else None
+        if sp:
+            sgn = 1 if r["net"] > 0 else -1
+            best = max(sp, key=lambda kv: sgn * kv[1])
+            drove = best[0] if sgn * best[1] > 0 else None
+            rows_tip.append("<b>By bucket</b>")
+            rows_tip += [f"<b>{b}</b> · ₹{abs(v):,.0f} Cr {'opened' if v > 0 else 'closed' if v < 0 else ''}"
+                         + (" ← most of it" if b == drove else "") for b, v in sp]
+        rows_tip.append(f"{r['stocks']} stock positions moved. Notional at the share price "
+                        "(exposure, not premium paid); every strike and expiry; each stock "
+                        "judged on its own price move in the block.")
+        share = (f"{r['share']:.0%} while price {_MOVE_WORD[r['dom']]}" if r["dom"] else
+                 "by price move")
+        ln = (f'<span style="{RANK_STYLE}">{int(r["rank"])} →</span> '
+              f"**{pd.Timestamp(r['start']):%H:%M}–{pd.Timestamp(r['end']):%H:%M} · "
+              f"{r['leg']} ₹{abs(r['net']):,.0f} Cr net {word}** — {xs} · {verdict} · "
+              f'<span class="ifh" tabindex="0">{share}<span class="ift">'
+              + "<br>".join(rows_tip) + "</span></span>")
+        if pd.notna(r["move"]):
+            ln += f" · futures {col(r['move'], format(r['move'], '+.2f') + '%')} in the block"
+        if running is not None and pd.Timestamp(r["end"]) == pd.Timestamp(running):
+            ln += " · :gray[still running — judged on what it holds so far]"
+        out.append(ln)
+    return out
+
+
 def flow_rank_lines(rows: pd.DataFrame, running=None, split: dict | None = None) -> list:
     """One line per ranked block, NEWEST FIRST (the list style of the F&O page), each led by
     its blue rank 'N →'. running = the end of a block still being filled, else None.
@@ -4268,80 +4445,60 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
                    "session's typical block).")
     _call_put_chart(st, snap, labels, buckets, res["price"])
     _option_positioning_view(st, snap, labels, buckets, res["price"])
+    _option_rank(st, snap, res, bk, mins, buckets)
     with st.expander("Calls and puts block by block (detail behind the line above)"):
         _options_flow_chart(st, snap, res, bk, mins, labels, buckets)
 
 
-def _flow_rank(st, snap: dict, res: dict, bk: str, mins: int, quiet: bool,
-               buckets: dict | None = None) -> None:
-    """📊 every futures block of a bucket ranked, like the Index F&O page's box: any bucket
-    or the whole index (starts on the chart's bucket), top 5/10/20/50, by × or by rupees,
-    both / bullish / bearish, whole day / hour by hour / one hour. Folded on a day with
-    unusual blocks (the ⚡ list below says it), open on a quiet one, where it stands in for
-    that list."""
-    from .index_fno import TOP_N, TOP_SHOW, TIP_CSS, _pick, hour_label, session_hour, tip_line
-    code = snap["code"]
-    buckets = buckets or {bk: []}
-    all_lbl = f"All {sum(len(m) for m in buckets.values())}"
-    flow, price = res["flow"], res["price"]
-    if len(buckets) > 1:
-        flow, price = whole_index_flow(flow, price, buckets, snap.get("weights") or {}, all_lbl)
-    choices = [b for b in buckets
-               if not ranked_flow_blocks(flow, price, b, mins, "cr").empty]
-    if len(buckets) > 1 and not ranked_flow_blocks(flow, price, all_lbl, mins, "cr").empty:
-        choices.append(all_lbl)
-    if not choices:
-        return
+def _running_end(snap: dict, flow_end: pd.Series, mins: int):
+    """The block still being filled (live session only), else None."""
+    if flow_end is None or not len(flow_end):
+        return None
     now = _now()
-    last_end = pd.Timestamp(res["flow"]["end"].max())
-    running = (last_end if snap.get("live") and snap["day"] == now.date()
-               and now.time() <= dt.time(15, 31)
-               and now < last_end.floor(f"{mins}min") + pd.Timedelta(minutes=mins) else None)
-    with st.expander("📊 Rank every block today — any bucket or the whole index, top 5 / 10 / "
-                     "20 / 50, whole day or hour by hour", expanded=quiet):
-        # its own bucket pick, starting on the chart's (the key carries the chart's bucket,
-        # so changing the chart brings this back in step)
-        bk = _pick(st, st, "seg", f"im_top_bk_{code}_{bk}", "Bucket", choices,
-                   bk if bk in choices else choices[0],
-                   help=f"{all_lbl} = every stock's blocks added together, judged against the "
-                        "whole index's own earlier blocks, so it is NOT the three buckets' "
-                        "lists merged: a block can be ordinary for Top 10 and unusual for the "
-                        "index, or the reverse.") or bk
+    last_end = pd.Timestamp(flow_end.max())
+    return (last_end if snap.get("live") and snap["day"] == now.date()
+            and now.time() <= dt.time(15, 31)
+            and now < last_end.floor(f"{mins}min") + pd.Timedelta(minutes=mins) else None)
+
+
+def _rank_box(st, *, code: str, kp: str, title: str, choices: list, bk: str, bk_help: str,
+              quiet: bool, running, mins: int, by_opts: dict, by_help: str, side_opts: dict,
+              side_help: str, side_word: dict, unit: str, rank_fn, lines_fn,
+              note_fn) -> None:
+    """The ranked-blocks box shared by the futures and the options rankings: bucket pick
+    (starts on the chart's; its key carries that bucket, so changing the chart brings it
+    back in step), top 5/10/20/50, rank by, side, whole day / hour by hour / one hour.
+    rank_fn(bk, by, side) -> ranked frame (with 'hour', 'end'); lines_fn(rows, bk) -> lines;
+    note_fn(by, side, hsel) -> the caption after the shared opening."""
+    from .index_fno import TOP_N, TOP_SHOW, TIP_CSS, _pick, hour_label, session_hour, tip_line
+    with st.expander(title, expanded=quiet):
+        bk = _pick(st, st, "seg", f"{kp}_bk_{code}_{bk}", "Bucket", choices,
+                   bk if bk in choices else choices[0], help=bk_help) or bk
         c1, c2, c3, c4 = st.columns([2, 3, 2, 2])
-        n = _pick(st, c1, "seg", f"im_top_n_{code}", "Show top", list(TOP_N), TOP_SHOW) \
+        n = _pick(st, c1, "seg", f"{kp}_n_{code}", "Show top", list(TOP_N), TOP_SHOW) \
             or TOP_SHOW
-        by = _pick(st, c2, "seg", f"im_top_by_{code}", "Rank by", list(FLOW_RANK_BY), "x",
-                   format_func=FLOW_RANK_BY.get,
-                   help="× = the block's net rupees opened or closed against the median block "
-                        "before it today: the ⚡ list's measure, fair to a quiet afternoon. "
-                        "Rupees = the raw size: favours the busy open and the 15:00 squaring "
-                        "off.") or "x"
-        side = _pick(st, c3, "seg", f"im_top_side_{code}", "Side", list(FLOW_RANK_SIDE), "both",
-                     format_func=FLOW_RANK_SIDE.get,
-                     help="Bullish = more long build + short covering than short build + long "
-                          "unwind in the block; bearish the other way. Same yardstick, so the "
-                          "order does not change; 1 = that side's top.") or "both"
-        allr = ranked_flow_blocks(flow, price, bk, mins, by, side)
+        by = _pick(st, c2, "seg", f"{kp}_by_{code}", "Rank by", list(by_opts), "x",
+                   format_func=by_opts.get, help=by_help) or "x"
+        side = _pick(st, c3, "seg", f"{kp}_side_{code}", "Side", list(side_opts), "both",
+                     format_func=side_opts.get, help=side_help) or "both"
+        allr = rank_fn(bk, by, side)
         hours = sorted(set(allr["hour"]), reverse=True)
-        hsel = _pick(st, c4, "box", f"im_top_h_{code}", "Hours", ["day", "each"] + hours, "day",
+        hsel = _pick(st, c4, "box", f"{kp}_h_{code}", "Hours", ["day", "each"] + hours, "day",
                      format_func=lambda h: ("Whole day" if h == "day" else "Hour by hour"
                                             if h == "each" else hour_label(h)))
-        sw = {"both": "", "bull": "bullish ", "bear": "bearish "}[side]
-        what = (f"most unusual {mins} min {sw}blocks" if by == "x" else
-                f"biggest {mins} min {sw}blocks by rupees")
+        sw = side_word[side]
+        what = (f"most unusual {mins} min {sw}{unit}" if by == "x" else
+                f"biggest {mins} min {sw}{unit} by rupees")
         if allr.empty:
-            st.markdown(f"**📊 No {mins} min {sw}block ranked yet in {bk}**")
+            st.markdown(f"**📊 No {mins} min {sw}{unit} ranked yet in {bk}**")
             st.caption(("× needs "
                         f"{FLOW_SHARP_MIN} earlier blocks first — pick 'most rupees', or wait. "
                         if by == "x" else "") + "Or pick another side.")
             return
         st.markdown(TIP_CSS, unsafe_allow_html=True)
 
-        split = (bucket_split(res["flow"], [b for b in buckets if b != all_lbl])
-                 if bk == all_lbl else None)
-
         def show(rows: pd.DataFrame) -> None:
-            for ln in flow_rank_lines(rows, running, split):
+            for ln in lines_fn(rows, bk):
                 tip_line(st, ln)
 
         if hsel == "each":
@@ -4362,29 +4519,138 @@ def _flow_rank(st, snap: dict, res: dict, bk: str, mins: int, quiet: bool,
             if len(pool) > len(rows):
                 st.caption(f":gray[{len(pool) - len(rows)} more ranked below these — pick a "
                            "bigger top.]")
+        st.caption(
+            "Newest first; the number before → is the rank, 1 = the top of the "
+            f"{'whole day' if hsel == 'day' else 'hour'} (ties go to the newer block)"
+            + (f", among {side_opts[side]} only" if side != "both" else "") + ". "
+            + note_fn(by, side, hsel) + " The time span runs from the reading before the "
+            "block to its last reading; a block after a logging hole is left out, as in the "
+            "chart; the day's first reading is the baseline, so overnight positioning is "
+            f"never a block. Blocks under ₹{FLOW_TOP_MIN_CR:.0f} Cr are not listed. "
+            "'Futures' = the bucket's weighted futures move in the same block. Never a "
+            "forecast: on this app's tests, positioning followed the price rather than "
+            "led it.")
+
+
+def _flow_rank(st, snap: dict, res: dict, bk: str, mins: int, quiet: bool,
+               buckets: dict | None = None) -> None:
+    """📊 every futures block of a bucket or the whole index ranked, like the Index F&O
+    page's box. Folded on a day with unusual blocks (the ⚡ list below says it), open on a
+    quiet one, where it stands in for that list."""
+    buckets = buckets or {bk: []}
+    all_lbl = f"All {sum(len(m) for m in buckets.values())}"
+    flow, price = res["flow"], res["price"]
+    if len(buckets) > 1:
+        flow, price = whole_index_flow(flow, price, buckets, snap.get("weights") or {}, all_lbl)
+    cand = list(buckets) + ([all_lbl] if len(buckets) > 1 else [])
+    choices = [b for b in cand if not ranked_flow_blocks(flow, price, b, mins, "cr").empty]
+    if not choices:
+        return
+    running = _running_end(snap, res["flow"]["end"], mins)
+    split = bucket_split(res["flow"], list(buckets)) if len(buckets) > 1 else None
+
+    def note(by, side, hsel):
         rule = (f"× ranks each block's net rupees against the median block BEFORE it today "
                 f"(from the {FLOW_SHARP_MIN + 1}th block on: earlier ones have no yardstick "
                 f"and are not ranked by ×); {FLOW_SHARP_X:.0f}× or more = the ⚡ list."
                 if by == "x" else
                 "Ranked by the raw rupees opened or closed; the × after it is still the ⚡ "
                 "measure. Busy times — the open, the 15:00 squaring off — fill this list.")
-        st.caption(
-            "Newest first; the number before → is the rank, 1 = the top of the "
-            f"{'whole day' if hsel == 'day' else 'hour'} (ties go to the newer block)"
-            + (f", among {FLOW_RANK_SIDE[side]} blocks only" if side != "both" else "") + ". "
-            + rule + " The time span runs from the reading before the block to its last "
-            "reading; a block after a logging hole is left out, as in the chart; the day's "
-            "first reading is the baseline, so overnight positioning is never a block. "
-            f"Blocks under ₹{FLOW_TOP_MIN_CR:.0f} Cr are not listed. Two different sums: 'net "
-            "opened / closed' = new positions minus closed ones (how much, either way); "
-            "'bullish vs bearish' = long build + short covering against short build + long "
-            "unwind (which way), with the four parts in brackets, biggest first. A block whose "
-            f"gap is under {FLOW_TWO_SIDED:.0%} of the two added together reads 'two-sided' — "
-            "buyers and sellers both busy. Each part comes from each stock's OI change against "
-            "its OWN futures price move in the block (long build = OI up, price up …) — an "
-            "inference, not who traded. 'Futures' = the "
-            "bucket's weighted futures move in the same block. Never a forecast: on this "
-            "app's tests, positioning followed the price rather than led it.")
+        return (rule + " Two different sums: 'net opened / closed' = new positions minus "
+                "closed ones (how much, either way); 'bullish vs bearish' = long build + "
+                "short covering against short build + long unwind (which way), its four "
+                "parts in the hover box. A block whose gap is under "
+                f"{FLOW_TWO_SIDED:.0%} of the two added together reads 'two-sided' — buyers "
+                "and sellers both busy. Each part comes from each stock's OI change against "
+                "its OWN futures price move in the block (long build = OI up, price up …) — "
+                "an inference, not who traded.")
+
+    _rank_box(
+        st, code=snap["code"], kp="im_top",
+        title=("📊 Rank every block today — any bucket or the whole index, top 5 / 10 / 20 / "
+               "50, whole day or hour by hour"),
+        choices=choices, bk=bk, quiet=quiet, running=running, mins=mins,
+        bk_help=(f"{all_lbl} = every stock's blocks added together, judged against the whole "
+                 "index's own earlier blocks, so it is NOT the three buckets' lists merged: a "
+                 "block can be ordinary for Top 10 and unusual for the index, or the "
+                 "reverse."),
+        by_opts=FLOW_RANK_BY,
+        by_help=("× = the block's net rupees opened or closed against the median block "
+                 "before it today: the ⚡ list's measure, fair to a quiet afternoon. Rupees = "
+                 "the raw size: favours the busy open and the 15:00 squaring off."),
+        side_opts=FLOW_RANK_SIDE,
+        side_help=("Bullish = more long build + short covering than short build + long "
+                   "unwind in the block; bearish the other way. Same yardstick, so the order "
+                   "does not change; 1 = that side's top."),
+        side_word={"both": "", "bull": "bullish ", "bear": "bearish "}, unit="blocks",
+        rank_fn=lambda b, by, side: ranked_flow_blocks(flow, price, b, mins, by, side),
+        lines_fn=lambda rows, b: flow_rank_lines(rows, running,
+                                                 split if b == all_lbl else None),
+        note_fn=note)
+
+
+def _option_rank(st, snap: dict, res: dict, bk: str, mins: int,
+                 buckets: dict | None = None) -> None:
+    """📊 the options twin: every calls block and every puts block of a bucket or the whole
+    index ranked. Off on the monthly expiry day and before the options log began."""
+    if snap.get("is_expiry"):
+        return                                   # the views around it already say why
+    opts = res.get("options")
+    if opts is None or opts.empty:
+        if snap["day"] < OPT_READ_FROM:
+            st.caption("📊 Option block ranking: this session's log has no option open "
+                       "interest per stock (it starts 3 Nov 2026).")
+        return
+    buckets = buckets or {bk: []}
+    all_lbl = f"All {sum(len(m) for m in buckets.values())}"
+    price = res["price"]
+    if len(buckets) > 1:
+        _, price = whole_index_flow(res["flow"], price, buckets, snap.get("weights") or {},
+                                    all_lbl)
+        opts = whole_index_options(opts, buckets, all_lbl)
+    cand = list(buckets) + ([all_lbl] if len(buckets) > 1 else [])
+    choices = [b for b in cand if not ranked_option_blocks(opts, price, b, mins, "cr").empty]
+    if not choices:
+        return
+    running = _running_end(snap, res["options"]["end"], mins)
+    split = option_bucket_split(res["options"], list(buckets)) if len(buckets) > 1 else None
+    quiet = not any(r["bucket"] == bk for r in res.get("osharp") or [])
+
+    def note(by, side, hsel):
+        rule = (f"× ranks each block against the median block of the SAME leg before it "
+                f"today (calls against calls, puts against puts; from the "
+                f"{FLOW_SHARP_MIN + 1}th block on); {OPT_SHARP_X:.0f}× or more = the "
+                "'Unusual option blocks' list." if by == "x" else
+                "Ranked by the raw rupees opened or closed; the × after it is still that "
+                "leg's own measure.")
+        return (rule + " Rupees = option contracts × lot × SHARE price — exposure, not "
+                "premium paid; every strike and expiry, so a deep out-of-the-money contract "
+                "counts like an at-the-money one. The reading comes from the price move that "
+                f"carried {OPT_MOSTLY:.0%}+ of the block's rupees (hover for the split): only "
+                "puts opened while price rose (put writing — a floor) and calls opened while "
+                "price fell (call writing — a ceiling) are fairly clear; the rest need the "
+                "option's own premium, which this log does not keep per strike. Near the "
+                "monthly expiry, expiring contracts closing fill the 'closed' side. For the "
+                "index's own options (strikes, IV), see the Index F&O page.")
+
+    _rank_box(
+        st, code=snap["code"], kp="im_otop",
+        title=("📊 Rank every option block today — calls and puts, any bucket or the whole "
+               "index, top 5 / 10 / 20 / 50"),
+        choices=choices, bk=bk, quiet=quiet, running=running, mins=mins,
+        bk_help=(f"{all_lbl} = every stock's options added together, judged on the whole "
+                 "index's own earlier blocks; the hover box says which bucket gave most."),
+        by_opts=FLOW_RANK_BY,
+        by_help=("× = the block's net calls (or puts) opened or closed against the median "
+                 "block of that leg before it today. Rupees = the raw size."),
+        side_opts=OPT_RANK_SIDE,
+        side_help=("Calls or puts alone. Each leg has its own yardstick, so its order is the "
+                   "same as in 'both'; 1 = that leg's top."),
+        side_word={"both": "", "Calls": "call ", "Puts": "put "}, unit="option blocks",
+        rank_fn=lambda b, by, side: ranked_option_blocks(opts, price, b, mins, by, side),
+        lines_fn=lambda rows, b: option_rank_lines(rows, running,
+                                                   split if b == all_lbl else None),
+        note_fn=note)
 
 
 def _option_positioning_view(st, snap: dict, labels: list, buckets: dict,
