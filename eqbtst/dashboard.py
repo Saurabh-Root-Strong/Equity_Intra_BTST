@@ -19,7 +19,7 @@ import pandas as pd
 import streamlit as st
 
 from eqbtst import (arb, config, data, fno, index_fno, index_mgmt, ledger, live, mtf, paper, paper_hz,
-                    scalp, screen, sector_structure, sector_tilt)
+                    scalp, screen, sector_leaders, sector_structure, sector_tilt)
 
 st.set_page_config(page_title="Equity BTST Board", layout="wide", page_icon="📊")
 
@@ -262,6 +262,7 @@ if last is None:
         fno.clear_cache()
         arb.clear_cache()
         scalp.clear_cache()
+        sector_leaders.clear_cache()
         st.rerun()
     st.stop()
     # st.stop() only raises inside a real script-run context. Imported (tests, tooling) it is
@@ -277,6 +278,7 @@ if last is None:
 # Data cost of a second tab: the Fyers reads sit behind st.cache_data / live's own memos, which
 # every session on this server shares, and Index Management makes no Fyers calls at all.
 LANES = {"btst": "BTST (overnight)", "intraday": "Intraday", "replay": "🎬 Replay (practice)",
+         "sectors": "🏭 Sector Leaders (5–10d)",
          "arbitrage": "🧮 Arbitrage", "paper": "📝 Paper trade (R)",
          "index": "🏛️ Index Management", "indexfno": "📊 Index F&O Management"}
 _LANE_OF = {v: k for k, v in LANES.items()}
@@ -306,7 +308,7 @@ st.sidebar.markdown(
     + " · ".join(f"<a href='?lane={k}' target='_blank' rel='noopener'>{lbl}</a>"
                  for k, lbl in (("intraday", "Intraday"), ("index", "Index Mgmt"),
                                 ("indexfno", "Index F&O"),
-                                ("btst", "BTST"), ("replay", "Replay"),
+                                ("btst", "BTST"), ("sectors", "Sectors"), ("replay", "Replay"),
                                 ("arbitrage", "Arbitrage"), ("paper", "Paper")))
     + "</div>", unsafe_allow_html=True)
 # Index Management capture starts with the board, not with the page: in market hours it logs
@@ -338,6 +340,7 @@ if st.sidebar.button("↻ refresh"):
         pass
     live.clear_universe_cache()      # also drop the EOD universe cache (picks up a new sync)
     sector_tilt.clear_cache()        # lru_cache is invisible to st.cache_data.clear()
+    sector_leaders.clear_cache()
     fno.clear_cache()
     arb.clear_cache()
     scalp.clear_cache()
@@ -1934,6 +1937,13 @@ if tf == "📊 Index F&O Management":
     # NSE's index option chain, 17 strikes around the money. Same reasons as Index Management
     # for sitting above the token gate: NSE website feed, zero Fyers calls.
     index_fno.render_page(st)
+    st.stop()
+    raise SystemExit  # st.stop() is a no-op outside a script-run context (tests, tooling)
+
+if tf == "🏭 Sector Leaders (5–10d)":
+    # EOD archive only, above the token gate like Arbitrage: a 5-10 session read needs no live
+    # quote, so it spends no Fyers calls and works with a dead broker session.
+    sector_leaders.render_page(date, st)
     st.stop()
     raise SystemExit  # st.stop() is a no-op outside a script-run context (tests, tooling)
 
