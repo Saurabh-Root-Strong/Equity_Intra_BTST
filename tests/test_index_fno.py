@@ -1869,6 +1869,145 @@ def _draw_fut(rows, st=None):
     return st
 
 
+def test_fut_candles_open_on_the_last_close_and_wick_from_the_readings():
+    rows = [_r("09:16", 25_010, 100_100), _r("09:20", 25_040, 100_900),
+            _r("09:29", 25_020, 100_200),                       # block 1: up to 25,040
+            _r("09:31", 25_000, 100_300), _r("09:36", 24_980, 99_000),
+            _r("09:44", 25_060, 103_200),                       # block 2: dips then rallies
+            _r("09:46", 25_060, 103_210), _r("09:59", 25_060, 103_220)]   # block 3: flat
+    c = f.fut_candles(_path(rows), 15)
+    assert c["cand"].all()
+    # day's first block opens at its own first reading, not yesterday's close
+    assert c["c_open"].iloc[0] == 25_010 and c["c_hi"].iloc[0] == 25_040
+    # later blocks open on the previous close: body = the block's price move
+    assert c["c_open"].iloc[1] == 25_020 and c["c_lo"].iloc[1] == 24_980
+    assert c["c_hi"].iloc[1] == 25_060 and list(c["dir"]) == ["up", "up", "flat"]
+    assert list(c["pc"][:2]) == [f.FUT_UP, f.FUT_UP] and c["pc"].iloc[2] == f.FUT_FLAT
+    # a flat body still gets a visible thickness
+    assert c["b_hi"].iloc[2] > c["b_lo"].iloc[2]
+    # OI candle: previous level -> this level, wick from the swing inside (99,000 = -1,000)
+    assert c["o_lo"].iloc[1] == pytest.approx(-1_000) and c["o_hi"].iloc[1] == \
+        pytest.approx(3_200)
+    assert (c["xa"] < c["t"]).all() and (c["xb"] > c["t"]).all()
+    # the running block is marked forming
+    run = f.fut_candles(_path(rows), 15, c["block"].iloc[-1])
+    assert list(run["forming"]) == [False, False, True]
+
+
+def test_fut_candles_skip_a_hole_and_reopen_after_it(fut_env):
+    rows = _day("11:30", skip=[("10:01", "10:44")])
+    c = f.fut_candles(_path(rows), 15)
+    hole = c[c["kind"] == f.FUT_HOLE_KIND]
+    assert len(hole) == 1 and hole["c_open"].isna().all() and not hole["cand"].any()
+    nxt = c.loc[hole.index[0] + 1]
+    assert nxt["c_open"] == pytest.approx(nxt["px_first"])      # opens where the log resumed
+    st = _draw_fut(rows)
+    f._fut_chart(st, "NIFTY", rows, 15, None, FD, "Candles")
+    assert any("Candles: one per 15 min block" in x for x in st.text)
+    marks = json.dumps(st.specs[-2:])
+    assert '"bar"' in marks and "c_hi" in marks and "o_hi" in marks
+    # line mode is unchanged: no candle fields in its specs
+    assert "c_hi" not in json.dumps(st.specs[:2])
+
+
+def test_strike_candles_wick_from_both_sided_readings_in_each_block():
+    t = lambda hm: pd.Timestamp(f"2026-12-04 {hm}")                 # noqa: E731
+    df = pd.DataFrame([
+        dict(t=t("09:16"), K=100.0, side="CE", doi=10.0), dict(t=t("09:16"), K=100.0, side="PE", doi=0.0),
+        dict(t=t("09:20"), K=100.0, side="CE", doi=50.0), dict(t=t("09:20"), K=100.0, side="PE", doi=0.0),
+        dict(t=t("09:25"), K=100.0, side="CE", doi=999.0),            # one side only: not net
+        dict(t=t("09:29"), K=100.0, side="CE", doi=20.0), dict(t=t("09:29"), K=100.0, side="PE", doi=0.0),
+        dict(t=t("09:33"), K=100.0, side="CE", doi=20.0), dict(t=t("09:33"), K=100.0, side="PE", doi=60.0),
+        dict(t=t("09:44"), K=100.0, side="CE", doi=20.0), dict(t=t("09:44"), K=100.0, side="PE", doi=30.0)])
+    nd = pd.DataFrame(dict(K=[100.0, 100.0], block=[t("09:15"), t("09:30")], level=[20.0, -10.0]))
+    w = f.strike_net_wicks(df, nd).set_index("block")
+    assert w.loc[t("09:15"), "n_hi"] == 50 and w.loc[t("09:15"), "n_lo"] == 10
+    assert w.loc[t("09:30"), "n_lo"] == -40 and w.loc[t("09:30"), "n_hi"] == -10
+    nd["t"], nd["y0"] = nd["block"], [0.0, 20.0]
+    nd["effect"] = ["helps the index UP", "pushes the index DOWN"]
+    c = f._driver_candles(nd, w.reset_index(), 15, t("09:30"))
+    # wicks never inside the body: open 0 / 20 count too
+    assert list(c["w_lo"]) == [0.0, -40.0] and list(c["w_hi"]) == [50.0, 20.0]
+    assert list(c["forming"]) == [False, True] and c["cand"].all()
+    assert f.strike_net_wicks(df.iloc[:0], nd).empty
+
+
+def _is_catch(ly) -> bool:
+    """The crosshair's invisible hover layer (Altair hoists its params to the top level)."""
+    m = ly.get("mark")
+    return isinstance(m, dict) and m.get("type") == "point" and m.get("opacity") == 0
+
+
+def _drv_states():
+    t = lambda hm: pd.Timestamp(f"2026-12-04 {hm}")                 # noqa: E731
+    rows = []
+    for b, (dc, dp) in zip(("09:15", "09:30", "09:45"), ((500, -200), (-300, 900), (100, 50))):
+        rows.append(dict(block=t(b), t=t(b), K=100.0, side="CE", oi=5_000.0, d_oi=float(dc),
+                         d_px=-4.1, d_iv=np.nan, vol=10_322.0, fresh=-0.096,
+                         state="Long unwinding", lean=-1,
+                         proof="can't tell: IV moved under 0.25"))
+        if b != "09:45":                                       # puts missing in the last block
+            rows.append(dict(block=t(b), t=t(b), K=100.0, side="PE", oi=8_000.0,
+                             d_oi=float(dp), d_px=2.5, d_iv=0.4, vol=7_000.0, fresh=0.12,
+                             state="Short build-up", lean=1, proof=""))
+    return pd.DataFrame(rows)
+
+
+def test_driver_details_carry_both_grid_cells_and_leave_a_missing_side_blank():
+    s = _drv_states()
+    c = f.driver_details(f.net_driver(s), s).sort_values("block").reset_index(drop=True)
+    assert list(c["c_vol"]) == [10_322.0] * 3 and c["c_dpx"].iloc[0] == pytest.approx(-4.1)
+    assert c["c_why"].iloc[0].startswith("can't tell") and c["c_fresh"].iloc[1] == \
+        pytest.approx(-0.096)
+    assert c["p_div"].iloc[0] == pytest.approx(0.4) and c["p_oi"].iloc[1] == 8_000
+    # no put reading in the last block: blank, not zero
+    assert np.isnan(c["p_vol"].iloc[2]) and c["p_why"].iloc[2] == "—"
+    # an empty proof reads '—', and no states at all still gives the columns
+    assert c["p_why"].iloc[0] == "—"
+    e = f.driver_details(f.net_driver(s), None)
+    assert e["c_vol"].isna().all() and (e["c_why"] == "—").all()
+
+
+@pytest.mark.parametrize("style", ["Candles", "Line"])
+def test_strike_panel_hover_shows_the_full_details_over_the_candles(monkeypatch, style):
+    # the crosshair's voronoi sits on top of every candle: it must carry the tooltip itself,
+    # or hovering a candle shows nothing (7 Dec 2026)
+    monkeypatch.setattr(f, "_pick", lambda *a, **k: style)
+    s = _drv_states()
+    st = _Stub()
+    f._driver_panels(st, f.net_driver(s), [100.0], 100.0, 15, [], "15 min", set(), None,
+                     "", {}, None, s)
+    spec = st.specs[-1]
+    layers = spec["spec"]["layer"]
+    catch = [ly for ly in layers if _is_catch(ly)]
+    assert len(catch) == 1
+    titles = [x.get("title") for x in catch[0]["encoding"]["tooltip"]]
+    for want in ("block", "CALLS · premium reading", "CALLS · who?",
+                 "CALLS · premium change ₹", "CALLS · IV pressure (pts)", "CALLS · volume",
+                 "CALLS · fresh (OI change ÷ volume)", "PUTS · OI change (contracts)",
+                 "PUTS · who?"):
+        assert want in titles
+    assert ("candle high (highest reading)" in titles) == (style == "Candles")
+    # nearest by TIME only: by x and y, a tall candle's open end picked the previous block
+    sel = [p for p in spec["spec"].get("params", []) + spec.get("params", [])
+           if p.get("select", {}).get("nearest")]
+    assert sel and all(p["select"]["encodings"] == ["x"] for p in sel)
+    rows = spec["datasets"][spec["data"]["name"]] if "datasets" in spec else spec["data"]["values"]
+    assert all("c_vol" in r and "p_why" in r for r in rows)
+
+
+def test_fut_hover_carries_the_tooltip_over_the_candles(fut_env):
+    rows = _day("11:30")
+    st = _Stub()
+    f._fut_chart(st, "NIFTY", rows, 15, None, FD, "Candles")
+    for spec in st.specs[-2:]:
+        layers = spec.get("layer") or spec["vconcat"][0]["layer"]
+        catch = [ly for ly in layers if _is_catch(ly)]
+        assert catch and catch[0]["encoding"].get("tooltip")
+    oi = json.dumps(st.specs[-2])
+    assert "OI high (highest reading)" in oi
+
+
 def test_fut_path_sums_to_the_day_and_labels_the_big_blocks():
     rows = [_r("09:16", 25_010, 100_100), _r("09:29", 25_010, 100_200),
             _r("09:31", 25_020, 100_300), _r("09:44", 25_060, 103_200),
@@ -3102,16 +3241,20 @@ def test_flagged_day_offers_the_ranking(monkeypatch):
     s, out = _box()
     al = f._alerts(s, "NIFTY", stt, 15, 25_600.0, {k: "Best" for k in ks}, lat, df=df)
     body = "\n".join(out)
-    assert not al.empty and "Unusual blocks today" in body
+    # no separate ⚡ list: it repeated the ranking's lines (user, 5 Dec 2026)
+    assert not al.empty and "Unusual blocks today" not in body
     assert "[expander] 📊 Rank every block today" in body and _ranked(body)
-    # the page's order: 📊 first, then ⚡ without a second 📊 (user, 4 Dec 2026)
+    assert f"⚡ {len(al)} unusual today" in body
+    # the flagged block is marked ⚡ in the ranking, and only it
+    marked = [x for x in out if _ranked(x) and "⚡ <span" in x]
+    assert len(marked) == len(al) and all("10:30–10:45" in x for x in marked)
+    # the page's order: 📊, then the ⚡ call draws nothing more
     s, out = _box()
     bm = {k: "Best" for k in ks}
     f._rank_expander(s, "NIFTY", stt, 15, 25_600.0, bm, lat, None, df)
+    n = len(out)
     f._alerts(s, "NIFTY", stt, 15, 25_600.0, bm, lat, df=df, rank=False)
-    body = "\n".join(out)
-    assert body.count("📊 Rank every block today") == 1
-    assert body.index("📊 Rank every block") < body.index("Unusual blocks today")
+    assert len(out) == n and "\n".join(out).count("📊 Rank every block today") == 1
     # a quiet day: no folded ranking (the ⚡ spot shows it open)
     _, q, _ = _day_states(8, 15)
     s, out = _box()
@@ -3232,3 +3375,41 @@ def test_grid_fades_what_cannot_be_told():
     assert all(x.startswith("can't tell") for x in d.loc[~d["sure"], "proof"])
     assert f.add_proof(s, df, 5, False, "IV")["sure"].all()
     assert "sure" not in s
+
+
+def test_chart_style_switch_works(tmpdir_fno, monkeypatch):
+    """Candles / Line really switches what is drawn (user, 6 Dec 2026: the switch showed
+    'Line' over candles)."""
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 6, 9, 50))
+    monkeypatch.setattr(f, "ensure_poller", lambda: None)
+    monkeypatch.setattr(f, "_claim", lambda: False)
+    monkeypatch.setattr(f, "_lot", lambda *a: (65, "test"))
+    monkeypatch.setattr(f, "sessions_left", lambda d, e: 1)
+    rows = _session(30)
+    for r in rows:
+        f.im._append(f._path("chain", "NIFTY", DAY), r)
+    fut = {"t": "2026-11-06T09:49:00", "s": 25100.0,
+           "F": {"2026-11-23": [25150.0, 24900.0, 2e5, 5e3, 1e5]}}
+    f.im._append(f._path("fut", "NIFTY", DAY), fut)
+    f.im._write_json(tmpdir_fno / "latest_NIFTY.json", {
+        "expiries": ["2026-11-09", "2026-11-17", "2026-11-23"],
+        "chain": {"2026-11-09": rows[-1]}, "fut": fut})
+    calls = []
+    real = f._driver_candles
+    monkeypatch.setattr(f, "_driver_candles", lambda *a, **k: calls.append(1) or real(*a, **k))
+
+    def app():
+        import streamlit as st
+        from eqbtst import index_fno
+        index_fno.render_page(st)
+
+    at = AppTest.from_function(app, default_timeout=60).run()
+    assert calls and not at.exception
+    calls.clear()
+    at.button_group(key="if_drv_style").set_value("Line").run()
+    assert not calls and not at.exception
+    assert not [b for b in at.button if b.key and "zoom" in b.key]      # removed, 7 Dec 2026
+    assert not at.exception and not [e for e in at.error]
+    assert not [c for c in at.caption if "not shown" in c.value]
+

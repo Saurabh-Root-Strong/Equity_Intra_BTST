@@ -3864,7 +3864,8 @@ def fut_blocks(rows: list, minutes: int = 15, day: dt.date | None = None) -> pd.
     state, d_oi_in, d_px_in, vol and d_prem are only what was SEEN inside the block (first to
     last reading); with a single reading the state is Unclear."""
     cols = ["block", "t", "expiry", "px", "d_px", "oi", "d_oi", "vol", "prem", "d_prem",
-            "state", "lean", "near", "hole", "d_oi_in", "d_px_in", "t_in", "n_in"]
+            "state", "lean", "near", "hole", "d_oi_in", "d_px_in", "t_in", "n_in",
+            "px_hi", "px_lo", "px_first", "oi_hi", "oi_lo"]
     recs = []
     for r in fut_clean(rows, day):
         for e, (ltp, prev, oi, doi, vol) in r["F"].items():
@@ -3891,6 +3892,10 @@ def fut_blocks(rows: list, minutes: int = 15, day: dt.date | None = None) -> pd.
         gb = g.groupby("block")
         head, last = gb.head(1).set_index("block"), gb.tail(1).set_index("block")
         n_in = gb.size()
+        # the block's highest / lowest READING (1-2 min snapshots, not exchange ticks): the
+        # candle view's wicks
+        px_hi, px_lo, oi_hi, oi_lo = (gb["ltp"].max(), gb["ltp"].min(), gb["oi"].max(),
+                                      gb["oi"].min())
         bvol = gb["vol"].max() - gb["vol"].min()
         # first block's volume = the whole cumulative count at its last reading
         if last.index[0] <= open_b:
@@ -3917,7 +3922,8 @@ def fut_blocks(rows: list, minutes: int = 15, day: dt.date | None = None) -> pd.
                 stt = fut_block_state(px_in, oi_in, last["ltp"][b], last["oi"][b])
             out.append((b, last["t"][b], e, last["ltp"][b], d_px[b], last["oi"][b], d_oi[b],
                         bvol.get(b, np.nan), last["prem"][b], pr, stt, FUT_STATE_LEAN[stt],
-                        e == near, bool(hole), oi_in, px_in, head["t"][b], int(n_in[b])))
+                        e == near, bool(hole), oi_in, px_in, head["t"][b], int(n_in[b]),
+                        px_hi[b], px_lo[b], head["ltp"][b], oi_hi[b], oi_lo[b]))
             prev_b = b
     fb = pd.DataFrame(out, columns=cols)
     if near == day.isoformat():
@@ -4311,34 +4317,8 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
             with st.container(border=True):
                 _top_box(st, code, stt_all, mins, center, bmap, latest, df, note)
         return al
-    last_block = stt_all["block"].max()
-    expiry_day = str(latest.get("e", ""))[:10] == str(latest.get("t", ""))[:10]
-    now = _view_now(st)
-    live = (str(latest.get("t", ""))[:10] == now.date().isoformat()
-            and SESSION_OPEN <= now.time() <= dt.time(15, 31))
-    running = last_block if live and now < last_block + pd.Timedelta(minutes=mins) else None
-    srt = al.sort_values(["block", "ratio"], ascending=[False, False]).reset_index(drop=True)
-    lines = [ln + (f" · :gray[{bmap[k]}]" if k in bmap else "")
-             for ln, k in zip(alert_lines(srt, center, running, expiry_day, mins, df, True),
-                              srt["K"])]
-    with st.container(border=True):
-        st.markdown(f"**⚡ Unusual blocks today — all {len(bmap)} strikes, {span} blocks** "
-                    f"({len(al)})")
-        st.markdown(TIP_CSS, unsafe_allow_html=True)
-        for ln in lines[:ALERT_SHOW]:
-            tip_line(st, ln)
-        if len(lines) > ALERT_SHOW:
-            with st.expander(f"{len(lines) - ALERT_SHOW} more"):
-                for ln in lines[ALERT_SHOW:]:
-                    tip_line(st, ln)
-        st.caption(
-            f"A block is unusual when one strike-side's OI change is ≥ {ALERT_X:.0f}× the day's "
-            f"big blocks so far (the {ALERT_Q:.0%} point of |OI change| over every strike, side "
-            f"and block before it) and ≥ {ALERT_MIN_SHARE:.0%} of that side's OI on the ladder. "
-            "The first block (overnight "
-            "change) is never judged; a block after a hole in the log is skipped. Live OI is "
-            "provisional: 'half taken back next block' marks a print that reversed. Size is "
-            "not direction — Tradebot's archive found an OI surge precedes SMALLER moves. " + WHO_NOTE)
+    # a flagged day: no separate ⚡ list — it repeated lines the 📊 ranking already shows
+    # (user, 5 Dec 2026); the ranking marks them ⚡ and carries the rule
     if rank:
         _rank_expander(st, code, stt_all, mins, center, bmap, latest, al, df)
     # pop-ups come from the 🔔 strip (index_alerts: every alert kind, one record shared with
@@ -4348,15 +4328,25 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
 
 def _rank_expander(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
                    latest: dict, al: pd.DataFrame | None, df: pd.DataFrame | None) -> None:
-    """📊 the ranking, folded, on a FLAGGED day only (a quiet day shows it open inside the ⚡
-    spot instead) and only when there is a 100+ contract block to rank."""
+    """📊 the ranking, open, on a FLAGGED day only (a quiet day shows it inside the ⚡ spot
+    instead) and only when there is a 100+ contract block to rank. The flagged blocks are
+    marked ⚡ in it: the page has no second ⚡ list (user, 5 Dec 2026)."""
     if al is None:
         al = unusual_blocks(stt_all, mins)
     if al.empty or ranked_blocks(stt_all, mins, "oi").empty:
         return
-    with st.expander("📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour "
-                     "by hour", expanded=False):
-        _top_box(st, code, stt_all, mins, center, bmap, latest, df)
+    flagged = {(float(k), s, pd.Timestamp(b)) for k, s, b in zip(al["K"], al["side"], al["block"])}
+    with st.expander(f"📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour "
+                     f"by hour · ⚡ {len(al)} unusual today", expanded=True):
+        _top_box(st, code, stt_all, mins, center, bmap, latest, df, flagged=flagged)
+        st.caption(
+            f"⚡ = unusual: one strike-side's OI change ≥ {ALERT_X:.0f}× the day's big blocks so "
+            f"far (the {ALERT_Q:.0%} point of |OI change| over every strike, side and block "
+            f"before it) and ≥ {ALERT_MIN_SHARE:.0%} of that side's OI on the ladder; the same "
+            "rule sends the 🔔 alerts. A ⚡ block outside the top you picked is not shown: pick a "
+            "bigger top. Live OI is provisional: 'half taken back next block' marks a print "
+            "that reversed. Size is not direction — Tradebot's archive found an OI surge "
+            "precedes SMALLER moves.")
 
 
 def _running_block(st, stt_all: pd.DataFrame, latest: dict, mins: int):
@@ -4379,7 +4369,8 @@ def _pick(st, where, kind: str, key: str, label: str, opts: list, default, **kw)
 
 
 def _top_box(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
-             latest: dict, df: pd.DataFrame | None, quiet_note: str | None = None) -> None:
+             latest: dict, df: pd.DataFrame | None, quiet_note: str | None = None,
+             flagged: set | None = None) -> None:
     """The day's blocks ranked (user, 2 Dec 2026): top 5/10/20/50, by × or by contracts,
     for the whole day, hour by hour, or one hour; both sides, calls or puts (default both).
     Calls and puts in a block share one yardstick, so a side keeps its order. quiet_note = nothing was flagged today
@@ -4421,8 +4412,9 @@ def _top_box(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict
         rows = (rows.assign(rank=range(1, len(rows) + 1))
                 .sort_values(["block", "rank"], ascending=[False, True]))
         lines = alert_lines(rows, center, running, expiry_day, mins, df, True, ranked=True)
-        for ln, k in zip(lines, rows["K"]):
-            tip_line(st, ln + (f" · :gray[{bmap[k]}]" if k in bmap else ""))
+        for ln, k, sd, b in zip(lines, rows["K"], rows["side"], rows["block"]):
+            mark = "⚡ " if flagged and (float(k), sd, pd.Timestamp(b)) in flagged else ""
+            tip_line(st, mark + ln + (f" · :gray[{bmap[k]}]" if k in bmap else ""))
 
     head = "⚡ No unusual block yet today — " if quiet_note else ""
     if hsel == "day":
@@ -5114,7 +5106,11 @@ def fut_track(code: str, before: dt.date, n: int = 20) -> dict:
     return out
 
 
-FUT_Y_W = 52              # both panels' y-axis width, so their clocks line up
+FUT_Y_W = 62              # both panels' y-axis width, so their clocks line up
+FUT_AX_FONT = 12          # axis labels: 10 was hard to read on a laptop (user, 6 Dec 2026)
+FUT_AX_COLOR = "#d7dbe2"
+FUT_GRID = 0.2            # grid opacity: price levels readable across the panel
+FUT_OI_H, FUT_OI_H_C = 210, 300   # OI panel height: line / candles
 FUT_PX_H = 150            # price panel height (70 squashed a 1.5% day into a flat line)
 
 
@@ -5136,8 +5132,9 @@ def _fut_price_panel(g: pd.DataFrame, xs, x_axis, prev_px, tip):
     if show_prev:
         d_lo, d_hi = min(d_lo, prev_px - rng * 0.05), max(d_hi, prev_px + rng * 0.05)
     ysc = alt.Scale(domain=[d_lo, d_hi], nice=False, zero=False)
-    y_ax = alt.Axis(format=",.0f", labelFontSize=10, tickCount=4, minExtent=FUT_Y_W,
-                    maxExtent=FUT_Y_W, grid=True, gridOpacity=0.12)
+    y_ax = alt.Axis(format=",.0f", labelFontSize=FUT_AX_FONT, labelColor=FUT_AX_COLOR,
+                    tickCount=6, minExtent=FUT_Y_W, maxExtent=FUT_Y_W, grid=True,
+                    gridOpacity=FUT_GRID)
     x = alt.X("t:T", title=None, axis=x_axis, scale=xs)
     i_hi, i_lo, i_last = p["px"].idxmax(), p["px"].idxmin(), p.index[-1]
     p["tag"] = ""
@@ -5175,7 +5172,194 @@ def _fut_price_panel(g: pd.DataFrame, xs, x_axis, prev_px, tip):
         layers.insert(1, alt.Chart(pv).mark_text(align="left", dx=2, dy=-6, fontSize=10,
                                                  color="#8a93a3")
                       .encode(x=x, y=alt.Y("px:Q", scale=ysc, axis=y_ax), text="tag:N"))
+    layers += _crosshair(xs, x_axis, "px", ysc, y_ax, ",.1f", tip=tip)
     return alt.layer(*layers, data=p).properties(height=FUT_PX_H)
+
+
+# ── the same two panels as candles (user, 6 Dec 2026) ─────────────────────────────────────
+FUT_STYLES = ("Candles", "Line")
+FUT_CANDLE_W = 0.40       # half a candle's width, as a share of the block
+FUT_PX_H_C = 280          # candles need more height than a line to show their wicks
+FUT_UP, FUT_DN, FUT_FLAT = "#22b864", "#e04848", "#8a93a3"
+FUT_DOJI = 0.004          # a body thinner than this share of the panel's range is drawn this thick
+
+
+def _crosshair(xs, x_axis, y_field: str, ysc, y_ax, fmt: str = ",.0f", data=None,
+               tip=None) -> list:
+    """Crosshair layers: dashed vertical + horizontal rules through the block nearest the
+    pointer, its time and value printed at the top. The selection is on the time field, so in
+    a facet every panel follows the same block.
+    `nearest` lays an invisible voronoi over the WHOLE panel, on top of the candles, so the
+    pointer never reaches their own tooltips (7 Dec 2026: hovering a candle showed nothing).
+    Vega-Lite copies the catch mark's tooltip onto that voronoi — so the catch carries the
+    full tooltip, and hovering anywhere shows the nearest block's details.
+    Nearest by TIME only (encodings x): by x AND y, the pointer on a tall candle's open end
+    sat closer to the PREVIOUS block's close point (same height, one block left) than to
+    its own close, so the tooltip named the wrong block (audit, 7 Dec 2026)."""
+    import altair as alt
+    C = (lambda: alt.Chart(data)) if data is not None else alt.Chart  # noqa: E731
+    sel = alt.selection_point(nearest=True, on="pointermove", encodings=["x"], empty=False,
+                              clear="pointerout")
+    x = alt.X("t:T", title=None, axis=x_axis, scale=xs)
+    y = alt.Y(f"{y_field}:Q", title=None, scale=ysc, axis=y_ax)
+    catch = C().mark_point(opacity=0, size=400).encode(
+        x=x, y=y, tooltip=tip if tip else alt.Undefined).add_params(sel)
+    rule_style = dict(color="#cfd5df", strokeDash=[3, 3], strokeWidth=1, opacity=0.9)
+    v = C().mark_rule(**rule_style).encode(x=x).transform_filter(sel)
+    h = C().mark_rule(**rule_style).encode(y=y).transform_filter(sel)
+    lbl = (C().transform_filter(sel)
+           .transform_calculate(xl=f"timeFormat(toDate(datum.t), '%H:%M') + '  ' + "
+                                   f"format(datum['{y_field}'], '{fmt}')")
+           .mark_text(align="left", dx=6, dy=-8, fontSize=12, fontWeight="bold",
+                      color="#ffffff")
+           .encode(x=x, y=y, text="xl:N"))
+    return [catch, v, h, lbl]
+
+
+def fut_candles(g: pd.DataFrame, mins: int, running_b=None) -> pd.DataFrame:
+    """Candle fields on fut_path's rows. One candle per block, centred on the block's own
+    vertex of the OI line (its start time, as chart sites label a candle by its open).
+      PRICE: open = the previous block's last reading, so the body is exactly the block's price
+      move and its colour agrees with the OI state above it (green body under long build /
+      short covering, red under short build / long unwinding). The day's first block and a
+      block after a hole open at their own first reading — yesterday's close stays a dashed
+      line, so the opening gap shows as a gap. The first block's STATE still counts from
+      yesterday's close (as the line's does), so its colour can disagree with its body.
+      WICKS = the highest / lowest 1-2 minute READING in the block, not the exchange's tick
+      high / low: a spike between two readings is not seen, so wicks run short, never long.
+      OI: open = the previous level, close = this one; wicks from the readings likewise.
+    A hole piece gets no candle (cand False; drawn as a dashed link). The running block is
+    'forming' (drawn faint: its close is not its close yet)."""
+    c = g.copy().reset_index(drop=True)
+    for k in ("px_hi", "px_lo", "px_first", "oi_hi", "oi_lo"):
+        if k not in c:
+            c[k] = np.nan
+    cand = (c["kind"] != FUT_HOLE_KIND).to_numpy()
+    op = c["px0"].where(c["px0"].notna(), c["px_first"]).fillna(c["px"])
+    c["c_open"] = op
+    c["c_hi"] = np.fmax(np.fmax(c["px_hi"], op), c["px"])
+    c["c_lo"] = np.fmin(np.fmin(c["px_lo"], op), c["px"])
+    c["o_hi"] = np.fmax(np.fmax(c["level"] + c["oi_hi"] - c["oi"], c["y0"]), c["level"])
+    c["o_lo"] = np.fmin(np.fmin(c["level"] + c["oi_lo"] - c["oi"], c["y0"]), c["level"])
+    for k in ("c_open", "c_hi", "c_lo", "o_hi", "o_lo"):
+        c.loc[~cand, k] = np.nan
+    rng = float(np.nanmax(c["c_hi"]) - np.nanmin(c["c_lo"])) if cand.any() else 0.0
+    eps = max(rng, float(c["px"].max() or 1) * 0.0005) * FUT_DOJI / 2
+    lo_b, hi_b = np.fmin(op, c["px"]), np.fmax(op, c["px"])
+    thin = (hi_b - lo_b) < 2 * eps
+    mid = (lo_b + hi_b) / 2
+    c["b_lo"] = np.where(thin, mid - eps, lo_b)
+    c["b_hi"] = np.where(thin, mid + eps, hi_b)
+    c["pc"] = np.where(c["px"] > op, FUT_UP, np.where(c["px"] < op, FUT_DN, FUT_FLAT))
+    c["dir"] = np.where(c["px"] > op, "up", np.where(c["px"] < op, "down", "flat"))
+    half = pd.Timedelta(minutes=mins) * FUT_CANDLE_W
+    c["xa"], c["xb"] = c["t"] - half, c["t"] + half
+    try:
+        c["forming"] = (pd.to_datetime(c["block"]) == pd.Timestamp(running_b)).to_numpy() \
+            if running_b is not None else False
+    except Exception:                                        # noqa: BLE001 - odd marker = none
+        c["forming"] = False
+    c["cand"] = cand
+    return c
+
+
+def _candle_tip(tip: list) -> list:
+    import altair as alt
+    return tip + [alt.Tooltip("c_open:Q", title="open (price)", format=",.1f"),
+                  alt.Tooltip("c_hi:Q", title="high (highest reading)", format=",.1f"),
+                  alt.Tooltip("c_lo:Q", title="low (lowest reading)", format=",.1f"),
+                  alt.Tooltip("dir:N", title="candle")]
+
+
+def _fut_oi_candles(c: pd.DataFrame, xs, x_axis, ysc, y_ax, tip) -> list:
+    """The OI panel's candle layers: a hole as a dashed link, then each block's wick and body
+    in its state colour — FILLED when OI was added (build-up), HOLLOW when it was closed
+    (covering / unwinding), so the two greens and two reds also differ by shape."""
+    import altair as alt
+    col = alt.Color("kind:N", legend=None, scale=alt.Scale(
+        domain=list(FUT_PATH_COLORS), range=list(FUT_PATH_COLORS.values())))
+    op = alt.condition("datum.forming", alt.value(0.45), alt.value(1.0))
+    xt = alt.X("t:T", title=None, axis=x_axis, scale=xs)
+    hole = (alt.Chart().transform_filter(f"datum.kind == '{FUT_HOLE_KIND}'")
+            .mark_rule(strokeWidth=2, strokeDash=[4, 4], color="#6b7280")
+            .encode(x=alt.X("t0:T", title=None, axis=x_axis, scale=xs), x2="t:T",
+                    y=alt.Y("y0:Q", title=None, scale=ysc, axis=y_ax), y2="level:Q",
+                    tooltip=tip))
+    wick = (alt.Chart().transform_filter("datum.cand").mark_rule(strokeWidth=1.5)
+            .encode(x=xt, y=alt.Y("o_lo:Q", title=None, scale=ysc, axis=y_ax), y2="o_hi:Q",
+                    color=col, opacity=op, tooltip=tip))
+    y_b = alt.Y("y0:Q", title=None, scale=ysc, axis=y_ax)
+    xa = alt.X("xa:T", title=None, axis=x_axis, scale=xs)
+    full = (alt.Chart().transform_filter("datum.cand && datum.up")
+            .mark_bar(strokeWidth=1).encode(x=xa, x2="xb:T", y=y_b, y2="level:Q", color=col,
+                                            stroke=col, opacity=op, tooltip=tip))
+    hollow = (alt.Chart().transform_filter("datum.cand && !datum.up")
+              .mark_bar(fill="#0e1117", strokeWidth=1.6)
+              .encode(x=xa, x2="xb:T", y=y_b, y2="level:Q", stroke=col, opacity=op,
+                      tooltip=tip))
+    return [hole, wick, full, hollow]
+
+
+def _fut_candle_panel(c: pd.DataFrame, xs, x_axis, prev_px, tip):
+    """The futures price as candles on the OI panel's clock: green = the block closed above
+    its open, red = below, grey = unchanged; wicks = the block's highest / lowest reading.
+    Tags on the session's highest and lowest reading and the last close; yesterday's close
+    dashed when it sits near the range; a hole as a dashed grey link."""
+    import altair as alt
+    k = c[c["cand"]].reset_index(drop=True)
+    if k.empty:
+        return None
+    lo, hi = float(k["c_lo"].min()), float(k["c_hi"].max())
+    rng = max(hi - lo, hi * 0.0005)
+    d_lo, d_hi = lo - rng * 0.14, hi + rng * 0.22
+    show_prev = prev_px is not None and d_lo - rng * 0.5 <= prev_px <= d_hi + rng * 0.5
+    if show_prev:
+        d_lo, d_hi = min(d_lo, prev_px - rng * 0.05), max(d_hi, prev_px + rng * 0.05)
+    ysc = alt.Scale(domain=[d_lo, d_hi], nice=False, zero=False)
+    y_ax = alt.Axis(format=",.0f", labelFontSize=FUT_AX_FONT, labelColor=FUT_AX_COLOR,
+                    tickCount=6, minExtent=FUT_Y_W, maxExtent=FUT_Y_W, grid=True,
+                    gridOpacity=FUT_GRID)
+    xt = alt.X("t:T", title=None, axis=x_axis, scale=xs)
+    col = alt.Color("pc:N", scale=None, legend=None)
+    op = alt.condition("datum.forming", alt.value(0.45), alt.value(1.0))
+    tipc = _candle_tip(tip)
+    wick = alt.Chart(k).mark_rule(strokeWidth=1.5).encode(
+        x=xt, y=alt.Y("c_lo:Q", title=None, scale=ysc, axis=y_ax), y2="c_hi:Q", color=col,
+        opacity=op, tooltip=tipc)
+    body = alt.Chart(k).mark_bar().encode(
+        x=alt.X("xa:T", title=None, axis=x_axis, scale=xs), x2="xb:T",
+        y=alt.Y("b_lo:Q", title=None, scale=ysc, axis=y_ax), y2="b_hi:Q", color=col,
+        opacity=op, tooltip=tipc)
+    layers = [wick, body]
+    h = c[(c["kind"] == FUT_HOLE_KIND) & c["px0"].notna()]
+    if len(h):
+        layers.insert(0, alt.Chart(h).mark_rule(strokeWidth=1.5, strokeDash=[4, 4],
+                                                color="#6b7280")
+                      .encode(x=alt.X("t0:T", title=None, axis=x_axis, scale=xs), x2="t:T",
+                              y=alt.Y("px0:Q", title=None, scale=ysc, axis=y_ax), y2="px:Q"))
+    i_hi, i_lo, i_last = k["c_hi"].idxmax(), k["c_lo"].idxmin(), k.index[-1]
+    tags = [dict(t=k.at[i_hi, "t"], y=k.at[i_hi, "c_hi"], tag=f"high {k.at[i_hi, 'c_hi']:,.0f}",
+                 dy=-9),
+            dict(t=k.at[i_lo, "t"], y=k.at[i_lo, "c_lo"], tag=f"low {k.at[i_lo, 'c_lo']:,.0f}",
+                 dy=11)]
+    if all(i_last - i > 2 for i in (i_hi, i_lo)):            # else the tags overprint
+        tags.append(dict(t=k.at[i_last, "t"] + (k.at[i_last, "xb"] - k.at[i_last, "t"]) * 1.4,
+                         y=k.at[i_last, "px"], tag=f"{k.at[i_last, 'px']:,.0f}", dy=0))
+    tg = pd.DataFrame(tags)
+    for dy, sub in tg.groupby("dy"):
+        layers.append(alt.Chart(sub).mark_text(dy=dy, fontSize=12, fontWeight="bold",
+                                               color="#ffd54f",
+                                               align="left" if dy == 0 else "center")
+                      .encode(x=xt, y=alt.Y("y:Q", scale=ysc, axis=y_ax), text="tag:N"))
+    if show_prev:
+        pv = pd.DataFrame([dict(t=k["t"].iloc[0], px=prev_px, tag=f"prev close {prev_px:,.0f}")])
+        layers.insert(0, alt.Chart(pv).mark_rule(color="#8a93a3", strokeDash=[3, 3])
+                      .encode(y=alt.Y("px:Q", scale=ysc, axis=y_ax)))
+        layers.insert(1, alt.Chart(pv).mark_text(align="left", dx=2, dy=-6, fontSize=10,
+                                                 color="#8a93a3")
+                      .encode(x=xt, y=alt.Y("px:Q", scale=ysc, axis=y_ax), text="tag:N"))
+    layers += _crosshair(xs, x_axis, "px", ysc, y_ax, ",.1f", data=k, tip=tipc)
+    return alt.layer(*layers).properties(height=FUT_PX_H_C)
 
 
 def roll_share(near_chg, next_chg, floor: float) -> float | None:
@@ -5191,8 +5375,10 @@ def roll_share(near_chg, next_chg, floor: float) -> float | None:
 
 def _fut_y_domain(g: pd.DataFrame) -> tuple:
     """The OI line's own scale: its range and zero, with headroom for the labels."""
-    lo = float(min(g["level"].min(), g["y0"].min(), 0.0))
-    hi = float(max(g["level"].max(), g["y0"].max(), 0.0))
+    lo = float(np.nanmin([g["level"].min(), g["y0"].min(), 0.0,
+                          g["o_lo"].min() if "o_lo" in g else np.nan]))
+    hi = float(np.nanmax([g["level"].max(), g["y0"].max(), 0.0,
+                          g["o_hi"].max() if "o_hi" in g else np.nan]))
     pad = max(hi - lo, 1.0) * 0.18
     return lo - pad, hi + pad
 
@@ -5211,7 +5397,8 @@ def fut_marker(of: float, dom: tuple) -> tuple:
             f"{'▲' if up else '▼'} official {_kc(of)} (off this scale)", dom, False)
 
 
-def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date) -> None:
+def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date,
+               style: str = "Line") -> None:
     """INDEX FUTURES — OI through the day, one panel per contract (the two nearest): the
     live OI change since yesterday as a line, each block's piece coloured by long build-up /
     short build-up / short covering / long unwinding, the futures price under it, the
@@ -5237,8 +5424,9 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
     hi = end + (end - lo) * 0.09
     dom = [alt.DateTime(year=x.year, month=x.month, date=x.day, hours=x.hour,
                         minutes=x.minute) for x in (lo, hi)]
-    x_axis = alt.Axis(format="%H:%M", labelFontSize=10, labelAngle=0, labelColor="#c9ced6",
-                      grid=True, gridOpacity=0.12, tickSize=4,
+    x_axis = alt.Axis(format="%H:%M", labelFontSize=FUT_AX_FONT, labelAngle=0,
+                      labelColor=FUT_AX_COLOR, grid=True, gridOpacity=FUT_GRID, tickSize=5,
+                      labelPadding=4,
                       values=_clock_ticks([lo + pd.Timedelta(minutes=mins), end], mins, 8)
                       or alt.Undefined)
     xs = alt.Scale(domain=dom)
@@ -5303,10 +5491,15 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
                    alt.Tooltip("d_px:Q", title="price change in block", format="+,.1f"),
                    alt.Tooltip("vol:Q", title="volume in block", format=",.0f")]
             x = alt.X("t:T", title=None, axis=x_axis, scale=xs)
+            candles = style == "Candles"
+            if candles:
+                g = fut_candles(g, mins, running_b)
             dom_y = _fut_y_domain(g)
             mark = fut_marker(of_day, dom_y) if of_day is not None and whole else None
             ysc = alt.Scale(domain=list(mark[2] if mark else dom_y), nice=False, zero=False)
-            y_ax = alt.Axis(format="~s", labelFontSize=10, minExtent=FUT_Y_W, maxExtent=FUT_Y_W)
+            y_ax = alt.Axis(format="~s", labelFontSize=FUT_AX_FONT, labelColor=FUT_AX_COLOR,
+                            tickCount=6, grid=True, gridOpacity=FUT_GRID, minExtent=FUT_Y_W,
+                            maxExtent=FUT_Y_W)
             y = alt.Y("level:Q", title=None, scale=ysc, axis=y_ax)
             seg = alt.Chart().mark_rule(strokeWidth=3, strokeCap="round").encode(
                 x=alt.X("t0:T", title=None, axis=x_axis, scale=xs), x2="t:T",
@@ -5328,7 +5521,15 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
                       .encode(x=x, y=y, text="lab:N"))
             zero = alt.Chart().mark_rule(color="#555", strokeDash=[3, 3]).encode(
                 y=alt.datum(0))
-            layers = [zero, seg, dots, lab_up, lab_dn]
+            layers = ([zero, *_fut_oi_candles(g, xs, x_axis, ysc, y_ax, tip), dots, lab_up,
+                       lab_dn] if candles else [zero, seg, dots, lab_up, lab_dn])
+            tip_h = tip + ([alt.Tooltip("y0:Q", title="OI open (previous block's close)",
+                                        format="+,.0f"),
+                            alt.Tooltip("o_hi:Q", title="OI high (highest reading)",
+                                        format="+,.0f"),
+                            alt.Tooltip("o_lo:Q", title="OI low (lowest reading)",
+                                        format="+,.0f")] if candles else [])
+            layers += _crosshair(xs, x_axis, "level", ysc, y_ax, "+,.0f", tip=tip_h)
             if mark:
                 # where NSE's official count put the day: same x as the last block
                 om = pd.DataFrame([dict(t=last["t"], level=mark[0], of=of_day, lab=mark[1])])
@@ -5340,9 +5541,16 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
                            alt.Chart(om).mark_text(dx=-10, dy=18 if mark[3] else 0, align="right", fontSize=11,
                                                    fontWeight="bold", color="#ffd54f")
                            .encode(x=x, y=y, text="lab:N")]
-            st.altair_chart(alt.layer(*layers, data=g).properties(height=210),
-                            width="stretch")
-            st.altair_chart(_fut_price_panel(g, xs, x_axis, prev_px, tip), width="stretch")
+            # keyed by style: a new key = a fresh chart in the browser (the Candles / Line
+            # switch did not repaint the old one, 6 Dec 2026)
+            ck = f"fut_{code}_{e}_{style}"
+            st.altair_chart(alt.layer(*layers, data=g).properties(
+                height=FUT_OI_H_C if candles else FUT_OI_H),
+                            width="stretch", key=ck + "_oi")
+            pxc = _fut_candle_panel(g, xs, x_axis, prev_px, tip) if candles else None
+            st.altair_chart(pxc if pxc is not None else
+                            _fut_price_panel(g, xs, x_axis, prev_px, tip), width="stretch",
+                            key=ck + "_px")
             notes = []
             if of_day is not None and not whole:
                 notes.append(f"Official day change (evening file): **{of_day:+,.0f}**. The log "
@@ -5389,6 +5597,29 @@ def _fut_chart(st, code: str, fut_rows: list, mins: int, running_b, day: dt.date
                 notes.append("Thin contract — most blocks quiet; little to read.")
             if notes:
                 st.caption(" ".join(notes))
+    if style == "Candles":
+        st.caption(
+            f"**Candles: one per {mins} min block**, sitting on the block's start time. "
+            "**Price** (lower panel): green = closed above its open, red = below, grey = "
+            "unchanged. Open = the previous block's last reading, so the body is exactly the "
+            "block's price move and agrees with the OI colour above it; the day's first block "
+            "and a block after a hole open at their own first reading (the opening gap shows "
+            "against yesterday's dashed close). **Wicks = the highest / lowest 1-2 minute "
+            "reading in the block, NOT the exchange's tick high / low** — a spike between two "
+            "readings is missed, so a wick can only run short, never too long; 'high' / 'low' "
+            "tags are the day's highest / lowest reading. **OI** (upper panel): each candle runs "
+            "from the previous level to this one in the block's colour — **filled = OI added** "
+            "(long / short build-up), **hollow = OI closed** (short covering / long "
+            "unwinding); its wicks are the OI swings seen inside the block (built then "
+            "closed, or the reverse, shows as a long wick with a small body). Unlike the price "
+            "wicks, an OI wick CAN run too long: live futures OI is provisional and runs high "
+            "against NSE's evening count, so a one-reading OI wick may be a print, not a "
+            "position. A faint candle "
+            "= the block still running. Dashed grey = a hole in the log: its total is known, "
+            "its path is not, so no candle. Candle patterns here are drawn from snapshots and "
+            "a 1-2 minute sample — read structure (who added, who closed, where price "
+            "rejected), not textbook pattern names; nothing on this panel was tested as a "
+            "forecast.")
     st.caption(
         "The line = the contract's **live OI change since yesterday's close** at the end of "
         "each block; the panel under it = the futures price on the same clock, each block in the "
@@ -5757,8 +5988,14 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
             with st.expander("📈 Index futures — OI through the day (build-up · covering · "
                              "unwinding)", expanded=True):
                 try:
+                    sty = _pick(st, st, "seg", f"if_fut_style_{code}", "Chart",
+                                list(FUT_STYLES), FUT_STYLES[0],
+                                help="Candles = one candle per block for price and for OI "
+                                     "(wicks from the 1-2 minute readings). Line = the OI "
+                                     "change as a coloured line, price as a line.") \
+                        or FUT_STYLES[0]
                     _fut_chart(st, code, fut_rows, mins, running_b,
-                               dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
+                               dt.date.fromisoformat(str(latest.get("t", ""))[:10]), sty)
                 except Exception as exc:                     # noqa: BLE001 - never block the grids
                     st.caption(f"Futures chart not shown: {type(exc).__name__}: {exc}")
         ectx = _expiry_ctx(st)
@@ -5886,7 +6123,7 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                               bool(st.session_state.get("if_view_now"))
                               if hasattr(st, "session_state") else False)
         _driver_panels(st, net_driver(stt), ks, center, mins, blocks, span,
-                       {(k, b) for k, _, b in flagged}, running_b, px, tags)
+                       {(k, b) for k, _, b in flagged}, running_b, px, tags, df, stt)
         net = strike_panels(df, ks, "OI change since yesterday", mins)
         if not net.empty:
             net = (net.pivot_table(index=["t", "K"], columns="side", values="v")
@@ -6017,9 +6254,101 @@ def _net_panels(st, long: pd.DataFrame, strikes: list, center, minutes,
 
 
 
+def strike_net_wicks(df: pd.DataFrame, nd: pd.DataFrame) -> pd.DataFrame:
+    """[K, block, n_hi, n_lo]: the highest / lowest calls − puts OI change (since yesterday)
+    seen at any READING inside each of net_driver's blocks — the per-strike candles' wicks.
+    A reading belongs to the latest block that starts at or before it (merge_asof), so this
+    holds whether the blocks were counted forward from 09:15 or back from the latest reading.
+    Only readings with both sides count (one side missing is not a net figure)."""
+    out_cols = ["K", "block", "n_hi", "n_lo"]
+    if df is None or df.empty or nd.empty or "doi" not in df:
+        return pd.DataFrame(columns=out_cols)
+    w = (df[df["K"].isin(nd["K"].unique())]
+         .pivot_table(index=["t", "K"], columns="side", values="doi", aggfunc="last")
+         .reindex(columns=["CE", "PE"]).dropna())
+    if w.empty:
+        return pd.DataFrame(columns=out_cols)
+    r = (w["CE"] - w["PE"]).rename("v").reset_index()
+    r["t"] = pd.to_datetime(r["t"])
+    b = nd[["K", "block"]].drop_duplicates().copy()
+    b["t"] = pd.to_datetime(b["block"])
+    r["K"], b["K"] = r["K"].astype(float), b["K"].astype(float)
+    m = pd.merge_asof(r.sort_values("t"), b.sort_values("t"), on="t", by="K",
+                      direction="backward").dropna(subset=["block"])
+    agg = m.groupby(["K", "block"])["v"].agg(n_hi="max", n_lo="min").reset_index()
+    return agg[out_cols]
+
+
+DRV_SIDE_COLS = {"proof": "why", "d_px": "dpx", "d_iv": "div", "vol": "vol", "fresh": "fresh",
+                 "oi": "oi"}
+
+
+def driver_details(nd: pd.DataFrame, states: pd.DataFrame | None) -> pd.DataFrame:
+    """The grid cell's details for BOTH sides on each per-strike block, so hovering a candle
+    shows what hovering the CALLS and PUTS grid cells shows: c_why (the grid's 'who?' line),
+    c_dpx (premium change ₹), c_div (IV pressure), c_vol, c_fresh, c_oi — and p_* for puts.
+    A side with no reading in the block stays blank (NaN / '—'), never zero: no reading is
+    not 'nothing traded'."""
+    c = nd.copy()
+    new = [f"{s}_{v}" for s in ("c", "p") for v in DRV_SIDE_COLS.values()]
+    if states is None or states.empty:
+        for k in new:
+            c[k] = "—" if k.endswith("_why") else np.nan
+        return c
+    s = states.copy()
+    for col in DRV_SIDE_COLS:
+        if col not in s:
+            s[col] = "" if col == "proof" else np.nan
+    s["K"] = s["K"].astype(float)
+    c["_K"] = c["K"].astype(float)
+    for side, pre in (("CE", "c"), ("PE", "p")):
+        w = (s[s["side"] == side][["K", "block", *DRV_SIDE_COLS]]
+             .drop_duplicates(["K", "block"], keep="last")
+             .rename(columns={"K": "_K", **{k: f"{pre}_{v}" for k, v in DRV_SIDE_COLS.items()}}))
+        c = c.drop(columns=[x for x in w.columns if x not in ("_K", "block") and x in c])
+        c = c.merge(w, on=["_K", "block"], how="left")
+        c[f"{pre}_why"] = c[f"{pre}_why"].replace("", np.nan).fillna("—")
+    return c.drop(columns="_K")
+
+
+def _driver_candles(nd: pd.DataFrame, wicks: pd.DataFrame, mins: int,
+                    running=None) -> pd.DataFrame:
+    """Candle fields on the per-strike frame: open = the previous block's level (y0), close =
+    this one, wicks = the swing seen in the readings (never inside the body). A flat body
+    keeps a thin visible thickness (per strike's own range: panels have their own scale)."""
+    c = nd.copy()
+    if len(wicks):
+        k = wicks.copy()
+        k["K"] = k["K"].astype(float)
+        c["_K"] = c["K"].astype(float)
+        c = c.merge(k.rename(columns={"K": "_K"}), on=["_K", "block"], how="left") \
+            .drop(columns="_K")
+    else:
+        c["n_hi"], c["n_lo"] = np.nan, np.nan
+    c["w_hi"] = np.fmax(np.fmax(c["n_hi"], c["y0"]), c["level"])
+    c["w_lo"] = np.fmin(np.fmin(c["n_lo"], c["y0"]), c["level"])
+    rng = c.groupby("K")["w_hi"].transform("max") - c.groupby("K")["w_lo"].transform("min")
+    eps = rng.clip(lower=1.0) * FUT_DOJI / 2
+    lo_b, hi_b = np.fmin(c["y0"], c["level"]), np.fmax(c["y0"], c["level"])
+    thin = (hi_b - lo_b) < 2 * eps
+    mid = (lo_b + hi_b) / 2
+    c["b_lo"] = np.where(thin, mid - eps, lo_b)
+    c["b_hi"] = np.where(thin, mid + eps, hi_b)
+    half = pd.Timedelta(minutes=mins) * FUT_CANDLE_W
+    c["xa"], c["xb"] = c["t"] - half, c["t"] + half
+    try:
+        c["forming"] = (pd.to_datetime(c["block"]) == pd.Timestamp(running)).to_numpy() \
+            if running is not None else False
+    except Exception:                                        # noqa: BLE001 - odd marker = none
+        c["forming"] = False
+    c["cand"] = c["effect"] != "gap in the log"
+    return c
+
+
 def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: list,
                    span: str, flagged: set | None = None, running=None, px: str = "",
-                   tags: dict | None = None) -> None:
+                   tags: dict | None = None, reads: pd.DataFrame | None = None,
+                   states: pd.DataFrame | None = None) -> None:
     """Calls − puts OI change per strike. Each block is one SEGMENT of the line, coloured by
     what that block's change did to the index (both sides counted); only the three biggest
     moves per strike are labelled with who drove them."""
@@ -6030,6 +6359,13 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
     if nd.empty:
         st.caption("Not enough logged readings yet.")
         return
+    try:
+        style = _pick(st, st, "seg", "if_drv_style", "Chart", list(FUT_STYLES), FUT_STYLES[0],
+                      help="Candles = one candle per block per strike (wicks from the 1-2 "
+                           "minute readings). Line = the coloured line.") or FUT_STYLES[0]
+    except Exception:                                        # noqa: BLE001 - stub / no widgets
+        style = "Line"
+    candles = style == "Candles"
     nd = nd.sort_values(["K", "block"]).copy()
     nd["t"] = pd.to_datetime(nd["block"])
     lab = lambda k: f"{k:,.0f}" + (" ★" if k == center else "") + tags.get(k, "")  # noqa: E731
@@ -6080,23 +6416,55 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
             if (r["K"], r["block"]) in flagged and r["code"]:
                 nd.at[ix, "lab"] = "⚡" + (r["lab"] or r["code"] + " " + k_(abs(r["drv"])).lstrip("+"))
     nd["up"] = nd["step"] >= 0
+    if candles:
+        try:
+            nd = _driver_candles(nd, strike_net_wicks(reads, nd), mins, running)
+        except Exception:                                    # noqa: BLE001 - no wicks = body only
+            nd = _driver_candles(nd, pd.DataFrame(columns=["K", "block", "n_hi", "n_lo"]),
+                                 mins, running)
+    step_ = pd.Timedelta(minutes=mins)
+    xs_d = alt.Scale(domain=[alt.DateTime(year=v.year, month=v.month, date=v.day, hours=v.hour,
+                                          minutes=v.minute)
+                             for v in (nd["t"].min() - step_, nd["t"].max() + step_)])
     # block starts as on the grids above (09:15, 09:30 ...), thinned to ~13 labels a panel
-    x_axis = alt.Axis(format="%H:%M", labelFontSize=10, labelAngle=0, labelColor="#c9ced6",
-                      grid=True, gridOpacity=0.12, tickSize=4,
-                      values=_clock_ticks(nd["t"], mins, 13) or alt.Undefined)
-    x = alt.X("t:T", title=None, axis=x_axis)
-    tip = [alt.Tooltip("span:N", title="block"), alt.Tooltip("strike:N"),
-           alt.Tooltip("level:Q", title="calls − puts since yesterday", format="+,.0f"),
-           alt.Tooltip("step:Q", title="change in this block", format="+,.0f"),
-           alt.Tooltip("dC:Q", title="calls' OI change", format="+,.0f"),
-           alt.Tooltip("c_who:N", title="calls: who"),
-           alt.Tooltip("dP:Q", title="puts' OI change", format="+,.0f"),
-           alt.Tooltip("p_who:N", title="puts: who"), alt.Tooltip("effect:N")]
+    x_axis = alt.Axis(format="%H:%M", labelFontSize=11 if candles else 10, labelAngle=0,
+                      labelColor=FUT_AX_COLOR if candles else "#c9ced6", grid=True,
+                      gridOpacity=FUT_GRID if candles else 0.12, tickSize=4,
+                      values=_clock_ticks(nd["t"], mins, 9 if candles else 13)
+                      or alt.Undefined)
+    x = alt.X("t:T", title=None, axis=x_axis, scale=xs_d)
+    try:
+        nd = driver_details(nd, states)
+    except Exception:                                        # noqa: BLE001 - details are extra
+        nd = driver_details(nd, None)
+
+    def side_tip(pre: str, name: str, d_col: str) -> list:
+        # the grid cell's tooltip, one block per side (same titles, prefixed)
+        return [alt.Tooltip(f"{pre}_who:N", title=f"{name} · premium reading"),
+                alt.Tooltip(f"{pre}_why:N", title=f"{name} · who?"),
+                alt.Tooltip(f"{d_col}:Q", title=f"{name} · OI change (contracts)",
+                            format="+,.0f"),
+                alt.Tooltip(f"{pre}_dpx:Q", title=f"{name} · premium change ₹", format="+,.2f"),
+                alt.Tooltip(f"{pre}_div:Q", title=f"{name} · IV pressure (pts)", format="+,.2f"),
+                alt.Tooltip(f"{pre}_vol:Q", title=f"{name} · volume", format=",.0f"),
+                alt.Tooltip(f"{pre}_fresh:Q", title=f"{name} · fresh (OI change ÷ volume)",
+                            format="+.1%"),
+                alt.Tooltip(f"{pre}_oi:Q", title=f"{name} · OI at block end", format=",.0f")]
+    tip = ([alt.Tooltip("span:N", title="block"), alt.Tooltip("strike:N"),
+            alt.Tooltip("effect:N", title="effect on the index"),
+            alt.Tooltip("level:Q", title="calls − puts since yesterday", format="+,.0f"),
+            alt.Tooltip("step:Q", title="change in this block", format="+,.0f")]
+           + side_tip("c", "CALLS", "dC") + side_tip("p", "PUTS", "dP"))
+    if candles:
+        tip += [alt.Tooltip("y0:Q", title="candle open (previous block's close)",
+                            format="+,.0f"),
+                alt.Tooltip("w_hi:Q", title="candle high (highest reading)", format="+,.0f"),
+                alt.Tooltip("w_lo:Q", title="candle low (lowest reading)", format="+,.0f")]
     ysc = alt.Scale(zero=False, nice=True, padding=22)      # headroom for the labels
-    y = alt.Y("level:Q", title=None, scale=ysc,
-              axis=alt.Axis(format="~s", labelFontSize=10))
+    y_ax_l = alt.Axis(format="~s", labelFontSize=10)
+    y = alt.Y("level:Q", title=None, scale=ysc, axis=y_ax_l)
     seg = alt.Chart().mark_rule(strokeWidth=3, strokeCap="round").encode(
-        x=alt.X("t0:T", title=None, axis=x_axis), x2="t:T",
+        x=alt.X("t0:T", title=None, axis=x_axis, scale=xs_d), x2="t:T",
         y=alt.Y("y0:Q", title=None, scale=ysc), y2="level:Q",
         tooltip=tip,
         color=alt.Color("effect:N", title=None,
@@ -6118,12 +6486,61 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
               .mark_text(dy=17, fontSize=11, fontWeight="bold", color="#f2f4f7")
               .encode(x=x, y=y, text="lab:N"))
     zero = alt.Chart().mark_rule(color="#555", strokeDash=[3, 3]).encode(y=alt.datum(0))
-    ch = (alt.layer(zero, seg, end, lab_up, lab_dn, data=nd).properties(width=560, height=210)
+    body_layers = [seg]
+    if candles:
+        y_ax_c = alt.Axis(format="~s", labelFontSize=FUT_AX_FONT, labelColor=FUT_AX_COLOR,
+                          tickCount=6, grid=True, gridOpacity=FUT_GRID)
+        y = alt.Y("level:Q", title=None, scale=ysc, axis=y_ax_c)
+        col = alt.Color("effect:N", title=None, scale=alt.Scale(
+            domain=["helps the index UP", "pushes the index DOWN", "small move",
+                    "no clear effect", "gap in the log"],
+            range=["#22b864", "#e04848", "#8a93a3", "#8a93a3", "#6b7280"]),
+            legend=alt.Legend(orient="bottom"))
+        op = alt.condition("datum.forming", alt.value(0.45), alt.value(1.0))
+        hole = (alt.Chart().transform_filter("!datum.cand")
+                .mark_rule(strokeWidth=2, strokeDash=[4, 4])
+                .encode(x=alt.X("t0:T", title=None, axis=x_axis, scale=xs_d), x2="t:T",
+                        y=alt.Y("y0:Q", title=None, scale=ysc, axis=y_ax_c), y2="level:Q",
+                        color=col, tooltip=tip))
+        wick = (alt.Chart().transform_filter("datum.cand").mark_rule(strokeWidth=1.5)
+                .encode(x=x, y=alt.Y("w_lo:Q", title=None, scale=ysc, axis=y_ax_c),
+                        y2="w_hi:Q", color=col, opacity=op, tooltip=tip))
+        body = (alt.Chart().transform_filter("datum.cand").mark_bar()
+                .encode(x=alt.X("xa:T", title=None, axis=x_axis, scale=xs_d), x2="xb:T",
+                        y=alt.Y("b_lo:Q", title=None, scale=ysc, axis=y_ax_c), y2="b_hi:Q",
+                        color=col, opacity=op, tooltip=tip))
+        body_layers = [hole, wick, body]
+        end = end.encode(y=y)
+        lab_up, lab_dn = lab_up.encode(y=y), lab_dn.encode(y=y)
+    hair = _crosshair(xs_d, x_axis, "level", ysc, y_ax_c if candles else y_ax_l, "+,.0f",
+                      tip=tip)
+    ch = (alt.layer(zero, *body_layers, end, lab_up, lab_dn, *hair, data=nd)
+          .properties(width=560, height=260 if candles else 210)
           .facet(facet=alt.Facet("strike:N", sort=order, title=None,
                                  header=alt.Header(labelFontSize=12, labelFontWeight="bold")),
                  columns=2)
           .resolve_scale(y="independent").resolve_axis(x="independent"))
-    st.altair_chart(ch)
+    # keyed by style: a new key = a fresh chart in the browser (the Candles / Line switch did
+    # not repaint the old one, 6 Dec 2026)
+    st.altair_chart(ch, key=f"drv_{style}")
+    if candles:
+        st.caption(
+            f"**Candles: one per {span} block per strike.** Each candle runs from where calls − "
+            "puts stood at the end of the previous block (open) to where it stood at the end "
+            "of this one (close): a candle rising = more calls added than puts in the block, "
+            "falling = more puts. **Colour is NOT up / down here** — as on the line, it is what "
+            "the block did to the index, both sides counted: 🟢 helps it up, 🔴 pushes it "
+            "down, grey = a small move. So a red candle rising = call writing; a green candle "
+            "falling = put writing. **Wicks = the highest / lowest calls − puts seen at any 1-2 "
+            "minute reading in the block** (only readings with both sides): a long wick with a "
+            "small body = contracts added and taken back inside the block — churn, not a "
+            "position — **or a provisional print**: live OI is corrected by NSE, and on 15 "
+            "sessions (Nifty + Bank Nifty, ATM±8) about 1 visible wick in 5 came from a single "
+            "reading that snapped straight back (audit, 7 Dec 2026). So a wick can run short (a "
+            "swing between readings is not seen) AND long (one bad print); trust a wick built "
+            "over several readings, not one. "
+            "Faint = the block still running; dashed = a hole in the log (total known, path "
+            "not). Labels as on the line: who drove the biggest moves.")
     st.caption(
         "The line = calls' OI change minus puts' since yesterday's close (above the dashed 0 = "
         "more calls added than puts). **Each piece of the line is one block, coloured by what "
