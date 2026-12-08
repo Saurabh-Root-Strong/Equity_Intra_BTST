@@ -1923,6 +1923,8 @@ def test_strike_candles_wick_from_both_sided_readings_in_each_block():
     w = f.strike_net_wicks(df, nd).set_index("block")
     assert w.loc[t("09:15"), "n_hi"] == 50 and w.loc[t("09:15"), "n_lo"] == 10
     assert w.loc[t("09:30"), "n_lo"] == -40 and w.loc[t("09:30"), "n_hi"] == -10
+    # how many both-sided readings each candle rests on (the one-sided 09:25 is not one)
+    assert list(w["n_read"]) == [3, 2]
     nd["t"], nd["y0"] = nd["block"], [0.0, 20.0]
     nd["effect"] = ["helps the index UP", "pushes the index DOWN"]
     c = f._driver_candles(nd, w.reset_index(), 15, t("09:30"))
@@ -1933,9 +1935,10 @@ def test_strike_candles_wick_from_both_sided_readings_in_each_block():
 
 
 def _is_catch(ly) -> bool:
-    """The crosshair's invisible hover layer (Altair hoists its params to the top level)."""
+    """The crosshair's hover band layer: transparent full-height rects, one per block (8 Dec
+    2026: replaced the x-only voronoi, which left the right end of a panel dead)."""
     m = ly.get("mark")
-    return isinstance(m, dict) and m.get("type") == "point" and m.get("opacity") == 0
+    return isinstance(m, dict) and m.get("type") == "rect" and m.get("fill") == "transparent"
 
 
 def _drv_states():
@@ -1982,18 +1985,45 @@ def test_strike_panel_hover_shows_the_full_details_over_the_candles(monkeypatch,
     catch = [ly for ly in layers if _is_catch(ly)]
     assert len(catch) == 1
     titles = [x.get("title") for x in catch[0]["encoding"]["tooltip"]]
-    for want in ("block", "CALLS · premium reading", "CALLS · who?",
-                 "CALLS · premium change ₹", "CALLS · IV pressure (pts)", "CALLS · volume",
-                 "CALLS · fresh (OI change ÷ volume)", "PUTS · OI change (contracts)",
-                 "PUTS · who?"):
-        assert want in titles
-    assert ("candle high (highest reading)" in titles) == (style == "Candles")
-    # nearest by TIME only: by x and y, a tall candle's open end picked the previous block
+    # compact: one line per idea, not 27 fields (7 Dec 2026)
+    assert titles[:3] == ["block", "effect", "calls − puts"]
+    assert {"CALLS", "PUTS", "who? (can't tell unless ✓)"} <= set(titles) and len(titles) <= 7
+    assert ("candle O·H·L·C" in titles) == (style == "Candles")
+    # hover bands, keyed on the block time as a number, edges per strike panel; no voronoi
     sel = [p for p in spec["spec"].get("params", []) + spec.get("params", [])
-           if p.get("select", {}).get("nearest")]
-    assert sel and all(p["select"]["encodings"] == ["x"] for p in sel)
+           if p.get("select", {}).get("on") == "pointermove"]
+    assert sel and all(p["select"]["fields"] == ["hk"] and not p["select"].get("nearest")
+                       for p in sel)
+    win = [t for t in catch[0]["transform"] if "window" in t][0]
+    assert win["groupby"] == ["strike"]
+    assert catch[0]["encoding"]["x"]["field"] == "hx0" and catch[0]["encoding"]["x2"]["field"] == "hx1"
+    assert layers[-1] is catch[0]                      # on top: nothing steals the pointer
     rows = spec["datasets"][spec["data"]["name"]] if "datasets" in spec else spec["data"]["values"]
-    assert all("c_vol" in r and "p_why" in r for r in rows)
+    assert all("t_calls" in r and "t_who" in r for r in rows)
+
+
+def test_driver_tip_text_is_short_and_says_when_a_side_has_no_reading():
+    s = _drv_states()
+    nd = f.driver_details(f.net_driver(s), s).sort_values("block").reset_index(drop=True)
+    nd["span"], nd["strike"] = "09:15–09:30", "100 ★"
+    nd["y0"], nd["w_hi"], nd["w_lo"] = 0.0, nd["level"] + 50, nd["level"] - 50
+    c = f.driver_tip_text(nd, True)
+    assert c["t_head"].iloc[0] == "09:15–09:30 · 100 ★"
+    assert c["t_calls"].iloc[0] == ("Long unwinding".replace("Long unwinding",
+                                    f.PLAIN_STATE["Long unwinding"])
+                                    + " · OI +500 · ₹ −4.10 · vol 10.3k · fresh −10%")
+    # IV pressure only where there is one; a missing side says so, no zeros
+    assert "IV +0.40" in c["t_puts"].iloc[0] and "IV" not in c["t_calls"].iloc[0]
+    assert c["t_puts"].iloc[2] == "no reading in this block"
+    assert c["t_who"].iloc[0] == "calls: IV flat, just the index"
+    assert c["t_ohlc"].iloc[0].count("·") == 3 and "reading" not in c["t_ohlc"].iloc[0]
+    nd["n_read"] = [6, 1, np.nan]
+    c = f.driver_tip_text(nd, True)
+    assert c["t_ohlc"].iloc[0].endswith("(6 readings)") and         c["t_ohlc"].iloc[1].endswith("(1 reading)") and "(" not in c["t_ohlc"].iloc[2]
+    assert f._kfmt(141_266) == "+1.41L" and f._kfmt(-25_722) == "−25.7k" and f._kfmt(np.nan) == ""
+    assert f._why_short("can't tell: changes when the block is cut 5 min later") == \
+        "flips if cut 5 min later"
+    assert f._why_short("IV agrees, holds when re-cut (inference)") == "✓ IV confirms"
 
 
 def test_fut_hover_carries_the_tooltip_over_the_candles(fut_env):
@@ -3377,6 +3407,72 @@ def test_grid_fades_what_cannot_be_told():
     assert "sure" not in s
 
 
+def test_live_stamp_moves_on_new_data_not_on_a_mere_reread(tmpdir_fno, monkeypatch):
+    """The live page redraws only when live_stamp changes (user, 7 Dec 2026: a redraw every
+    15 s greyed the page out and wiped the hover)."""
+    now = [dt.datetime(2026, 11, 6, 10, 0, 30)]
+    monkeypatch.setattr(f, "_now", lambda: now[0])
+    ch = {"t": "2026-11-06T10:00:00", "f": "2026-11-06T10:00:20", "c": "2026-11-06T10:00:00"}
+    fu = {"t": "2026-11-06T10:00:00", "f": "2026-11-06T10:00:20"}
+
+    def put(c, u):
+        f.im._write_json(tmpdir_fno / "latest_NIFTY.json",
+                         {"chain": {"2026-11-09": c}, "fut": u})
+    put(ch, fu)
+    s0 = f.live_stamp("NIFTY", "2026-11-09")
+    # the writer asked NSE again, NSE had nothing new: no redraw
+    put({**ch, "f": "2026-11-06T10:00:50"}, {**fu, "f": "2026-11-06T10:00:50"})
+    assert f.live_stamp("NIFTY", "2026-11-09") == s0
+    # a new NSE stamp: redraw
+    put({**ch, "t": "2026-11-06T10:01:00"}, fu)
+    s1 = f.live_stamp("NIFTY", "2026-11-09")
+    assert s1 != s0
+    # the writer dies: nothing new arrives, but the clock turns colour -> one redraw
+    now[0] = dt.datetime(2026, 11, 6, 10, 9, 0)
+    assert f.live_stamp("NIFTY", "2026-11-09") != s1
+    # a new alert alone does not redraw: the page no longer shows alerts (7 Dec 2026)
+    s2 = f.live_stamp("NIFTY", "2026-11-09")
+    from eqbtst import index_alerts
+    index_alerts.path(now[0].date()).write_text("{}\n", encoding="utf-8")
+    assert f.live_stamp("NIFTY", "2026-11-09") == s2
+    # after the close nothing moves: no redraws at all
+    now[0] = dt.datetime(2026, 11, 6, 16, 40)
+    s3 = f.live_stamp("NIFTY", "2026-11-09")
+    now[0] = dt.datetime(2026, 11, 6, 17, 40)
+    assert f.live_stamp("NIFTY", "2026-11-09") == s3
+
+
+def test_time_strip_is_its_own_30s_fragment_only_while_open(tmpdir_fno, monkeypatch):
+    class S(_Stub):
+        def __init__(self):
+            super().__init__()
+            self.frag = []
+
+        def fragment(self, run_every=None):
+            self.frag.append(run_every)
+            return lambda fn: fn
+
+        def container(self, **k):
+            import contextlib
+            return contextlib.nullcontext()
+
+        def columns(self, n, **k):
+            return [self] * n
+    f.im._write_json(tmpdir_fno / "latest_NIFTY.json", {
+        "chain": {"2026-11-09": {"t": "2026-11-06T10:00:50", "f": "2026-11-06T10:00:55"}},
+        "fut": {"t": "2026-11-06T10:00:40", "f": "2026-11-06T10:00:55"}})
+    old = {"t": "2026-11-06T09:58:00", "f": "2026-11-06T09:58:00"}
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 6, 10, 1, 0))
+    st = S()
+    f._freshness(st, old, old, [], True, "NIFTY", "2026-11-09")
+    # open: a 30 s fragment that re-reads the stamps from disk (10:00:50, not the 09:58 passed)
+    assert st.frag == [f.STRIP_EVERY] and "10:00:50" in st.all and "this strip every" in st.all
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 6, 16, 40))
+    st = S()
+    f._freshness(st, old, old, [], True, "NIFTY", "2026-11-09")
+    assert st.frag == []                                     # closed: no timer at all
+
+
 def test_chart_style_switch_works(tmpdir_fno, monkeypatch):
     """Candles / Line really switches what is drawn (user, 6 Dec 2026: the switch showed
     'Line' over candles)."""
@@ -3413,3 +3509,313 @@ def test_chart_style_switch_works(tmpdir_fno, monkeypatch):
     assert not at.exception and not [e for e in at.error]
     assert not [c for c in at.caption if "not shown" in c.value]
 
+
+
+# ── futures over several sessions (user, 8 Dec 2026) ─────────────────────────────────────
+def _sess(d, base, oi_end, px0=25_000.0, n=12, e=FE):
+    """One session: readings every 30 min from 09:16, OI from base to oi_end."""
+    rows = []
+    for i in range(n):
+        t = pd.Timestamp(f"{d} 09:16") + pd.Timedelta(minutes=30 * i)
+        oi = base + (oi_end - base) * i / (n - 1)
+        rows.append({"t": t.strftime("%Y-%m-%dT%H:%M:00"), "s": px0 - 50,
+                     "F": {e: [px0 + i, px0 - 10, oi, oi - base, 1_000.0 + i]}})
+    return f.fut_clean(rows, dt.date.fromisoformat(d))
+
+
+def test_fut_window_carries_oi_across_sessions_and_shows_the_overnight_count():
+    # day 1: 100,000 -> 103,000 live; NSE's official close was 101,500 (day 2's yesterday)
+    s1 = _sess("2026-12-03", 100_000.0, 103_000.0)
+    s2 = _sess("2026-12-04", 101_500.0, 102_500.0)
+    g, links, anchor = f.fut_window([(dt.date(2026, 12, 3), s1), (dt.date(2026, 12, 4), s2)],
+                                    FE, 30)
+    assert anchor == 100_000.0
+    # the OI line counts from the close before the first session, day after day
+    assert g["level"].iloc[-1] == pytest.approx(2_500)
+    # = each day's own change + the overnight correction (3,000 + 1,000 − 1,500)
+    assert len(links) == 1 and links["d_oi"].iloc[0] == pytest.approx(-1_500)
+    assert links["lab"].iloc[0] == "EOD −2k" or links["lab"].iloc[0].startswith("EOD")
+    assert g.groupby("day")["d_level"].last().sum() + links["d_oi"].sum() == \
+        pytest.approx(g["level"].iloc[-1])
+    # the link joins the last live level to the next session's start
+    assert links["y0"].iloc[0] == pytest.approx(3_000) and links["level"].iloc[0] == \
+        pytest.approx(1_500)
+    # sessions sit side by side on the joined axis: day 2 starts one slot later
+    d2 = g[g["day"] == "2026-12-04"]
+    slot = f.SESSION_MIN + 3 * 30
+    assert d2["t"].min() >= f.SYN0 + pd.Timedelta(minutes=slot)
+    assert d2["span"].iloc[0].startswith("Fri 04 Dec") and d2["hm"].iloc[0] == "04 Dec 09:15"
+    # the note says what the jump is, and counts a weekday that was not logged
+    s0 = _sess("2026-12-01", 100_000.0, 103_000.0)
+    g2, l2, _ = f.fut_window([(dt.date(2026, 12, 1), s0), (dt.date(2026, 12, 4), s2)], FE, 30)
+    assert "2 weekday(s)" in l2["note"].iloc[0] and "not trading" in l2["note"].iloc[0]
+
+
+def test_fut_window_skips_a_session_without_the_contract():
+    s1 = _sess("2026-12-03", 100_000.0, 103_000.0)
+    other = _sess("2026-12-04", 5_000.0, 6_000.0, e=FE2)
+    g, links, _ = f.fut_window([(dt.date(2026, 12, 3), s1), (dt.date(2026, 12, 4), other)],
+                               FE, 30)
+    assert set(g["day"]) == {"2026-12-03"} and links.empty
+
+
+def test_fut_sessions_window_and_cycle(monkeypatch):
+    days = [dt.date(2026, 11, 24), dt.date(2026, 11, 26), dt.date(2026, 11, 27),
+            dt.date(2026, 11, 28)]
+    logs = {d: [{"t": f"{d}T09:20:00",
+                 "F": {("2026-11-25" if d <= dt.date(2026, 11, 24) else FE):
+                       [25_000.0, 24_990.0, 1e5, 10.0, 5.0], FE2: [25_100.0, 25_090.0, 1e4, 1.0, 1.0]}}]
+            for d in days}
+    monkeypatch.setattr(f, "logged_days", lambda code: sorted(days, reverse=True))
+    monkeypatch.setattr(f, "fut_log", lambda code, d: logs.get(d, []))
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 28, 10, 0))
+    f._FUT_DAY_CACHE.clear()
+    day = dt.date(2026, 11, 28)
+    assert [d for d, _ in f.fut_sessions("NIFTY", day, "2 sessions")] == days[2:]
+    assert [d for d, _ in f.fut_sessions("NIFTY", day, "5 sessions")] == days
+    # the cycle stops where the nearest contract was still November's
+    assert [d for d, _ in f.fut_sessions("NIFTY", day, "This cycle")] == days[1:]
+    assert f.fut_win_mins("This cycle", 5) == 60 and f.fut_win_mins("Today", 5) == 5
+    assert f.fut_win_mins("2 sessions", 30) == 30            # never finer than the page's
+
+
+def test_fut_window_chart_draws_joined_panels(monkeypatch):
+    s1 = _sess("2026-12-03", 100_000.0, 103_000.0)
+    s2 = _sess("2026-12-04", 101_500.0, 102_500.0)
+    monkeypatch.setattr(f, "fut_sessions", lambda code, day, w, rows=None: [
+        (dt.date(2026, 12, 3), s1), (dt.date(2026, 12, 4), s2)])
+    monkeypatch.setattr(f, "logged_days", lambda code: [dt.date(2026, 12, 4),
+                                                        dt.date(2026, 12, 3)])
+    for style in f.FUT_STYLES:
+        st = _Stub()
+        f._fut_window_chart(st, "NIFTY", dt.date(2026, 12, 4), s2, 5, None, style,
+                            "2 sessions")
+        spec = json.dumps(st.specs)
+        assert len(st.specs) == 2 and "EOD" in spec and f.FUT_EOD_COLOR in spec
+        assert "Thu 03 Dec" in spec and "datetime(2000, 0, 3, 9, 15)" in spec
+        assert "2 sessions joined" in st.all and "not '200 positions closed" in st.all
+    # one session only: says so, draws nothing
+    monkeypatch.setattr(f, "fut_sessions", lambda code, day, w, rows=None: [
+        (dt.date(2026, 12, 4), s2)])
+    st = _Stub()
+    f._fut_window_chart(st, "NIFTY", dt.date(2026, 12, 4), s2, 5, None, "Line", "2 sessions")
+    assert not st.specs and "Only 1 session" in st.all
+
+
+# ── per-strike panels over several sessions (user, 8 Dec 2026) ───────────────────────────
+D1, D2 = dt.date(2026, 11, 5), dt.date(2026, 11, 6)
+
+
+def _opt_frames(monkeypatch, n=20):
+    fr = {D1: f.frame(_session(n, start=dt.datetime(2026, 11, 5, 9, 16))),
+          D2: f.frame(_session(n, start=dt.datetime(2026, 11, 6, 9, 16)))}
+    monkeypatch.setattr(f, "_opt_day_frame", lambda code, d, e, tdf, day: fr.get(d))
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 6, 10, 0))
+    f._OPT_STATE_CACHE.clear()
+    return fr
+
+
+def test_strike_window_carries_calls_minus_puts_and_links_the_night(monkeypatch):
+    _opt_frames(monkeypatch)
+    ks = [25000.0, 25200.0]
+    nd, states, reads = f.strike_window("NIFTY", D2, EXP, ks, 15, [D1, D2])
+    k = nd[nd["K"] == 25000.0].sort_values("t")
+    night = k[k["eod"]]
+    # day 1 ends at calls − puts −1,900 vs its yesterday (puts built faster); NSE's day-2
+    # 'yesterday' puts it back at 0: the night link carries +1,900
+    assert len(night) == 1 and night["step"].iloc[0] == pytest.approx(
+        -k[~k["eod"] & (k["day"] == D1.isoformat())]["d_level"].iloc[-1])
+    assert night["dP"].iloc[0] < 0 and night["eodlab"].iloc[0].startswith("EOD")
+    # identity: last level = each day's own change + the nights
+    blocks = k[~k["eod"]]
+    assert k["level"].iloc[-1] == pytest.approx(
+        blocks.groupby("day")["d_level"].last().sum() + night["step"].sum())
+    # the link joins day 1's last level to day 2's start
+    assert night["y0"].iloc[0] == pytest.approx(blocks[blocks["day"] == D1.isoformat()]
+                                                ["level"].iloc[-1])
+    d2 = blocks[blocks["day"] == D2.isoformat()]
+    assert night["level"].iloc[0] == pytest.approx(d2["y0"].iloc[0])
+    assert d2["t"].min() >= f.SYN0 + pd.Timedelta(minutes=f.SESSION_MIN + 45)
+    assert d2["span"].iloc[0].startswith("Fri 06 Nov") and "night" in night["hm"].iloc[0]
+    assert set(states["K"]) <= set(ks) and len(reads)
+
+
+def test_driver_window_draws_joined_panels_in_both_styles(monkeypatch):
+    _opt_frames(monkeypatch)
+    monkeypatch.setattr(f, "opt_sessions", lambda code, day, e, w: [D1, D2])
+    latest = {"e": EXP, "t": "2026-11-06T09:35:00"}
+    df = f.frame(_session(20))
+    for style in f.FUT_STYLES:
+        monkeypatch.setattr(f, "_pick", lambda *a, **k: style)
+        st = _Stub()
+        f._driver_window(st, "NIFTY", latest, df, [25000.0, 25200.0], 25000.0, 5, None, "",
+                         {}, "2 sessions")
+        spec = json.dumps(st.specs[-1])
+        assert f.DRV_EOD in spec and f.FUT_EOD_COLOR in spec and "eodlab" in spec
+        assert "datetime(2000, 0, 3, 9, 15)" in spec and "Thu 05 Nov" in spec
+        assert "2 sessions of the" in st.all and "not positions closed at night" in st.all
+    # one session only: says so
+    monkeypatch.setattr(f, "opt_sessions", lambda code, day, e, w: [D2])
+    st = _Stub()
+    f._driver_window(st, "NIFTY", latest, df, [25000.0], 25000.0, 5, None, "", {},
+                     "2 sessions")
+    assert not st.specs and "Only 1 logged session" in st.all
+
+
+def test_opt_sessions_cycle_starts_after_the_previous_expiry(monkeypatch):
+    days = [dt.date(2026, 12, d) for d in (1, 2, 3, 4, 7, 8)]
+    monkeypatch.setattr(f, "logged_days", lambda code: sorted(days, reverse=True))
+    monkeypatch.setattr(f, "logged_expiries", lambda code, d: ["2026-12-08", "2026-12-15"]
+                        if d > dt.date(2026, 12, 1) else ["2026-12-01", "2026-12-08"])
+    monkeypatch.setattr(f, "prev_expiry", lambda code, d: dt.date(2026, 12, 1))
+    day = dt.date(2026, 12, 8)
+    assert f.opt_sessions("NIFTY", day, "2026-12-08", "This cycle") == days[1:]
+    assert f.opt_sessions("NIFTY", day, "2026-12-08", "3 sessions") == days[3:]
+    assert f.opt_sessions("NIFTY", day, "2026-12-08", "Today") == [day]
+
+
+# ── a chart's own Time block beside its Window switch (user, 8 Dec 2026) ─────────────────
+def test_blk_options_drop_sizes_that_would_overcrowd_a_panel():
+    assert f.blk_options(1) == [f.BLK_AUTO, 5, 15, 30, 60]
+    assert f.blk_options(5) == [f.BLK_AUTO, 5, 15, 30, 60]      # 375 blocks: allowed
+    assert f.blk_options(15) == [f.BLK_AUTO, 15, 30, 60]        # 5 min = 1,125: not offered
+    assert f.blk_options(0) == f.blk_options(1)
+
+
+def test_blk_resolve_auto_keeps_the_window_size():
+    assert f.blk_resolve(f.BLK_AUTO, 30) == 30
+    assert f.blk_resolve(None, 15) == 15
+    assert f.blk_resolve(5, 30) == 5
+
+
+def test_running_at_recuts_the_running_block_on_the_chart_size():
+    rb5 = pd.Timestamp("2026-12-08 12:40")
+    assert f.running_at("2026-12-08T12:43:10", rb5, 5, 5) == rb5
+    assert f.running_at("2026-12-08T12:43:10", rb5, 30, 5) == pd.Timestamp("2026-12-08 12:15")
+    assert f.running_at("2026-12-08T12:43:10", None, 30, 5) is None      # session over
+    assert f.running_at(None, rb5, 30, 5) is None
+
+
+def test_window_charts_use_the_picked_block(monkeypatch):
+    _opt_frames(monkeypatch)
+    monkeypatch.setattr(f, "opt_sessions", lambda code, day, e, w: [D1, D2])
+    latest = {"e": EXP, "t": "2026-11-06T09:35:00"}
+    df = f.frame(_session(20))
+    seen = {}
+
+    def pick(st, where, kind, key, label, opts, default, **k):
+        if label == "Time block":
+            seen[key] = opts
+            return 30
+        return "Line"
+    monkeypatch.setattr(f, "_pick", pick)
+    st = _Stub()
+    f._driver_window(st, "NIFTY", latest, df, [25000.0, 25200.0], 25000.0, 5, None, "", {},
+                     "2 sessions", blk_where=st)
+    assert "if_drv_blk_NIFTY_2 sessions" in seen and "(30 min blocks)" in st.all
+    # without a place for the picker: the window's own size, as before
+    st = _Stub()
+    f._driver_window(st, "NIFTY", latest, df, [25000.0, 25200.0], 25000.0, 5, None, "", {},
+                     "2 sessions")
+    assert "(15 min blocks)" in st.all
+
+
+# ── charts keep their spec text between readings (user, 8 Dec 2026: crosshair) ──────────
+def _tiny_chart(vals):
+    import altair as alt
+    d = pd.DataFrame({"t": pd.date_range("2026-12-08 09:15", periods=len(vals), freq="5min"),
+                      "v": vals})
+    return alt.Chart(d).mark_line().encode(x="t:T", y="v:Q")
+
+
+def test_stable_spec_names_data_by_position_so_new_data_keeps_the_text():
+    a, b = f.stable_spec(_tiny_chart([1, 2, 3])), f.stable_spec(_tiny_chart([1, 2, 4]))
+    assert list(a["datasets"]) == ["ds0"] and a["data"] == {"name": "ds0"}
+    assert a["datasets"]["ds0"] != b["datasets"]["ds0"]              # the data moved ...
+    a.pop("datasets"), b.pop("datasets")
+    assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)   # ... the text did not
+
+
+def test_show_chart_sends_the_stable_spec_and_falls_back_on_a_stub():
+    seen = {}
+
+    class S:
+        def vega_lite_chart(self, spec, **k):
+            seen["spec"], seen["k"] = spec, k
+    f._show_chart(S(), _tiny_chart([1, 2]), key="x", width="stretch")
+    assert "ds0" in seen["spec"]["datasets"] and seen["k"] == {"key": "x", "width": "stretch"}
+    st = _Stub()                                    # no vega_lite_chart: the chart itself
+    f._show_chart(st, _tiny_chart([1, 2]))
+    assert len(st.specs) == 1
+
+
+def test_hour_end_holds_for_the_hour_on_the_0915_clock():
+    T = pd.Timestamp
+    assert f.hour_end(T("2026-12-08 09:15")) == T("2026-12-08 10:15")
+    assert f.hour_end(T("2026-12-08 10:10")) == T("2026-12-08 10:15")
+    assert f.hour_end(T("2026-12-08 10:15")) == T("2026-12-08 11:15")
+    assert f.hour_end(T("2026-12-08 15:15")) == T("2026-12-08 15:30")   # capped at the close
+
+
+# ── Nifty 50 panel over the per-strike grid (user, 8 Dec 2026) ────────────────────────────
+def _spot_rows(pairs):
+    return pd.DataFrame([{"t": pd.Timestamp(f"2026-12-08 {hm}"), "u": u, "K": 1.0}
+                         for hm, u in pairs])
+
+
+def test_index_blocks_open_at_the_previous_close_and_wick_from_the_readings():
+    df = _spot_rows([("09:16", 100), ("09:20", 104), ("09:28", 102),
+                     ("09:31", 103), ("09:35", 99), ("09:44", 101)])
+    ix = f.index_blocks(df, 15, running=pd.Timestamp("2026-12-08 09:30"))
+    a, b = ix.iloc[0], ix.iloc[1]
+    assert (a.o, a.h, a.l, a.c, a.n, a.dir) == (100, 104, 100, 102, 3, "up")
+    assert (b.o, b.h, b.l, b.c, b.dir) == (102, 103, 99, 101, "down")     # open = prev close
+    assert not a.forming and b.forming
+    assert a.b_lo <= a.b_hi and b.xa < pd.Timestamp("2026-12-08 09:30") < b.xb
+    assert f.index_blocks(None, 15).empty and f.index_blocks(pd.DataFrame(), 15).empty
+
+
+def test_index_window_blocks_sit_on_the_joined_axis_with_the_date():
+    d1 = _spot_rows([("09:16", 100), ("09:20", 101)])
+    d2 = _spot_rows([("09:16", 110), ("09:20", 111)])
+    d1["t"] = d1["t"] - pd.Timedelta(days=1)
+    ix = f.index_window_blocks(pd.concat([d1, d2]), [dt.date(2026, 12, 7), dt.date(2026, 12, 8)], 15)
+    assert list(ix["day"]) == ["2026-12-07", "2026-12-08"]
+    assert ix["t"].iloc[0] == f.SYN0 and ix["t"].iloc[1] == f.SYN0 + pd.Timedelta(minutes=f.SESSION_MIN + 45)
+    assert ix["o"].iloc[1] == 110                       # a session opens at its own first reading
+    assert ix["hm"].iloc[1] == "08 Dec 09:15" and ix["span"].iloc[1].startswith("Tue 08 Dec")
+
+
+def test_stacked_spec_links_the_index_and_the_grid_through_one_selection():
+    import altair as alt
+    sel = f.hover_sel()
+    d = pd.DataFrame({"t": pd.date_range("2026-12-08 09:15", periods=3, freq="15min"),
+                      "v": [1.0, 2.0, 3.0], "strike": ["A"] * 3})
+    xs = alt.Scale()
+    top = alt.layer(alt.Chart().mark_line().encode(x="t:T", y="v:Q"),
+                    *f._crosshair(xs, alt.Axis(), "v", alt.Scale(), alt.Axis(), sel=sel), data=d)
+    grid = alt.layer(alt.Chart().mark_rule().encode(y=alt.datum(0)),
+                     *f._crosshair(xs, alt.Axis(), "v", alt.Scale(), alt.Axis(), by="strike",
+                                   sel=sel), data=d).facet(facet="strike:N", columns=2)
+    sp = f.stacked_spec(top, grid)
+    assert len(sp["params"]) == 1 and len(sp["params"][0]["views"]) == 2
+    # both views named in the selection are the hover bands (rects), not another layer
+    names = {}
+    for part in (sp["vconcat"][0]["layer"], sp["vconcat"][1]["spec"]["layer"]):
+        for ly in part:
+            names[ly.get("name")] = ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]
+    assert all(names.get(v) == "rect" for v in sp["params"][0]["views"])
+    assert set(sp["datasets"]) == {"ix0", "ds0"}
+
+
+def test_joined_wicks_carry_the_same_shift_as_the_line():
+    nd = pd.DataFrame({"K": [1.0, 1.0], "block": pd.to_datetime(["2026-12-07 09:15", "2026-12-08 09:15"]),
+                       "t": pd.to_datetime(["2000-01-03 09:15", "2000-01-03 16:15"]),
+                       "level": [10.0, -90.0], "d_level": [10.0, 5.0], "y0": [0.0, -95.0],
+                       "effect": ["small move"] * 2})
+    w = pd.DataFrame({"K": [1.0, 1.0], "block": nd["block"], "n_hi": [12.0, 8.0],
+                      "n_lo": [-1.0, 4.0], "n_read": [3, 3]})
+    c = f._driver_candles(nd, w, 15)
+    # day 2 is shifted -95 (level -90 vs its own 5): its readings 4..8 become -91..-87
+    assert c["w_hi"].iloc[1] == -87.0 and c["w_lo"].iloc[1] == -95.0
+    assert c["w_hi"].iloc[0] == 12.0                                    # day 1 untouched
