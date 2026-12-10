@@ -4451,7 +4451,10 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
                 st.caption(f"⚡ No unusual block yet today — {note}; no block of "
                            f"{TOP_MIN_ABS}+ contracts to list either.")
                 return al
-            with st.container(border=True):
+            # a dropdown, closed: a quiet day has nothing flagged (user, 10 Dec 2026). The
+            # label stays fixed so Streamlit keeps it open across reruns once opened.
+            with st.expander("⚡ No unusual block yet today — rank the day's blocks "
+                             "(top 5 / 10 / 20 / 50)", expanded=False):
                 _top_box(st, code, stt_all, mins, center, bmap, latest, df, note)
         return al
     # a flagged day: no separate ⚡ list — it repeated lines the 📊 ranking already shows
@@ -6596,30 +6599,35 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                 except Exception as exc:                     # noqa: BLE001 - never block the grids
                     st.caption(f"Futures chart not shown: {type(exc).__name__}: {exc}")
         ectx = _expiry_ctx(st)
-        for side, title in (("CE", "CALLS"), ("PE", "PUTS")):
-            d = stt[stt["side"] == side]
-            if side == "PE":
-                # the index level between the two grids: calls above it, puts below
-                _index_expiry_row(st, code, latest, ectx, "_twin")
-            st.markdown(f"**{title}**" + (f" · expiry {ectx['label'](ectx['exp'])}"
-                                          if ectx else ""))
-            _state_grid(st, d, order, x_enc, n, Y_W, 40 * len(ks))
-        st.markdown(":green-background[ helps the index UP ] &nbsp; "
-                    ":red-background[ pushes the index DOWN ] &nbsp; "
-                    ":gray-background[ no clear effect ] &nbsp; **faded = can't tell who** "
-                    "(most cells: the colour is then only the premium, i.e. the index)")
-        st.caption(
-            "**Buyers in** = new longs (they paid) · **Writers in** = new shorts (they sold the "
-            "option) · **Writers out** = shorts buying back · **Buyers out** = longs selling."
-            + (" Codes: **B+** buyers in · **W+** writers in · **W−** writers out · "
-               "**B−** buyers out." if 14 < n <= 80 else "")
-            + " **Green = helps the index up** (calls: buyers in, writers out; puts: writers "
-            "in, buyers out). '·' = quiet, '?' = unclear. Hover a cell for the numbers. A "
-            "column that turns the index bar's colour on both sides is mostly the candle "
-            f"showing through. **A column is labelled by its start**, like a candle: '13:15' "
-            f"= 13:15–{(dt.datetime(2000, 1, 1, 13, 15) + dt.timedelta(minutes=mins)):%H:%M}, "
-            "the change between the last reading before 13:15 and the last reading in it. "
-            "The 09:15 column counts from yesterday's close; the newest column is 'so far'.")
+        # CALLS / PUTS grids in a dropdown, closed (user, 10 Dec 2026); fixed label so an
+        # opened one stays open across reruns. The index + expiry row between them has a
+        # twin above the 📊 ranking, so closing this hides no control.
+        with st.expander("🟩🟥 CALLS / PUTS grids — who moved each strike, block by block",
+                         expanded=False):
+            for side, title in (("CE", "CALLS"), ("PE", "PUTS")):
+                d = stt[stt["side"] == side]
+                if side == "PE":
+                    # the index level between the two grids: calls above it, puts below
+                    _index_expiry_row(st, code, latest, ectx, "_twin")
+                st.markdown(f"**{title}**" + (f" · expiry {ectx['label'](ectx['exp'])}"
+                                              if ectx else ""))
+                _state_grid(st, d, order, x_enc, n, Y_W, 40 * len(ks))
+            st.markdown(":green-background[ helps the index UP ] &nbsp; "
+                        ":red-background[ pushes the index DOWN ] &nbsp; "
+                        ":gray-background[ no clear effect ] &nbsp; **faded = can't tell who** "
+                        "(most cells: the colour is then only the premium, i.e. the index)")
+            st.caption(
+                "**Buyers in** = new longs (they paid) · **Writers in** = new shorts (they sold the "
+                "option) · **Writers out** = shorts buying back · **Buyers out** = longs selling."
+                + (" Codes: **B+** buyers in · **W+** writers in · **W−** writers out · "
+                   "**B−** buyers out." if 14 < n <= 80 else "")
+                + " **Green = helps the index up** (calls: buyers in, writers out; puts: writers "
+                "in, buyers out). '·' = quiet, '?' = unclear. Hover a cell for the numbers. A "
+                "column that turns the index bar's colour on both sides is mostly the candle "
+                f"showing through. **A column is labelled by its start**, like a candle: '13:15' "
+                f"= 13:15–{(dt.datetime(2000, 1, 1, 13, 15) + dt.timedelta(minutes=mins)):%H:%M}, "
+                "the change between the last reading before 13:15 and the last reading in it. "
+                "The 09:15 column counts from yesterday's close; the newest column is 'so far'.")
         _backward_grids(st, df, ks, mins, by, center, order, pick, Y_W, klab, expiry_day)
 
         # 2) the day added up, per strike
