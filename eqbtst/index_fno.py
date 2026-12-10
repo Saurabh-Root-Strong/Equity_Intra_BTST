@@ -65,6 +65,7 @@ from urllib.parse import quote
 import numpy as np
 import pandas as pd
 
+from . import fyers_chain as fc
 from . import index_mgmt as im
 
 CODES = ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
@@ -162,6 +163,22 @@ def max_pain(ce_oi: dict, pe_oi: dict) -> float | None:
     return float(K[int(np.argmin(pay))])
 
 
+MP_N = 50                # max pain over this many LISTED strikes either side of the ATM
+
+
+def chain_mp(ce: dict, pe: dict, spot: float | None) -> float | None:
+    """Max pain over the ATM and MP_N listed strikes either side — the window Fyers' chain
+    serves (options-chain-v3 is capped at 101 strikes). NSE's whole chain is cut to the same
+    window so one day's max-pain line means one thing whichever feed served each reading
+    (10 Dec 2026: Bank Nifty whole-chain 64,000 vs 64,200 over the window, same minute)."""
+    ks = sorted(set(ce) & set(pe)) or sorted(set(ce) | set(pe))
+    if spot and ks:
+        keep = set(window(ks, pick_atm(ks, spot), MP_N))
+        ce = {k: v for k, v in ce.items() if k in keep}
+        pe = {k: v for k, v in pe.items() if k in keep}
+    return max_pain({k: v[2] for k, v in ce.items()}, {k: v[2] for k, v in pe.items()})
+
+
 def parse_chain(j, expiry: dt.date) -> dict:
     """One expiry of NSE's v3 chain -> dict. Raises im.NseError when unusable."""
     rec = (j or {}).get("records") or {}
@@ -200,8 +217,7 @@ def parse_chain(j, expiry: dt.date) -> dict:
               sum(v[2] or 0 for v in pe.values()), sum(v[4] or 0 for v in pe.values())]
     return dict(ts=_ts(rec.get("timestamp")), spot=spot, expiry=expiry, ce=ce, pe=pe,
                 strikes=both, tot=tc,
-                mp=max_pain({k: v[2] for k, v in ce.items()}, {k: v[2] for k, v in pe.items()}),
-                fetched=_now())
+                mp=chain_mp(ce, pe, spot), fetched=_now())
 
 
 def pick_atm(strikes, spot: float) -> float | None:
@@ -380,6 +396,17 @@ _GEN_ATTR = "_eqbtst_index_fno_gen"
 _LOCK_STALE = 60.0
 _HEAL = {"at": 0.0, "refresh_seen": 0.0}
 _BEAT = [0.0]
+# A Streamlit hot-reload leaves the OLD copy of this module alive wherever another module
+# holds it (index_mgmt's `_fno`). Each copy's ensure_poller saw the other's thread as foreign
+# and replaced it, so two copies of _S took turns writing. 10 Dec 2026 09:45:58: the copy that
+# had sat idle 5 minutes woke, judged all four Fyers chains "frozen" on its own stale state,
+# reset the NSE client and logged NSE's 09:44:49 reading after Fyers' 09:45:54 (time ran
+# backwards in the log). Now the NEWEST copy owns the thread, and the last logged stamp per
+# file and expiry lives on `sys`, shared by every copy.
+_LOADED_AT = time.time()
+if _LOADED_AT > getattr(sys, "_eqbtst_index_fno_newest", 0.0):
+    sys._eqbtst_index_fno_newest = _LOADED_AT
+_LOG_LAST: dict = sys.__dict__.setdefault("_eqbtst_fno_log_last", {})
 
 
 def _client() -> im.NseClient:
@@ -622,13 +649,46 @@ def _day_open_writer(code: str, now: dt.datetime) -> float | None:
     return v
 
 
+def _chain_read(code: str, expiry: dt.date, client=None) -> dict:
+    """One expiry's chain: Fyers while it serves (fyers_chain — 09:15-15:30, token alive,
+    budget left), else NSE in the same call. Same dict either way; Fyers' carries src."""
+    why = ("NSE client given" if client is not None
+           else fc.why_not() or fc.blocked(code, expiry))
+    if why is None:
+        try:
+            ch = fc.fetch(code, expiry)
+            fc.note(code, "fyers")
+            return ch
+        except fc.FyersChainError as exc:
+            why = f"Fyers failed: {exc}"
+            _log_error("fyers", f"{code} {expiry}: {exc}")
+    ch = parse_chain((client or _client()).get(_CHAIN.format(sym=code, exp=_exp_str(expiry))),
+                     expiry)
+    fc.note(code, "nse", why)
+    return ch
+
+
+def _fyers_trading(s: dict, key: str, fp: int, today: dt.date) -> bool:
+    """May a Fyers row be logged? Its stamp is the fetch time, so a holiday's frozen chain
+    would look live. Yes once NSE's futures stamp is today's, or once the Fyers numbers for
+    this expiry have moved since the day's first Fyers reading (NSE itself down)."""
+    if ((s.get("fut") or {}).get("t") or "")[:10] == today.isoformat():
+        return True
+    seen = s.setdefault("fy_seen", {})
+    k = (today.isoformat(), key)
+    if k not in seen:
+        seen[k] = {"fp": fp, "moved": False}
+    elif seen[k]["fp"] != fp:
+        seen[k]["moved"] = True
+    return seen[k]["moved"]
+
+
 def poll_chain(code: str, expiry: dt.date, client=None) -> bool:
     s = _st(code)
     key = expiry.isoformat()
     s["chain_at"][key] = time.time()
     try:
-        j = (client or _client()).get(_CHAIN.format(sym=code, exp=_exp_str(expiry)))
-        ch = parse_chain(j, expiry)
+        ch = _chain_read(code, expiry, client)
     except Exception as exc:                                 # noqa: BLE001
         s["err"] = f"chain {key}: {exc}"
         # once per expiry per hour: a far expiry NSE serves nearly empty (Fin Nifty Dec on
@@ -641,6 +701,8 @@ def poll_chain(code: str, expiry: dt.date, client=None) -> bool:
     ts = ch["ts"] or ch["fetched"]
     day_open = _day_open_writer(code, _now()) if ts.date() == _now().date() else None
     row = compact(ch, anchor=day_open)
+    if ch.get("src") == "fyers":
+        row["fs"] = "fyers"          # served by Fyers (live feed; "src" marks IMPORTED days)
     if day_open:
         row["o"], row["os"] = day_open, "nse"
     try:
@@ -667,10 +729,15 @@ def poll_chain(code: str, expiry: dt.date, client=None) -> bool:
                 s["last_t"][key] = last.get("t") if last else None
                 s["log_fp"][key] = _fp(last) if last else None
             # a new reading = NSE's numbers moved (never just its clock), not older than the last
-            if row["t"] and s["log_fp"].get(key) != fp and (
-                    s["last_t"][key] is None or row["t"] >= s["last_t"][key]):
+            # row in the file — whichever module copy wrote it (_LOG_LAST). A Fyers -> NSE
+            # fallback therefore waits until NSE's stamp (1-2 min behind) passes Fyers' last
+            # fetch time: an older reading after a newer one would run the chart backwards.
+            floor = max(s["last_t"][key] or "", _LOG_LAST.get((str(p), key)) or "")
+            if row["t"] and s["log_fp"].get(key) != fp and row["t"] >= floor and (
+                    row.get("fs") != "fyers" or _fyers_trading(s, key, fp, today)):
                 im._append(p, row)
                 s["last_t"][key], s["log_fp"][key] = row["t"], fp
+                _LOG_LAST[(str(p), key)] = row["t"]
         elif ts.date() == today and CLOSE_FROM <= ts.time() <= dt.time(16, 30):
             _save_close(code, key, row)
     _save_latest(code)
@@ -783,6 +850,8 @@ def reconcile_day(code: str, day: dt.date) -> list | None:
         rows = chain_log(code, day, e)
         if not rows or rows[-1]["t"][11:16] < RECONCILE_MIN_END.strftime("%H:%M"):
             continue
+        if rows[-1].get("src") == "fyers":       # an imported day: another feed's live OI,
+            continue                             # kept out of NSE's live-vs-official record
         live = rows[-1]
         tied = opt_tie(live, off.get(e) or {})
         if not tied:
@@ -896,7 +965,7 @@ def _heartbeat() -> None:
         return
     _BEAT[0] = time.time()
     out = {"written": _now().isoformat(timespec="seconds"), "writer_pid": os.getpid(),
-           "indices": {}}
+           "indices": {}, "feed": fc.status()}
     with _LOCK:
         for code, s in _S.items():
             out["indices"][code] = dict(
@@ -943,12 +1012,15 @@ def _maybe_heal() -> None:
     # or yesterday's expired contract, goes 'stale' by design and reset the NSE session
     # every 2 minutes all day.) Stale = NSE's numbers have not changed for HEAL_AFTER, or
     # the last successful read is that old — a frozen feed with a ticking clock counts.
-    stale = []
+    stale, fy_frozen = [], []
     with _LOCK:
         for code, s in _S.items():
             k = s.get("nearest")
             row = s["chain"].get(k) if k else None
-            if not row:
+            # only chains THIS state is polling: a copy that sat idle (a superseded module
+            # after a hot-reload, or a writer that just took the lock) holds old rows whose
+            # age says nothing about the feed
+            if not row or time.time() - s["chain_at"].get(k, 0.0) > 3 * CHAIN_EVERY:
                 continue
             f = row.get("f")
             changed = s["changed_at"].get(k)
@@ -956,6 +1028,13 @@ def _maybe_heal() -> None:
             same_for = time.time() - changed if changed else 0.0
             if max(read_age, same_for) > HEAL_AFTER:
                 stale.append(f"{code} {k}")
+                if row.get("fs") == "fyers" and same_for > HEAL_AFTER:
+                    fy_frozen.append((code, k))
+    for code, k in fy_frozen:
+        # Fyers answering "ok" with numbers that no longer move: hand THIS chain to NSE (its
+        # back-off retries Fyers after 1, 2, 5, 10 minutes)
+        fc._failed("Fyers chain numbers frozen", (code, k))
+        _log_error("fyers", f"frozen: {code} {k}")
     if stale:
         _HEAL["at"] = time.time()
         _reset_client("chain stale or frozen: " + ", ".join(stale[:4]))
@@ -970,6 +1049,8 @@ def _cycle() -> None:
     now = _now()
     live = capture_window(now)
     today = now.date()
+    # Fyers serving: nearest every 30 s (60 s if the budget would not last); else NSE's 60 s
+    fast_every = fc.fast_every(now) if live and fc.why_not(now) is None else CHAIN_EVERY
     for code in CODES:
         s = _st(code)
         viewing, view_exp = _viewing(code)
@@ -986,14 +1067,17 @@ def _cycle() -> None:
         # A weekday holiday: NSE keeps serving the last session's chain all day. After
         # 09:20, a nearest-expiry stamp from an earlier date means shut -> every 5 minutes.
         near = s["chain"].get(s["nearest"]) if s["nearest"] else None
-        shut = bool(live and near and near.get("t") and near["t"][:10] < today.isoformat()
-                    and now.time() >= dt.time(9, 20))
+        fut_t = (s.get("fut") or {}).get("t") or ""
+        # (a Fyers chain row is stamped at fetch time, so NSE's futures stamp says it too)
+        shut = bool(live and now.time() >= dt.time(9, 20) and (
+            (near and near.get("t") and near["t"][:10] < today.isoformat())
+            or (fut_t and fut_t[:10] < today.isoformat())))
         if (viewing and view_exp and view_exp not in targets
                 and view_exp in s["expiries"] and view_exp >= today):
             targets.append(view_exp)
         for i, e in enumerate(targets):
             fast = i == 0 or (viewing and e == view_exp)
-            every = ((HOLIDAY_EVERY if shut else CHAIN_EVERY if fast else OTHER_EVERY)
+            every = ((HOLIDAY_EVERY if shut else fast_every if fast else OTHER_EVERY)
                      if live else IDLE_EVERY)
             if _due(s["chain_at"].get(e.isoformat(), 0.0), every):
                 poll_chain(code, e)
@@ -1012,6 +1096,10 @@ def _loop(gen: float) -> None:
                 # writer scans, rate-limited inside, and it never raises into capture
                 from . import index_alerts
                 index_alerts.tick()
+                # the Intraday board's REAL volume on NSE: one bulk quote a minute, written by
+                # this always-on writer whether or not the board is open (nse_tape)
+                from . import nse_tape
+                nse_tape.tick()
         except Exception as exc:                             # noqa: BLE001
             _log_error("loop", f"{type(exc).__name__}: {exc}")
         time.sleep(3.0 + random.random())
@@ -1023,6 +1111,8 @@ def ensure_poller() -> None:
         return                           # never poll NSE or take the live lock from a test
     with _LOCK:
         t = getattr(sys, "_eqbtst_index_fno_thread", None)
+        if _LOADED_AT < getattr(sys, "_eqbtst_index_fno_newest", 0.0):
+            return                       # a superseded copy (see _LOADED_AT): never steal
         if t is not None and t.is_alive() and getattr(t, "_owner", None) is _S:
             return
         try:
@@ -1222,10 +1312,22 @@ def day_coverage(code: str, day: dt.date, now: dt.datetime | None = None) -> dic
         except (OSError, ValueError):
             pass
     hit = _COVER.get(key)
-    if hit and hit.get("sig") == sig and hit.get("tol") == COVER_TOL:
+    if not (hit and hit.get("sig") == sig):
+        # another process (index_fno_fyers' import) may have graded it since this one
+        # loaded the store: read it again before parsing a whole log
+        try:
+            disk = json.loads(store.read_text(encoding="utf-8"))
+            if key in disk:
+                _COVER[key] = hit = disk[key]
+        except (OSError, ValueError):
+            pass
+    if hit and hit.get("sig") == sig and hit.get("tol") == COVER_TOL and "src" in hit:
         return hit
-    cov = session_coverage(_densest_stamps(im._load_jsonl(path)), day)
+    rows = im._load_jsonl(path)
+    cov = session_coverage(_densest_stamps(rows), day)
     cov["sig"], cov["tol"] = sig, COVER_TOL
+    # 'fyers' = a day imported from Tradebot's capture (index_fno_fyers), named in the list
+    cov["src"] = "fyers" if rows and all(r.get("src") == "fyers" for r in rows) else "nse"
     _COVER[key] = cov
     try:
         tmp = store.with_suffix(f".{os.getpid()}.tmp")
@@ -1254,6 +1356,8 @@ def coverage_note(cov: dict, live: bool = False) -> str:
 
 
 _EXPS: dict = {}         # path -> (mtime, size, sorted expiries)
+_EXPS_DISK: dict = {}    # "CODE_YYYYMMDD" -> {"sig": [name, size], "e": [...]}; finished days
+EXPS_FILE = "expiries.json"
 
 
 def logged_expiries(code: str, day: dt.date) -> list:
@@ -1269,9 +1373,40 @@ def logged_expiries(code: str, day: dt.date) -> list:
     hit = _EXPS.get(path)
     if hit and hit[0] == sig:
         return hit[1]
+    # finished days also on disk (expiries.json): ~110 imported sessions a code made every
+    # restart re-parse each old log here — prev_expiry / opt_sessions ask of EVERY day
+    past = day < _now().date()
+    key, dsig = f"{code}_{day:%Y%m%d}", [path.name, sig[1]]
+    if past:
+        if _EXPS_DISK.get("_dir") != str(DATA_DIR):     # another folder (tests): its own file
+            _EXPS_DISK.clear()
+            try:
+                _EXPS_DISK.update(json.loads((DATA_DIR / EXPS_FILE).read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                pass
+            _EXPS_DISK["_dir"] = str(DATA_DIR)
+        d = _EXPS_DISK.get(key)
+        if not (d and d.get("sig") == dsig):         # written since by another process?
+            try:
+                d = json.loads((DATA_DIR / EXPS_FILE).read_text(encoding="utf-8")).get(key)
+                if d:
+                    _EXPS_DISK[key] = d
+            except (OSError, ValueError):
+                d = None
+        if d and d.get("sig") == dsig:
+            _EXPS[path] = (sig, d["e"])
+            return d["e"]
     rows = _rows(path) if day == _now().date() else im._load_jsonl(path)
     out = sorted({r.get("e") for r in rows if r.get("e")})
     _EXPS[path] = (sig, out)
+    if past and out:
+        _EXPS_DISK[key] = {"sig": dsig, "e": out}
+        try:
+            tmp = (DATA_DIR / EXPS_FILE).with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(_EXPS_DISK), encoding="utf-8")
+            os.replace(tmp, DATA_DIR / EXPS_FILE)
+        except OSError:
+            pass
     return out
 
 
@@ -5136,6 +5271,7 @@ def _fut_price_panel(g: pd.DataFrame, xs, x_axis, prev_px, tip):
 FUT_STYLES = ("Candles", "Line")
 FUT_CANDLE_W = 0.40       # half a candle's width, as a share of the block
 FUT_PX_H_C = 280          # candles need more height than a line to show their wicks
+IX_LINE_COLOR = "#ffd54f"   # the index line inside the per-strike panels
 FUT_UP, FUT_DN, FUT_FLAT = "#22b864", "#e04848", "#8a93a3"
 FUT_DOJI = 0.004          # a body thinner than this share of the panel's range is drawn this thick
 
@@ -5183,11 +5319,27 @@ def stable_spec(chart, prefix: str = "ds") -> dict:
     return spec
 
 
+# the session + expiry on screen, per script-run thread (each browser tab runs its own):
+# _show_chart adds it to every chart key, so picking another date or expiry builds FRESH
+# charts instead of the browser patching the old day's chart in place — a past date's price
+# panel came up empty with the axes of the new day (user, 9 Dec 2026)
+_CHART_SALT = threading.local()
+
+
+def chart_salt(day=None, expiry=None) -> str:
+    """Set (with day) or read the chart-key suffix for this run."""
+    if day is not None:
+        _CHART_SALT.v = f"{day}_{expiry or ''}"
+    return getattr(_CHART_SALT, "v", "")
+
+
 def _show_chart(st, chart, **kw):
     """st.altair_chart with a spec that stays the same text between readings (see
     stable_spec), so a new reading updates the chart's data in place instead of rebuilding
     it — the crosshair, tooltip and hover survive. A stand-in without vega_lite_chart (tests)
     gets the chart itself."""
+    if kw.get("key") and chart_salt():
+        kw["key"] = f"{kw['key']}@{chart_salt()}"
     if not hasattr(st, "vega_lite_chart"):
         return st.altair_chart(chart, **kw)
     try:
@@ -5195,46 +5347,6 @@ def _show_chart(st, chart, **kw):
     except Exception:                                        # noqa: BLE001 - never lose the chart
         return st.altair_chart(chart, **kw)
     return st.vega_lite_chart(spec, **kw)
-
-
-def stacked_spec(top, grid) -> dict:
-    """`top` above `grid` (a facet) as ONE Vega-Lite spec whose crosshair selection spans
-    both — hovering either marks the same block in both. Built by hand: Altair's own
-    vconcat moved the shared selection onto the grid's zero line and dropped the top
-    chart's hover band (seen 8 Dec 2026), so hovering would not have linked. Each part is
-    converted on its own (stable dataset names: 'ix' / 'ds'), the top part's selection is
-    renamed to the grid's, and one selection lists both parts' hover views."""
-    a, b = stable_spec(top, "ix"), stable_spec(grid, "ds")
-    pa, pb = a.pop("params", []), b.pop("params", [])
-    data = {**a.pop("datasets", {}), **b.pop("datasets", {})}
-    for d in (a, b):
-        d.pop("$schema", None)
-    params = list(pb)
-    if pa and pb:
-        txt = json.dumps(a).replace(json.dumps(pa[0]["name"]), json.dumps(pb[0]["name"]))
-        a = json.loads(txt)
-        params[0] = {**pb[0], "views": list(pa[0].get("views", [])) + list(pb[0].get("views", []))}
-    else:
-        params += pa
-    spec = {"vconcat": [a, b], "spacing": 14,
-            "resolve": {"scale": {"x": "independent", "y": "independent",
-                                  "color": "independent"}},
-            "datasets": data}
-    if params:
-        spec["params"] = params
-    return spec
-
-
-def _show_spec(st, spec: dict, **kw):
-    """A hand-built spec (stacked_spec) on the page; a stand-in without vega_lite_chart
-    (tests) gets an object whose to_dict() is the spec."""
-    if hasattr(st, "vega_lite_chart"):
-        return st.vega_lite_chart(spec, **kw)
-
-    class _Spec:
-        def to_dict(self):
-            return spec
-    return st.altair_chart(_Spec(), **kw)
 
 
 def hover_sel():
@@ -5267,7 +5379,7 @@ def _crosshair(xs, x_axis, y_field: str, ysc, y_ax, fmt: str = ",.0f", data=None
     band: under the pointer they would otherwise steal it (pointerout → flicker)."""
     import altair as alt
     C = (lambda: alt.Chart(data)) if data is not None else alt.Chart  # noqa: E731
-    # sel given = shared with another panel (the index panel over the strike grid)
+    # sel given = shared with another chart's crosshair
     sel = sel if sel is not None else hover_sel()
     x = alt.X("t:T", title=None, axis=x_axis, scale=xs)
     y = alt.Y(f"{y_field}:Q", title=None, scale=ysc, axis=y_ax)
@@ -5755,6 +5867,12 @@ def fut_win_mins(window: str, mins: int) -> int:
 
 
 BLK_AUTO = "auto"
+# EVERY Time block starts at 5 min (user, 10 Dec 2026): the page's own block (grids, heatmap,
+# ranked blocks, alerts box), the drill-down table, and each chart's 'auto' on Today — 'auto'
+# copies the page's block. Fyers reads the nearest chain every 30 s, so a 5-min block holds
+# ~10 readings (~5 when NSE stands in). Windows of 2+ sessions keep coarsening by themselves
+# under 'auto' (window_mins), and sizes over WIN_MAX_BLOCKS per panel are never offered.
+BLOCK_DEFAULT = 5
 WIN_MAX_BLOCKS = 400          # blocks per panel a block size may give (5 min x 5 sessions = 375)
 
 
@@ -6199,9 +6317,10 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                  "pressure: the strike's IV change with the index-move slide along the smile "
                  "taken out — buyers paying up lift it, writers selling vol press it. OI up + "
                  "IV pressure up = buying; OI up + IV pressure down = writing.") or "premium"
-        mins = c2.segmented_control("Time block", list(BLOCKS), default=15,
+        mins = c2.segmented_control("Time block", list(BLOCKS), default=BLOCK_DEFAULT,
                                     key=f"if_dblk_{code}",
-                                    format_func=lambda x: "1 hr" if x == 60 else f"{x} min") or 15
+                                    format_func=lambda x: "1 hr" if x == 60 else f"{x} min"
+                                    ) or BLOCK_DEFAULT
         if by == "IV" and str(latest.get("e", ""))[:10] == str(latest.get("t", ""))[:10]:
             # 9 Nov 2026 (Nifty weekly expiry): with hours left IV jumps on any tick — the
             # 25,400 call showed +200 vol points of 'pressure' by 15:29. Not a read.
@@ -6441,10 +6560,15 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                        running_b, dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
         except Exception as exc:                             # noqa: BLE001 - never block the grids
             st.caption(f"Futures row not shown: {type(exc).__name__}: {exc}")
+        if not fut_rows and (latest or {}).get("src") == "fyers":
+            st.caption("📈 Index futures: not available for this imported session — the "
+                       "source (Tradebot's Fyers capture) has futures prices but no intraday "
+                       "futures OI, and drawing build-up / covering without it would invent it.")
         if fut_rows:
             with st.expander("📈 Index futures — OI through the day (build-up · covering · "
                              "unwinding)", expanded=True):
                 try:
+                    st.markdown("Session:" + session_tag(latest, fut_rows)[2:])
                     sty = _pick(st, st, "seg", f"if_fut_style_{code}", "Chart",
                                 list(FUT_STYLES), FUT_STYLES[0],
                                 help="Candles = one candle per block for price and for OI "
@@ -6595,6 +6719,7 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         px, tags = price_note(code, latest, ks, now_,
                               bool(st.session_state.get("if_view_now"))
                               if hasattr(st, "session_state") else False)
+        px = session_tag(latest) + px             # which day + expiry, on every heading
         try:
             dcw, dcb = st.columns([3, 2])
         except Exception:                                    # noqa: BLE001 - stub / no columns
@@ -6609,17 +6734,12 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                               "estimate).") or FUT_WINDOWS[0]
         except Exception:                                    # noqa: BLE001 - stub / no widgets
             dwin = FUT_WINDOWS[0]
-        try:
-            _pc = prev_close(code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
-        except Exception:                                    # noqa: BLE001 - no line, no harm
-            _pc = None
-        ixinfo = {"name": DISPLAY.get(code, code), "prev_close": _pc}
         if dwin == "Today":
             dm = _blk_pick(st, dcb, f"if_drv_blk_{code}_Today", mins, 1)
             if dm == mins:
                 _driver_panels(st, net_driver(stt), ks, center, mins, blocks, span,
                                {(k, b) for k, _, b in flagged}, running_b, px, tags, df, stt,
-                               ixinfo=ixinfo)
+                               ix_name=DISPLAY.get(code, code))
             else:
                 # the chart's own block size: states re-cut for these strikes only; ⚡ marks
                 # stay with the page's size (they judge the whole ladder at that size)
@@ -6628,12 +6748,13 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                 _driver_panels(st, net_driver(sd), ks, center, dm, [],
                                "1 hr" if dm == 60 else f"{dm} min", set(),
                                running_at(df["t"].max() if len(df) else None, running_b, dm,
-                                          mins), px, tags, df, sd, ixinfo=ixinfo)
+                                          mins), px, tags, df, sd,
+                               ix_name=DISPLAY.get(code, code))
                 st.caption("⚡ unusual marks show only on the page's own Time block "
                            f"({span}); the grids above keep it too.")
         else:
             _driver_window(st, code, latest, df, ks, center, mins, running_b, px, tags, dwin,
-                           blk_where=dcb, ixinfo=ixinfo)
+                           blk_where=dcb)
         net = strike_panels(df, ks, "OI change since yesterday", mins)
         if not net.empty:
             net = (net.pivot_table(index=["t", "K"], columns="side", values="v")
@@ -6658,6 +6779,32 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
             "index (t −1.4 to +1.5). **Fresh %** (OI change ÷ volume) is the solid number: "
             "only 7-24% of a block's volume becomes positions — the rest is intraday churn. "
             "Description of positioning, not a signal.")
+
+
+def session_tag(latest: dict, fut_rows: list | None = None) -> str:
+    """' · Fri 27 Nov 2026 · options expiry 01 Dec' for the section headings, so a chart says
+    which session and expiry it shows (user, 8 Dec 2026: picked 27 Nov, could not tell). With
+    fut_rows: the futures heading instead, naming the monthly contracts and, when the option
+    expiry on screen is a weekly, that index futures have no weekly (empty when no date)."""
+    try:
+        day = dt.date.fromisoformat(str(latest.get("t", ""))[:10])
+    except ValueError:
+        return ""
+    try:
+        exp = dt.date.fromisoformat(str(latest.get("e", ""))[:10])
+    except ValueError:
+        exp = None
+    out = f" · **{day:%a %d %b %Y}**"
+    if fut_rows is None:
+        return out + (f" · options expiry **{exp:%d %b}**" if exp else "")
+    futs = sorted({e for r in fut_rows for e in (r.get("F") or {})})
+    if futs:
+        out += " · contracts " + ", ".join(
+            f"{dt.date.fromisoformat(e):%d %b}" for e in futs[:2])
+    if exp and futs and exp.isoformat() not in futs:
+        out += (f" · options expiry {exp:%d %b} is a weekly — index futures are monthly "
+                "only, so they show the nearest months")
+    return out
 
 
 def price_note(code: str, latest: dict, ks: list, now, rewound: bool = False) -> tuple:
@@ -6994,55 +7141,6 @@ def index_window_blocks(reads: pd.DataFrame | None, sessions: list, mins: int,
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
 
-def _index_panel(ix: pd.DataFrame, xs, x_axis, candles: bool, sel, name: str,
-                 prev_close=None, when: str | None = None, height: int = 260):
-    """The index's own panel above the per-strike grid (user, 8 Dec 2026: 'add Nifty 50 in
-    this'): same blocks, same time axis, same width as a strike panel, and the SAME crosshair
-    selection — hovering any strike marks the block here, and the other way round.
-    ix = index_blocks rows with t (the x: block start, or the joined axis' time), span, hm."""
-    import altair as alt
-    ysc = alt.Scale(zero=False, nice=True, padding=14)
-    y_ax = alt.Axis(format=",.0f", labelFontSize=FUT_AX_FONT, labelColor=FUT_AX_COLOR,
-                    tickCount=6, grid=True, gridOpacity=FUT_GRID)
-    x = alt.X("t:T", title=None, axis=x_axis, scale=xs)
-    ix = ix.copy()
-    ix["i_ohlc"] = [" · ".join(f"{v:,.2f}" for v in (r.o, r.h, r.l, r.c))
-                    + f"  ({int(r.n)} reading{'s' if int(r.n) != 1 else ''})"
-                    for r in ix.itertuples()]
-    ix["i_move"] = [f"{r.c - r.o:+,.2f} this block".replace("-", "−")
-                    + (f" · {r.c - prev_close:+,.2f} vs prev close".replace("-", "−")
-                       if prev_close else "") for r in ix.itertuples()]
-    ix["i_head"] = ix["span"].astype(str) + f" · {name}"
-    tip = [alt.Tooltip("i_head:N", title="block"),
-           alt.Tooltip("i_ohlc:N", title="O·H·L·C"),
-           alt.Tooltip("i_move:N", title="move")]
-    col = alt.Color("dir:N", legend=None, scale=alt.Scale(
-        domain=["up", "down", "flat"], range=[FUT_UP, FUT_DN, FUT_FLAT]))
-    op = alt.condition("datum.forming", alt.value(0.45), alt.value(1.0))
-    layers = []
-    if prev_close:
-        layers.append(alt.Chart().mark_rule(color="#8a93a3", strokeDash=[3, 3])
-                      .encode(y=alt.datum(float(prev_close))))
-    if candles:
-        layers += [
-            alt.Chart().mark_rule(strokeWidth=1.5).encode(
-                x=x, y=alt.Y("l:Q", title=None, scale=ysc, axis=y_ax), y2="h:Q",
-                color=col, opacity=op, tooltip=tip),
-            alt.Chart().mark_bar().encode(
-                x=alt.X("xa:T", title=None, axis=x_axis, scale=xs), x2="xb:T",
-                y=alt.Y("b_lo:Q", title=None, scale=ysc, axis=y_ax), y2="b_hi:Q",
-                color=col, opacity=op, tooltip=tip)]
-    else:
-        layers.append(alt.Chart().mark_line(color="#ffd54f", strokeWidth=2).encode(
-            x=x, y=alt.Y("c:Q", title=None, scale=ysc, axis=y_ax),
-            detail="day:N" if "day" in ix else alt.Undefined, tooltip=tip))
-    layers += _crosshair(xs, x_axis, "c", ysc, y_ax, ",.2f", tip=tip, when=when, sel=sel)
-    return (alt.layer(*layers, data=ix)
-            .properties(width=560, height=height,
-                        title=alt.TitleParams(f"{name} (index)", fontSize=12,
-                                              fontWeight="bold", color="#ffd54f")))
-
-
 def _driver_candles(nd: pd.DataFrame, wicks: pd.DataFrame, mins: int,
                     running=None) -> pd.DataFrame:
     """Candle fields on the per-strike frame: open = the previous block's level (y0), close =
@@ -7229,7 +7327,7 @@ def strike_window(code: str, day: dt.date, expiry: str, ks: list, mins: int, ses
 
 def _driver_window(st, code: str, latest: dict, df: pd.DataFrame, ks: list, center,
                    page_mins: int, running_b, px: str, tags: dict, window: str,
-                   blk_where=None, ixinfo: dict | None = None) -> None:
+                   blk_where=None) -> None:
     """The per-strike panels over several sessions of the expiry on screen. blk_where = where
     the chart's own Time block picker goes (None: the window's auto size)."""
     expiry = str(latest.get("e", ""))[:10]
@@ -7264,10 +7362,13 @@ def _driver_window(st, code: str, latest: dict, df: pd.DataFrame, ks: list, cent
     x_axis = _syn_axis([(d, None) for d in sess], mins)
     since = f"the close before {sess[0]:%d %b}"
     span = f"{mins} min" if mins < 60 else "1 hr"
-    ix = index_window_blocks(reads, sess, mins, rb) if ixinfo else None
+    try:
+        ix = index_window_blocks(reads, sess, mins, rb)
+    except Exception:                                        # noqa: BLE001 - the line is extra
+        ix = None
     _driver_panels(st, nd, ks, center, mins, [], span, set(), rb, px, tags, reads, states,
                    win=dict(xs=xs, x_axis=x_axis, window=window, since=since, ix=ix),
-                   ixinfo=ixinfo)
+                   ix_name=DISPLAY.get(code, code))
     st.caption(
         f"**{len(sess)} sessions of the {expiry} expiry joined** ({sess[0]:%d %b} – "
         f"{sess[-1]:%d %b}), {span} blocks, nights cut out. Each strike's line counts calls − "
@@ -7287,7 +7388,7 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
                    span: str, flagged: set | None = None, running=None, px: str = "",
                    tags: dict | None = None, reads: pd.DataFrame | None = None,
                    states: pd.DataFrame | None = None, win: dict | None = None,
-                   ixinfo: dict | None = None) -> None:
+                   ix_name: str = "index") -> None:
     """Calls − puts OI change per strike. Each block is one SEGMENT of the line, coloured by
     what that block's change did to the index (both sides counted); only the three biggest
     moves per strike are labelled with who drove them.
@@ -7393,6 +7494,21 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
                                               9 if candles else 13)
                           or alt.Undefined)
     x = alt.X("t:T", title=None, axis=x_axis, scale=xs_d)
+    # the index itself in every panel, on its own right-hand axis (user, 9 Dec 2026): each
+    # block's last reading, on the same block clock (joined views: the window's index rows)
+    try:
+        ixb = win.get("ix") if win is not None else index_blocks(reads, mins, running)
+        if ixb is not None and len(ixb):
+            ixb = ixb.copy()
+            if "t" not in ixb:
+                ixb["t"] = pd.to_datetime(ixb["block"])
+            ixb = ixb.drop_duplicates("t").set_index("t")
+            nd["ix"] = nd["t"].map(ixb["c"]).astype(float)
+            nd["ixday"] = (nd["t"].map(ixb["day"]) if "day" in ixb else "")
+            nd.loc[eod, "ix"] = np.nan                  # a night link is not a block
+    except Exception:                                        # noqa: BLE001 - the line is extra
+        pass
+    has_ix = "ix" in nd and nd["ix"].notna().any()
     try:
         nd = driver_details(nd, states)
     except Exception:                                        # noqa: BLE001 - details are extra
@@ -7416,6 +7532,8 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
         tip.append(alt.Tooltip("t_ohlc:N", title="candle O·H·L·C"))
     tip += [alt.Tooltip("t_calls:N", title="CALLS"), alt.Tooltip("t_puts:N", title="PUTS"),
             alt.Tooltip("t_who:N", title="who? (can't tell unless ✓)")]
+    if has_ix:
+        tip.append(alt.Tooltip("ix:Q", title=f"{ix_name} (block end)", format=",.2f"))
     ysc = alt.Scale(zero=False, nice=True, padding=22)      # headroom for the labels
     y_ax_l = alt.Axis(format="~s", labelFontSize=10)
     y = alt.Y("level:Q", title=None, scale=ysc, axis=y_ax_l)
@@ -7469,9 +7587,8 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
         body_layers = [hole, wick, body]
         end = end.encode(y=y)
         lab_up, lab_dn = lab_up.encode(y=y), lab_dn.encode(y=y)
-    hsel = hover_sel()                       # one crosshair for the index panel + every strike
     hair = _crosshair(xs_d, x_axis, "level", ysc, y_ax_c if candles else y_ax_l, "+,.0f",
-                      tip=tip, when="hm" if win else None, by="strike", sel=hsel)
+                      tip=tip, when="hm" if win else None, by="strike")
     extra = []
     if win is not None:
         extra = [alt.Chart().transform_filter("datum.eod")
@@ -7480,42 +7597,29 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
                             align="left")
                  .encode(x=x, y=alt.Y("ym:Q", title=None, scale=ysc), text="eodlab:N",
                          tooltip=tip)]
-    ch = (alt.layer(zero, *body_layers, end, lab_up, lab_dn, *extra, *hair, data=nd)
-          .properties(width=560, height=260 if candles else 210)
+    inner = alt.layer(zero, *body_layers, end, lab_up, lab_dn, *extra, *hair)
+    if has_ix:
+        # under the candles (the hover bands stay on top), its own scale on the right;
+        # straight block-to-block segments (a smoothed curve invents moves between readings)
+        ix_line = (alt.Chart().transform_filter("isValid(datum.ix)")
+                   .mark_line(color=IX_LINE_COLOR, strokeWidth=1.4, opacity=0.75)
+                   .encode(x=x, y=alt.Y("ix:Q", title=None,
+                                        scale=alt.Scale(zero=False, nice=True, padding=10),
+                                        axis=alt.Axis(orient="right", format=",.0f",
+                                                      labelColor=IX_LINE_COLOR,
+                                                      labelFontSize=10, tickCount=5,
+                                                      grid=False)),
+                           detail="ixday:N"))
+        inner = alt.layer(ix_line, inner).resolve_scale(y="independent")
+    ch = inner.properties(data=nd)
+    ch = (ch.properties(width=560, height=260 if candles else 210)
           .facet(facet=alt.Facet("strike:N", sort=order, title=None,
                                  header=alt.Header(labelFontSize=12, labelFontWeight="bold")),
                  columns=2)
           .resolve_scale(y="independent").resolve_axis(x="independent"))
-    # the index itself on top, same clock and width as a strike panel (user, 8 Dec 2026)
-    ixp = None
-    if ixinfo:
-        try:
-            if win is not None:
-                ix = win.get("ix")
-            else:
-                ix = index_blocks(reads, mins, running)
-                if len(ix):
-                    ix["t"] = ix["block"]
-                    ix["span"] = block_span(ix["block"], mins, ix["block"].min(),
-                                            running).values
-            if ix is not None and len(ix):
-                ixp = _index_panel(ix, xs_d, x_axis, candles, hsel, ixinfo.get("name", ""),
-                                   ixinfo.get("prev_close") if win is None else None,
-                                   "hm" if win else None, 200 if candles else 170)
-        except Exception:                                    # noqa: BLE001 - never lose the grid
-            ixp = None
     # keyed by style: a new key = a fresh chart in the browser (the Candles / Line switch did
     # not repaint the old one, 6 Dec 2026)
-    ckey = f"drv_{style}" + (f"_{win['window']}" if win else "")
-    shown = False
-    if ixp is not None:
-        try:
-            _show_spec(st, stacked_spec(ixp, ch), key=ckey + "_ix")
-            shown = True
-        except Exception:                                    # noqa: BLE001 - grid alone, as before
-            shown = False
-    if not shown:
-        _show_chart(st, ch, key=ckey)
+    _show_chart(st, ch, key=f"drv_{style}" + (f"_{win['window']}" if win else ""))
     if candles:
         st.caption(
             f"**Candles: one per {span} block per strike.** Each candle runs from where calls − "
@@ -8000,8 +8104,10 @@ def freshness(latest: dict, fut: dict | None, rows: list, live: bool,
                changed_age=age(c_chg) if live else None,
                fut_stamp=f_stamp, fut_age=age(f_stamp), fut_read_age=age(f_read),
                drawn=now, open=open_now,
+               src="Fyers" if latest.get("fs") == "fyers" else "NSE",
                next_chain=None if c_read is None or not open_now
-               else max(0.0, CHAIN_EVERY - age(c_read)),
+               else max(0.0, (fc.FAST_EVERY if latest.get("fs") == "fyers" else CHAIN_EVERY)
+                        - age(c_read)),
                next_fut=None if f_read is None or not open_now
                else max(0.0, FUT_EVERY - age(f_read)),
                logged=len(rows or []),
@@ -8062,7 +8168,8 @@ def _freshness_body(st, latest: dict, fut: dict | None, rows: list, live: bool):
         c = st.columns(4)
         if f["chain_stamp"]:
             c[0].markdown(
-                f"{lv[f['chain_level']]} **Option chain** · NSE time "
+                f"{lv[f['chain_level']]} **Option chain** · "
+                + ("Fyers read " if f["src"] == "Fyers" else "NSE time ") +
                 f"**{f['chain_stamp']:%H:%M:%S}**  \n:gray[{ago(f['chain_age'])}"
                 + (f" · numbers changed {ago(f['changed_age'])}" if f["changed_age"] is not None
                    else "") + "]")
@@ -8136,6 +8243,7 @@ def _view_now(st) -> dt.datetime:
 
 
 def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
+    chart_salt(day, expiry)                  # every chart key below carries this session
     rows = chain_log(code, day, expiry)
     st.session_state["if_view_now"] = None    # the timer sets it below when pulled back
     lat = load_latest(code) if live else {}
@@ -8205,13 +8313,16 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
     if not pinned:
         _freshness(st, latest, fut, rows, live, code, expiry)
     if rows and rows[0].get("src") == "fyers":
-        st.warning(
-            "🧪 **Test data — Tradebot's Fyers capture, not NSE's feed.** Imported with "
-            "`python -m eqbtst.index_fno_fyers` so the page can be tried on a real session "
-            f"({rows[0]['t'][11:16]}–{rows[-1]['t'][11:16]}). Differences: 51 strikes per "
-            "reading (max pain and whole-chain PCR cover those only), no bid/ask (IV from last "
-            "prices), no index futures, gaps where the VM missed readings. Remove with "
-            "`python -m eqbtst.index_fno_fyers remove`. Live capture is unaffected.")
+        st.info(
+            "🔁 **Imported session — Tradebot's Fyers capture, not NSE's own feed** (this page "
+            "logged NSE from 9 Nov 2026; earlier sessions come from Tradebot, imported with "
+            "`python -m eqbtst.index_fno_fyers`). Readings "
+            f"{rows[0]['t'][11:16]}–{rows[-1]['t'][11:16]}, thinned to ~1 a minute. What differs: "
+            "the **nearest expiry only**; 51 strikes around the money (max pain and whole-chain "
+            "PCR cover those only); no bid/ask, so IV comes from last prices; OI is the live, "
+            "provisional figure, as on NSE's live feed; **no index futures** (Fyers serves no "
+            "intraday futures OI, and the futures chart is built on it); gaps where the capture "
+            "missed readings. Remove all imports with `python -m eqbtst.index_fno_fyers remove`.")
     if not rows:
         st.caption("Nothing logged for this session yet (the log runs 09:15-15:30 on trading "
                    "days). The table shows NSE's latest chain; the 'since first reading' "
@@ -8404,13 +8515,14 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
     # volume has no 'each reading' (a 1-minute difference of a cumulative count is mostly
     # noise and NSE's stamp steps ~1 min), so it gets its own key and options
     pblk = k3.segmented_control(
-        "Time block", list(BLOCKS) if is_vol else ["each reading", *BLOCKS], default=5,
+        "Time block", list(BLOCKS) if is_vol else ["each reading", *BLOCKS],
+        default=BLOCK_DEFAULT,
         key=f"if_pblk_{code}" + ("_v" if is_vol else ""),
         format_func=lambda x: x if isinstance(x, str) else ("1 hr" if x == 60 else f"{x} min"),
         help="Blocks count from 09:15 (an hour = 09:15-10:15 ..., as NSE's hourly candles). "
              "Lines show the LAST reading of each block, so the block still running ends at "
              "now. Volume = contracts traded in the block. 'Each reading' = every ~1-min "
-             "read, nothing smoothed.") or 5
+             "read, nothing smoothed.") or BLOCK_DEFAULT
     pmin = None if isinstance(pblk, str) else int(pblk)
     shared = k2.toggle("Same scale on every strike", value=True, key=f"if_shared_{code}",
                        help="On: panels compare with each other. Off: each panel zooms to its "
@@ -8419,10 +8531,11 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
                   shared, pmin)
 
     st.subheader("Where positions were opened and closed — by block")
-    mins = st.segmented_control("Time block", list(BLOCKS), default=15, key=f"if_blk_{code}",
+    mins = st.segmented_control("Time block", list(BLOCKS), default=BLOCK_DEFAULT,
+                                key=f"if_blk_{code}",
                                 format_func=lambda x: "1 hr" if x == 60 else f"{x} min",
                                 help="Blocks count from 09:15: an hour = 09:15-10:15, "
-                                     "10:15-11:15 ... 15:15-15:30.") or 15
+                                     "10:15-11:15 ... 15:15-15:30.") or BLOCK_DEFAULT
     _heatmap(st, oi_blocks(df, strikes, mins), strikes, atm_now, mins)
     st.caption("Each cell = contracts opened (blue) or closed (red) at that strike in that "
                "block. The first block counts from yesterday's close, so the opening rush is "
@@ -8525,12 +8638,44 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
 _RECON_AT: list = [0.0]
 
 
+def _fyers_meter(st) -> None:
+    """Fyers Data-API calls used / remaining today (user, 10 Dec 2026), refreshed every 30 s.
+    The page's own fragment so the count moves without redrawing the charts."""
+    def body():
+        try:
+            u = fc.usage()
+        except Exception as exc:                             # noqa: BLE001
+            st.caption(f"Fyers API meter unavailable: {exc}")
+            return
+        used, cap, left = u["used"], u["cap"], u["left"]
+        if u["capped"]:
+            head = (f"🚫 **Fyers API: daily limit reached at {u['cap_at']}** — {used:,} used, "
+                    f"**0 of {cap:,} left** (broker's reply). Option chains run on NSE until the "
+                    f"daily reset.")
+        else:
+            head = (f"📶 **Fyers API today: {used:,} used · {left:,} remaining** of {cap:,} "
+                    f"(broker's daily cap) · page budget {u['budget']:,} → "
+                    f"**{u['budget_left']:,}** left before it switches to NSE")
+        st.progress(min(1.0, used / cap) if cap else 0.0, text=head)
+        src = ("**Fyers serving** — nearest expiry every "
+               f"{u['every']:.0f} s" if u["why_not"] is None else f"**NSE serving** — {u['why_not']}")
+        st.caption(f"{src} · projected by 15:30 ≈ **{u['projected']:,}** calls · "
+                   + ("" if u["token_ok"] else "⚠️ ") + u["token"]
+                   + " · counted on this PC; Tradebot and the Intraday board no longer use "
+                   "this login, so it is the account's use.")
+    if hasattr(st, "fragment"):
+        st.fragment(run_every="30s")(body)()
+    else:
+        body()
+
+
 def render_page(st) -> None:
     """The Index F&O Management lane. `st` is injected (this module never imports streamlit)."""
     st.title("📊 Index F&O Management — the option chain, strike by strike")
     st.markdown("🧭 **No arrow on this page.** It shows where calls and puts are being opened "
-                "and closed on the 17 strikes around the money, live from NSE. It does not "
-                "forecast — see 'How to read this page'.")
+                "and closed on the 17 strikes around the money, live from Fyers (NSE when "
+                "Fyers cannot serve). It does not forecast — see 'How to read this page'.")
+    _fyers_meter(st)
     with st.expander("How to read this page"):
         st.markdown(HELP)
     ensure_poller()
@@ -8558,8 +8703,9 @@ def render_page(st) -> None:
         if d == "live":
             return ("Today (live)" if c.get("pct") is None or not c.get("n")
                     else f"Today (live) · {c['pct']:.0f}% captured so far")
-        return (f"{d:%a %d %b %Y} (logged)" if c.get("pct") is None
-                else f"{d:%a %d %b %Y} · {c['pct']:.0f}% captured")
+        tag = " · Fyers import" if c.get("src") == "fyers" else ""
+        return (f"{d:%a %d %b %Y} (logged){tag}" if c.get("pct") is None
+                else f"{d:%a %d %b %Y} · {c['pct']:.0f}% captured{tag}")
 
     pick = st.selectbox("Session", opts, index=0, key=f"if_day_{code}", format_func=_day_label,
                         help="The % is the share of 09:15–15:30 the log holds for the nearest "

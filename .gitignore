@@ -31,3 +31,9 @@ data/index_fno/
 data/fyers_calls.json
 data/fyers_calls.json.tmp
 data/candle_cache/
+
+# Fyers access token (SECRET) - minted by Tradebot/fyers_auth.py, read by eqbtst only
+data/secrets/
+
+# NSE bulk-quote tape (runtime data, nse_tape.py)
+data/nse_tape/

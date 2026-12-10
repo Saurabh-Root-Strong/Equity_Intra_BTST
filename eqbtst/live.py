@@ -32,25 +32,62 @@ import requests
 from . import config, data, indicators, regime
 
 
-# ── Tradebot token reuse ──────────────────────────────────────────────────────
-def _token():
-    p = str(config.TRADEBOT_DIR)
-    if p not in sys.path:
-        sys.path.insert(0, p)
-    from tradebot.adapters.broker import token          # type: ignore
-    return token
+# ── Fyers token (a plain file; Tradebot's code is no longer imported) ─────────────────
+# Fyers tokens die at a fixed ~06:00 IST cutoff (once at 00:30) — not 24 h after issue.
+_TOKEN_MARGIN_S = 300           # less life than this left = not usable (re-login first)
+
+
+def _read_token() -> str:
+    try:
+        return Path(config.FYERS_TOKEN_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _token_claims(raw: str) -> dict:
+    import base64
+    import json
+    part = raw.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+
+def fyers_token_status() -> dict:
+    """The REAL Fyers token state: {"usable", "describe", "left_s"}. Never raises."""
+    raw = _read_token()
+    try:
+        c = _token_claims(raw)
+    except Exception:                                           # noqa: BLE001
+        return {"usable": False, "left_s": None,
+                "describe": f"Fyers token: unreadable or missing ({config.FYERS_TOKEN_FILE})"}
+    exp, iat = float(c.get("exp") or 0), float(c.get("iat") or 0)
+    left = exp - time.time()
+    fmt = "%d-%b %H:%M"
+    iss = dt.datetime.fromtimestamp(iat).strftime(fmt) if iat else "?"
+    end = dt.datetime.fromtimestamp(exp).strftime(fmt) if exp else "?"
+    life = (f"{int(left // 3600)}h {int(left % 3600 // 60)}m left" if left > 0 else
+            f"EXPIRED {int(-left // 3600)}h {int(-left % 3600 // 60)}m ago")
+    return {"usable": left > _TOKEN_MARGIN_S, "left_s": left,
+            "describe": f"Fyers token: issued {iss} -> expires {end} IST | {life}"}
+
+
+def board_on_nse() -> bool:
+    """The Intraday board's live data comes from NSE's website by choice (config.BOARD_FEED)."""
+    return config.BOARD_FEED != "fyers"
 
 
 def token_status() -> dict:
-    try:
-        t = _token()
-        return {"usable": t.is_usable(), "describe": t.describe()}
-    except Exception as e:
-        return {"usable": False, "describe": f"token module unavailable: {e}"}
+    """The BOARD's gate. With the board on NSE no token is needed, so it is always usable;
+    the real token is fyers_token_status()."""
+    if board_on_nse():
+        return {"usable": True, "describe": "Intraday board on NSE's website — the Fyers "
+                "budget is kept for the Index F&O option chains (EQBTST_BOARD_FEED=fyers "
+                "switches it back)"}
+    t = fyers_token_status()
+    return {"usable": t["usable"], "describe": t["describe"]}
 
 
 def _auth_header() -> str:
-    return _token().auth_header()
+    return f"{config.FYERS_APP_ID}:{_read_token()}"
 
 
 def fy_symbol(sym: str) -> str:
@@ -344,6 +381,9 @@ def data_quota_exhausted() -> str | None:
 def fyers_paused() -> str | None:
     """Why Fyers is not being asked right now (broker cap OR this board's own budget), for
     messages; None when it is."""
+    if board_on_nse():
+        return ("the Intraday board runs on NSE's website by choice — Fyers is kept for the "
+                "Index F&O option chains")
     m = data_quota_exhausted()
     if m:
         return m
@@ -386,9 +426,19 @@ def _all_pace() -> None:
         _ALL_LAST[0] = time.time()
 
 
+FNO_KINDS = frozenset({"chain"})     # what the Index F&O capture sends (eqbtst/fyers_chain.py)
+
+
 def _fyers_get(url: str, params: dict, timeout: float, kind: str) -> dict:
     """THE one way this package sends a Fyers Data call: counted, cap-aware. Returns the
-    parsed JSON; raises FyersCapped when not sent or refused with the daily cap."""
+    parsed JSON; raises FyersCapped when not sent or refused with the daily cap.
+
+    BOARD ON NSE (config.BOARD_FEED, 10 Dec 2026): every kind but the Index F&O chain is
+    refused here, unsent and uncounted, so each caller takes the NSE path it already has
+    for the daily cap."""
+    if kind not in FNO_KINDS and board_on_nse():
+        _mark_nse()
+        raise FyersCapped("board on NSE by choice")
     if _quota_skip():
         raise FyersCapped(data_quota_exhausted() or "eqbtst daily Fyers budget spent")
     for attempt in range(len(_THROTTLE_BACKOFF) + 1):
@@ -1155,6 +1205,29 @@ def _prior_15m(sym: str) -> pd.DataFrame:
     return out
 
 
+_NSE_KEPT: dict = {}            # sym -> the 15-min bucket its NSE bars were last cached in
+
+
+def _keep_nse_15m(sym: str, bars: pd.DataFrame) -> None:
+    """Merge today's NSE-built 15m bars into the 15m cache, once per symbol per 15-min bucket.
+    Never overwrites a broker bar: a session the cache already holds from Fyers is skipped."""
+    n = dt.datetime.now()
+    bucket = f"{n.date()} {n.hour:02d}:{n.minute // 15}"
+    if _NSE_KEPT.get(sym) == bucket:
+        return
+    _NSE_KEPT[sym] = bucket
+    try:
+        from . import nse_fallback as nf
+        old = nf.cache_get(sym)
+        day = bars["ts"].dt.date.max()
+        if not board_on_nse() and not old.empty and (old["ts"].dt.date == day).any() and \
+                (old.loc[old["ts"].dt.date == day, "volume"] > 0).any():
+            return             # a capped Fyers day: the broker's own bars for it stay
+        nf.cache_put(sym, bars)
+    except Exception:                                           # noqa: BLE001
+        pass
+
+
 def _fallback_candles(sym: str, tf: str, lookback_days: int) -> pd.DataFrame:
     """fetch_intraday's frame rebuilt WITHOUT Fyers, for when the daily cap is spent.
 
@@ -1196,9 +1269,23 @@ def _fallback_candles(sym: str, tf: str, lookback_days: int) -> pd.DataFrame:
             pts = nf.minute_points(sym)
             if tf in ("5m", "10m", "1m"):
                 out = nf.bars_from_points(pts, int(tf[:-1]))
+                if sym not in _INDEX_BARE:
+                    # REAL volume + value per bar from NSE's cumulative quote tape (nse_tape)
+                    from . import nse_tape
+                    out = nse_tape.with_volume(sym, out, int(tf[:-1]))
                 n_nse = len(out)
             else:
                 today15 = nf.bars_from_points(pts, 15)
+                if sym not in _INDEX_BARE:
+                    from . import nse_tape
+                    today15 = nse_tape.with_volume(sym, today15, 15)
+                # THE CACHE MUST KEEP GROWING WITHOUT FYERS. It used to be filled only by a
+                # successful broker fetch; with the board on NSE for good (10 Dec 2026) the
+                # newest cached day would freeze, _prior_15m would call it stale from the next
+                # session, and every 1h/2h/4h frame would go n/a for good. So today's NSE-built
+                # bars are kept too (volume 0, high/low from minute samples — as on screen).
+                if sym not in _INDEX_BARE and not today15.empty:
+                    _keep_nse_15m(sym, today15)
                 cached = _prior_15m(sym) if sym not in _INDEX_BARE else pd.DataFrame()
                 # NO PRIOR DAYS, NO COARSE FRAME. Today alone is ~6 hourly bars and 1-2 four-
                 # hour bars: enough to pass a "len >= 5" check and print a structure label, ATR
@@ -1315,9 +1402,9 @@ def _session_extras(sym: str, ref_close: float, ref_avg_vol: float | None = None
         out = {"trigger": trig, "trig_px": trig_px,
                "vwap": indicators.vwap(fine), "close30": close30}
         if _nse:
-            # NSE minute bars have NO volume: the bar VWAP above is just the last price, and
-            # the footprint trigger (a volume surge) cannot fire. Take NSE's published session
-            # VWAP and leave the 15:00-15:30 close estimate absent rather than fake it.
+            # NSE bars: volume comes from the quote tape (nse_tape) and can start late in the
+            # day; NSE's published session VWAP is the exact current figure. The 15:00-15:30
+            # close estimate is left absent rather than faked.
             from . import nse_fallback
             out["vwap"] = nse_fallback.symbol_vwap(sym)
             out["close30"] = None
@@ -3547,6 +3634,11 @@ def _first_formed(gf: pd.DataFrame, prev_close: float,
     tp = (h + l + c) / 3.0
     cv = np.cumsum(v)
     vwap = np.where(cv > 0, np.cumsum(tp * v) / np.where(cv > 0, cv, 1), c)   # running session VWAP
+    if "value" in d.columns:
+        # NSE-fed bars (nse_tape): the exchange's own value / volume. Before the tape's first
+        # snapshot there is no volume: the price leg cannot pass there (nan compares False).
+        from . import nse_tape
+        vwap = nse_tape.session_vwap_series(d)
     run_hi = np.maximum.accumulate(h)
     run_lo = np.minimum.accumulate(l)
     rng = run_hi - run_lo

@@ -1964,7 +1964,7 @@ if tf == "Intraday":
     # here instead would put three tiles above an error on a dead token -- the quotes need
     # the same token the gate is about to reject.
     _index_slot = st.container()
-    st.title("Live Intraday Board  ·  Fyers")
+    st.title("Live Intraday Board  ·  " + ("NSE" if live.board_on_nse() else "Fyers"))
     with st.expander("❓ How to use this board — purpose, the two lanes, where BTST-CARRY is"):
         st.markdown(HELP_INTRADAY)
     tok = live.token_status()
@@ -1995,6 +1995,19 @@ if tf == "Intraday":
         b = live.budget_status()
         cap, ours = b["cap"], b["ours"]
         kinds = " · ".join(f"{k} {n:,}" for k, n in sorted(b["by_kind"].items())) or "none yet"
+        if live.board_on_nse():
+            # FEED SPLIT (10 Dec 2026): this board reads NSE's website by choice; the Fyers
+            # budget is the Index F&O page's. Same limits as the old cap fallback.
+            st.caption(
+                f"🟦 **Source: NSE's website (by choice)** — Fyers is kept for the Index F&O "
+                f"option chains ({ours:,} of {cap:,} Fyers calls used today: {kinds}). Quotes, "
+                f"indices and 1D are full-fidelity; intraday bars = NSE's minute prices + REAL "
+                f"volume and VWAP from NSE's cumulative quote tape (recorded every minute by the "
+                f"capture job; NSE refreshes it every 2-4 min, so single 5m bars are lumpy but "
+                f"running totals are exact; the footprint trigger can fire only from the tape's "
+                f"first snapshot of the day). High/low from minute samples. Past-date Replay needs Fyers "
+                f"(already-fetched dates still open). `EQBTST_BOARD_FEED=fyers` switches back.")
+            return
         if b["capped"]:
             _others = (f" Before that this board had sent **{b['ours_at_cap']:,}**, so about "
                        f"**{b['others_at_cap']:,}** were spent by the login's other user(s) "

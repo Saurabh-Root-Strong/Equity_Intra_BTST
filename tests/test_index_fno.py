@@ -605,12 +605,63 @@ def test_heal_ignores_viewed_and_expired_chains(tmpdir_fno, monkeypatch):
                   "2026-11-05": {"f": "2026-11-05T15:30:00"}}
     s["nearest"] = "2026-11-09"
     s["changed_at"] = {"2026-11-09": __import__("time").time() - 30}
+    s["chain_at"] = {"2026-11-09": __import__("time").time() - 20}     # polled just now
     f._maybe_heal()
     assert resets == []
     # nearest expiry frozen (stamp ticking, numbers not) -> heal
     s["changed_at"]["2026-11-09"] = __import__("time").time() - f.HEAL_AFTER - 5
     f._maybe_heal()
     assert len(resets) == 1 and "frozen" in resets[0]
+
+
+def test_max_pain_uses_the_fyers_window_on_both_feeds():
+    """Fyers serves ATM +-50 listed strikes; NSE's whole chain is cut to the same window, so
+    far put OI outside it cannot move one feed's max pain and not the other's."""
+    row = lambda oi: (1.0, 0.0, oi, 0.0, 0.0, None, None, None)
+    ks = range(10000, 30001, 100)                       # 201 listed strikes, spot 20000
+    ce = {float(k): row(100.0) for k in ks}
+    pe = {float(k): row(100.0) for k in ks}
+    pe[30000.0] = row(5e6)                              # huge ITM put OI outside the window
+    whole = f.max_pain({k: v[2] for k, v in ce.items()}, {k: v[2] for k, v in pe.items()})
+    win = {k: v for k, v in ce.items() if 15000 <= k <= 25000}
+    assert f.chain_mp(ce, pe, 20000.0) == f.chain_mp(win, {k: pe[k] for k in win}, 20000.0)
+    assert whole != f.chain_mp(ce, pe, 20000.0)
+
+
+def test_heal_ignores_a_state_that_is_not_polling(tmpdir_fno, monkeypatch):
+    """10 Dec 2026 09:45:58: a module copy left idle by a hot-reload woke holding 5-minute-old
+    rows and called all four live Fyers chains 'frozen'. Old rows nobody is polling say
+    nothing about the feed."""
+    resets = []
+    monkeypatch.setattr(f, "_reset_client", lambda why: resets.append(why))
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 6, 11, 0))
+    monkeypatch.setattr(f, "_HEAL", {"at": 0.0, "refresh_seen": 9e12})
+    monkeypatch.setattr(f.fc, "_failed", lambda *a, **k: resets.append("fyers"))
+    now = __import__("time").time()
+    s = f._st("NIFTY")
+    s["chain"] = {"2026-11-09": {"f": "2026-11-06T10:54:00", "fs": "fyers"}}
+    s["nearest"] = "2026-11-09"
+    s["changed_at"] = {"2026-11-09": now - 360}
+    s["chain_at"] = {"2026-11-09": now - 360}                          # this copy went idle
+    f._maybe_heal()
+    assert resets == []
+
+
+def test_log_never_runs_backwards_across_module_copies(tmpdir_fno, monkeypatch):
+    """The same 09:45:58 event logged NSE's 09:44:49 reading after Fyers' 09:45:54: the idle
+    copy's own last stamp was old. The floor is shared on sys, so a second state (a fresh
+    _S here) still refuses an older reading."""
+    monkeypatch.setattr(f, "_now", lambda: dt.datetime(2026, 11, 6, 10, 5))
+    monkeypatch.setattr(f, "_LOG_LAST", {})
+    f.poll_chain("NIFTY", EXP, _Client([payload(ts="06-Nov-2026 10:03:00")]))
+    p = f._path("chain", "NIFTY", dt.date(2026, 11, 6))
+    n = len(p.read_text(encoding="utf-8").splitlines())
+    monkeypatch.setattr(f, "_S", {})               # another copy: its own, stale state
+    s = f._st("NIFTY")
+    s["last_t"][EXP.isoformat()], s["log_fp"][EXP.isoformat()] = "2026-11-06T09:40:00", None
+    moved = {("CE", 25000): 1500.0}
+    f.poll_chain("NIFTY", EXP, _Client([payload(ts="06-Nov-2026 10:01:00", oi=moved)]))
+    assert len(p.read_text(encoding="utf-8").splitlines()) == n
 
 
 def test_cycle_prunes_expired_and_slows_on_holiday(tmpdir_fno, monkeypatch):
@@ -754,7 +805,7 @@ def test_fyers_import_converts_units_and_tags(tmp_path, monkeypatch):
     monkeypatch.setattr(f, "DATA_DIR", tmp_path)
     monkeypatch.setattr(f, "_READ", {})
     monkeypatch.setattr(f.im, "_trading_years", lambda t, e: 5 / 252)
-    monkeypatch.setattr(fy, "_nearest_expiry", lambda code, day: EXP)
+    monkeypatch.setattr(fy, "_expiries", lambda code, day: [EXP])
     monkeypatch.setattr(fy, "_official", lambda code, day, e: pd.DataFrame(
         columns=["k", "s", "oi", "doi"]))
     recs, cds = [], []
@@ -776,15 +827,17 @@ def test_fyers_import_converts_units_and_tags(tmp_path, monkeypatch):
     ce, _ = f.row_sides(rows[0])
     assert ce[25000.0]["oi"] == 1001 and ce[25000.0]["doi"] == 1 and ce[25000.0]["vol"] == 11
     assert all(r["src"] == "fyers" and "v" in r for r in rows)
-    assert res["report"]["NIFTY"]["not_whole_lots"] == 0
+    assert res["report"]["NIFTY"]["not_whole_lots_pct"] == 0
 
 
-def test_no_fyers_calls():
+def test_fyers_only_through_the_chain_feed():
+    """Since 10 Dec 2026 Fyers is the chain's primary feed — but only via fyers_chain (counted,
+    budgeted, NSE fallback). index_fno itself never imports the broker layer directly."""
     import inspect
-    src = inspect.getsource(f)
     import re
-    # the page may SAY "Fyers" (the test-data banner); it must never import or call it
-    assert not re.search(r"import\s+.*\b(fyers\w*|live)\b|from\s+\.\s+import\s+.*\blive\b|fyers_apiv3", src)
+    src = inspect.getsource(f)
+    assert "from . import fyers_chain as fc" in src
+    assert not re.search(r"import\s+.*\blive\b|from\s+\.\s+import\s+.*\blive\b|fyers_apiv3", src)
 
 
 # ── the page renders end to end (Streamlit AppTest, synthetic log) ─────────────────────
@@ -3507,7 +3560,8 @@ def test_chart_style_switch_works(tmpdir_fno, monkeypatch):
     assert not calls and not at.exception
     assert not [b for b in at.button if b.key and "zoom" in b.key]      # removed, 7 Dec 2026
     assert not at.exception and not [e for e in at.error]
-    assert not [c for c in at.caption if "not shown" in c.value]
+    import re as _re                      # error captions: "... not shown: TypeName: msg"
+    assert not [c for c in at.caption if _re.search(r"not shown: [A-Z]\w+: ", c.value)]
 
 
 
@@ -3757,10 +3811,63 @@ def test_hour_end_holds_for_the_hour_on_the_0915_clock():
     assert f.hour_end(T("2026-12-08 15:15")) == T("2026-12-08 15:30")   # capped at the close
 
 
-# ── Nifty 50 panel over the per-strike grid (user, 8 Dec 2026) ────────────────────────────
+# ── joined views: wicks follow the line's per-session shift (8 Dec 2026) ──────────────────
+def test_joined_wicks_carry_the_same_shift_as_the_line():
+    nd = pd.DataFrame({"K": [1.0, 1.0], "block": pd.to_datetime(["2026-12-07 09:15", "2026-12-08 09:15"]),
+                       "t": pd.to_datetime(["2000-01-03 09:15", "2000-01-03 16:15"]),
+                       "level": [10.0, -90.0], "d_level": [10.0, 5.0], "y0": [0.0, -95.0],
+                       "effect": ["small move"] * 2})
+    w = pd.DataFrame({"K": [1.0, 1.0], "block": nd["block"], "n_hi": [12.0, 8.0],
+                      "n_lo": [-1.0, 4.0], "n_read": [3, 3]})
+    c = f._driver_candles(nd, w, 15)
+    # day 2 is shifted -95 (level -90 vs its own 5): its readings 4..8 become -91..-87
+    assert c["w_hi"].iloc[1] == -87.0 and c["w_lo"].iloc[1] == -95.0
+    assert c["w_hi"].iloc[0] == 12.0                                    # day 1 untouched
+
+
+# ── headings name the session + expiry on screen (user, 8 Dec 2026) ───────────────────────
+def test_session_tag_names_day_and_option_expiry():
+    s = f.session_tag({"t": "2026-11-27T15:29:23", "e": "2026-12-01"})
+    assert "Fri 27 Nov 2026" in s and "options expiry **01 Dec**" in s
+
+
+def test_session_tag_futures_flags_weekly_vs_monthly():
+    rows = [{"F": {"2026-12-29": [], "2027-01-25": [], "2027-02-23": []}}]
+    s = f.session_tag({"t": "2026-11-27T15:29:23", "e": "2026-12-01"}, rows)
+    assert "contracts 29 Dec, 25 Jan" in s and "Feb" not in s and "weekly" in s
+    s = f.session_tag({"t": "2026-11-27T15:29:23", "e": "2026-12-29"}, rows)
+    assert "weekly" not in s
+
+
+def test_session_tag_no_date_is_empty():
+    assert f.session_tag({}) == "" and f.session_tag({"t": ""}, []) == ""
+
+
+# ── chart keys carry the session, so a date switch builds fresh charts (9 Dec 2026) ───────
+def test_show_chart_key_carries_session_salt():
+    import altair as alt
+    seen = {}
+
+    class _St:
+        def vega_lite_chart(self, spec, **kw):
+            seen.update(kw)
+    ch = alt.Chart(pd.DataFrame({"a": [1]})).mark_point().encode(x="a:Q")
+    f.chart_salt("2026-12-07", "2026-12-08")
+    f._show_chart(_St(), ch, key="fut_px")
+    assert seen["key"] == "fut_px@2026-12-07_2026-12-08"
+    f.chart_salt("2026-12-09", "2026-12-15")
+    f._show_chart(_St(), ch, key="fut_px")
+    assert seen["key"] == "fut_px@2026-12-09_2026-12-15"
+    seen.clear()
+    f._show_chart(_St(), ch)                     # unkeyed stays unkeyed
+    assert "key" not in seen
+    f._CHART_SALT.v = ""                         # leave no salt for other tests
+
+# ── the index line inside every strike panel, right-hand axis (user, 9 Dec 2026) ─────────
 def _spot_rows(pairs):
     return pd.DataFrame([{"t": pd.Timestamp(f"2026-12-08 {hm}"), "u": u, "K": 1.0}
                          for hm, u in pairs])
+
 
 
 def test_index_blocks_open_at_the_previous_close_and_wick_from_the_readings():
@@ -3786,36 +3893,106 @@ def test_index_window_blocks_sit_on_the_joined_axis_with_the_date():
     assert ix["hm"].iloc[1] == "08 Dec 09:15" and ix["span"].iloc[1].startswith("Tue 08 Dec")
 
 
-def test_stacked_spec_links_the_index_and_the_grid_through_one_selection():
-    import altair as alt
-    sel = f.hover_sel()
-    d = pd.DataFrame({"t": pd.date_range("2026-12-08 09:15", periods=3, freq="15min"),
-                      "v": [1.0, 2.0, 3.0], "strike": ["A"] * 3})
-    xs = alt.Scale()
-    top = alt.layer(alt.Chart().mark_line().encode(x="t:T", y="v:Q"),
-                    *f._crosshair(xs, alt.Axis(), "v", alt.Scale(), alt.Axis(), sel=sel), data=d)
-    grid = alt.layer(alt.Chart().mark_rule().encode(y=alt.datum(0)),
-                     *f._crosshair(xs, alt.Axis(), "v", alt.Scale(), alt.Axis(), by="strike",
-                                   sel=sel), data=d).facet(facet="strike:N", columns=2)
-    sp = f.stacked_spec(top, grid)
-    assert len(sp["params"]) == 1 and len(sp["params"][0]["views"]) == 2
-    # both views named in the selection are the hover bands (rects), not another layer
-    names = {}
-    for part in (sp["vconcat"][0]["layer"], sp["vconcat"][1]["spec"]["layer"]):
-        for ly in part:
-            names[ly.get("name")] = ly["mark"]["type"] if isinstance(ly["mark"], dict) else ly["mark"]
-    assert all(names.get(v) == "rect" for v in sp["params"][0]["views"])
-    assert set(sp["datasets"]) == {"ix0", "ds0"}
+# ── Fyers history import, Jun–Nov 2026 (user, 9 Dec 2026) ──────────────────────────────────
+def _fy_src(tmp_path, day="2026-10-15", stamps=("03:46:00", "03:46:30", "03:47:05"),
+            oi_unit=65):
+    """A tiny Tradebot capture: NIFTY chain + 1-second candles, OI in shares."""
+    recs, cds = [], []
+    for i, ts in enumerate(pd.to_datetime([f"{day} {s}" for s in stamps], utc=True)):
+        for K in range(24000, 26001, 50):
+            for side in ("CE", "PE"):
+                recs.append(dict(ts=ts, symbol="NSE:NIFTY50-INDEX", strike=K, side=side,
+                                 ltp=100.0 + i, ltpch=1.0, oi=oi_unit * (1000 + i),
+                                 oich=65 * i, volume=65 * (10 + i), delta=0.5, iv=15.0,
+                                 expiry=1))
+        cds.append(dict(ts=ts, symbol="NSE:NIFTY50-INDEX", resolution="1sec", close=25010.0))
+    src = tmp_path / "src"
+    src.mkdir(exist_ok=True)
+    pd.DataFrame(recs).to_parquet(src / f"{day}_chain_snapshots.parquet")
+    pd.DataFrame(cds).to_parquet(src / f"{day}_candles.parquet")
+    return src
 
 
-def test_joined_wicks_carry_the_same_shift_as_the_line():
-    nd = pd.DataFrame({"K": [1.0, 1.0], "block": pd.to_datetime(["2026-12-07 09:15", "2026-12-08 09:15"]),
-                       "t": pd.to_datetime(["2000-01-03 09:15", "2000-01-03 16:15"]),
-                       "level": [10.0, -90.0], "d_level": [10.0, 5.0], "y0": [0.0, -95.0],
-                       "effect": ["small move"] * 2})
-    w = pd.DataFrame({"K": [1.0, 1.0], "block": nd["block"], "n_hi": [12.0, 8.0],
-                      "n_lo": [-1.0, 4.0], "n_read": [3, 3]})
-    c = f._driver_candles(nd, w, 15)
-    # day 2 is shifted -95 (level -90 vs its own 5): its readings 4..8 become -91..-87
-    assert c["w_hi"].iloc[1] == -87.0 and c["w_lo"].iloc[1] == -95.0
-    assert c["w_hi"].iloc[0] == 12.0                                    # day 1 untouched
+def _fy_env(tmp_path, monkeypatch, exps=("2026-10-20",)):
+    from eqbtst import index_fno_fyers as fy
+    monkeypatch.setattr(f, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(f, "_READ", {})
+    monkeypatch.setattr(f, "_COVER", {})
+    monkeypatch.setattr(f, "_EXPS", {})
+    monkeypatch.setattr(f.im, "_trading_years", lambda t, e: 5 / 252)
+    monkeypatch.setattr(f, "_dcm_open", lambda code, day: None)
+    monkeypatch.setattr(fy, "_expiries", lambda code, day: [dt.date.fromisoformat(e) for e in exps])
+    monkeypatch.setattr(fy, "_official", lambda code, day, e: pd.DataFrame(
+        columns=["k", "s", "oi", "doi"]))
+    return fy
+
+
+def test_fyers_thin_keeps_one_reading_a_minute():
+    from eqbtst import index_fno_fyers as fy
+    ts = [pd.Timestamp("2026-10-15 09:15:00") + pd.Timedelta(seconds=s)
+          for s in (0, 30, 56, 80, 112, 170)]
+    assert [x.second for x in fy.thin(ts)] == [0, 56, 52, 50]      # :00, :56, 1:52, 2:50
+
+
+def test_fyers_pick_expiry_matches_the_bhavcopy_or_refuses(monkeypatch):
+    from eqbtst import index_fno_fyers as fy
+    last = pd.DataFrame(dict(strike=[25000, 25000], side=["CE", "PE"], oi=[1100.0, 2100.0],
+                             oich=[100.0, 100.0]))                # yesterday 1000 / 2000
+    monkeypatch.setattr(fy, "_prev_day", lambda c, d: dt.date(2026, 10, 14))
+    e1, e2 = dt.date(2026, 10, 20), dt.date(2026, 10, 27)
+    off = {e1: [400.0, 500.0], e2: [1010.0, 1990.0]}              # the feed served the 2nd
+    monkeypatch.setattr(fy, "_official", lambda c, d, e: pd.DataFrame(
+        dict(k=[25000.0, 25000.0], s=["CE", "PE"], oi=off[e], doi=[0, 0])))
+    e, gap = fy.pick_expiry("NIFTY", dt.date(2026, 10, 15), last, [e1, e2])
+    assert e == e2 and abs(gap) < 1
+    off[e2] = [100.0, 100.0]                                      # neither within 15 %
+    e, gaps = fy.pick_expiry("NIFTY", dt.date(2026, 10, 15), last, [e1, e2])
+    assert e is None and set(gaps) == {e1, e2}
+
+
+def test_fyers_refuses_days_nse_did_not_trade(tmp_path, monkeypatch):
+    fy = _fy_env(tmp_path, monkeypatch, exps=())
+    res = fy.convert_day(dt.date(2026, 10, 15), _fy_src(tmp_path))
+    assert res["rows"] == {} and "did not trade" in res["report"]["NIFTY"]["skipped"]
+
+
+def test_fyers_refuses_stale_lots(tmp_path, monkeypatch):
+    fy = _fy_env(tmp_path, monkeypatch)
+    res = fy.convert_day(dt.date(2026, 10, 15), _fy_src(tmp_path, oi_unit=64))
+    assert res["rows"] == {} and "not whole lots" in res["report"]["NIFTY"]["skipped"]
+
+
+def test_fyers_import_writes_gz_never_over_nse_and_is_named(tmp_path, monkeypatch):
+    import gzip
+    fy = _fy_env(tmp_path, monkeypatch)
+    day = dt.date(2026, 10, 15)
+    src = _fy_src(tmp_path, stamps=("03:46:00", "03:47:00", "03:48:00"))
+    rep = fy.import_days([day], src=src, log=lambda *a: None)
+    gz = f._path("chain", "NIFTY", day).with_suffix(".jsonl.gz")
+    assert rep[str(day)]["NIFTY"]["written"] and gz.exists()
+    rows = [json.loads(x) for x in gzip.open(gz, "rt", encoding="utf-8")]
+    assert len(rows) == 3 and all(r["src"] == "fyers" for r in rows)
+    assert f.day_coverage("NIFTY", day)["src"] == "fyers"
+    assert f.logged_expiries("NIFTY", day) == ["2026-10-20"]
+    assert (tmp_path / f.EXPS_FILE).exists()                       # cached for the next start
+    rep = fy.import_days([day], src=src, log=lambda *a: None)      # re-run: nothing changes
+    assert "already imported" in rep[str(day)]["NIFTY"]["skipped"]
+    # a real NSE log is never touched, even with force
+    gz.unlink()
+    p = f._path("chain", "NIFTY", day)
+    p.write_text(json.dumps({"t": "2026-10-15T09:15:00", "e": "2026-10-20"}) + "\n",
+                 encoding="utf-8")
+    rep = fy.import_days([day], force=True, src=src, log=lambda *a: None)
+    assert "real NSE log" in rep[str(day)]["NIFTY"]["skipped"] and not gz.exists()
+
+
+def test_logged_expiries_disk_cache_survives_a_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(f, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(f, "_EXPS", {})
+    day = dt.date(2026, 10, 15)
+    f._path("chain", "NIFTY", day).write_text(
+        json.dumps({"t": "2026-10-15T09:15:00", "e": "2026-10-20"}) + "\n", encoding="utf-8")
+    assert f.logged_expiries("NIFTY", day) == ["2026-10-20"]
+    monkeypatch.setattr(f, "_EXPS", {})                            # a fresh process
+    monkeypatch.setattr(f.im, "_load_jsonl", lambda p: (_ for _ in ()).throw(AssertionError))
+    assert f.logged_expiries("NIFTY", day) == ["2026-10-20"]       # from expiries.json

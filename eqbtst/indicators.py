@@ -14,7 +14,13 @@ import pandas as pd
 
 
 def vwap(candles: pd.DataFrame) -> float:
-    """Session VWAP from intraday candles (typical price × volume, cumulative)."""
+    """Session VWAP from intraday candles (typical price × volume, cumulative). Candles that
+    carry the exchange's traded 'value' (NSE-fed bars, eqbtst/nse_tape.py) use value / volume —
+    NSE's own session VWAP — instead of the typical-price estimate."""
+    if "value" in candles.columns:
+        v, val = candles["volume"].to_numpy(float), candles["value"].to_numpy(float)
+        if v.sum() > 0 and val.sum() > 0:
+            return float(val.sum() / v.sum())
     tp = (candles["high"] + candles["low"] + candles["close"]) / 3.0
     v = candles["volume"].to_numpy(float)
     if v.sum() <= 0:

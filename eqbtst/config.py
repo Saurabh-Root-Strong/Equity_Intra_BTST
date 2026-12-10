@@ -42,6 +42,29 @@ FYERS_DAILY_CAP = int(os.environ.get("EQBTST_FYERS_DAILY_CAP", "5000"))
 EQBTST_FYERS_BUDGET = int(os.environ.get("EQBTST_FYERS_BUDGET", "0"))
 NIFTY_FYERS = "NSE:NIFTY50-INDEX"      # live index for the regime / relative strength
 
+# ── FEED SPLIT (user decision, 10 Dec 2026) ──────────────────────────────────────────
+# One Fyers login = 5,000 Data calls a day (Standard plan). They used to be shared by
+# Tradebot's capturer (~4,200/day) and this app's Intraday board (3,396 on 9 Dec), so the
+# cap ran out and the board fell back to NSE anyway. Now: Tradebot gets no token at all,
+# the Intraday board runs on NSE's website (the same fallback it used at the cap), and the
+# whole Fyers budget goes to the Index F&O page's option chains. Fyers serves no intraday
+# FUTURES OI, so index futures, the official 09:15 open and the 15:40 corrected close stay
+# on NSE. Either switch can be flipped back by environment variable, no code edit.
+BOARD_FEED = os.environ.get("EQBTST_BOARD_FEED", "nse").strip().lower()    # "nse" | "fyers"
+FNO_FEED = os.environ.get("EQBTST_FNO_FEED", "fyers").strip().lower()      # "fyers" | "nse"
+# Index F&O stops asking Fyers once this app has sent this many Data calls today (the
+# rest of the day is NSE). 4 nearest chains every 30 s + the far expiries every 3 min is
+# ~3,600 for a full session; the remaining ~500 below the cap absorb restarts and retries.
+FNO_FYERS_BUDGET = int(os.environ.get("EQBTST_FNO_FYERS_BUDGET", "4500"))
+# The token is minted by the browser login in Tradebot's folder (morning_token.bat ->
+# fyers_auth.py) but SAVED HERE, in eqbtst's own git-ignored data/secrets/. Tradebot's own
+# access_token.txt is retired, so no Tradebot program — dashboard, downloader, VM push,
+# legacy scripts — can reach Fyers, whatever is launched. Read as a plain file.
+FYERS_TOKEN_FILE = Path(os.environ.get(
+    "EQBTST_FYERS_TOKEN_FILE",
+    str(Path(__file__).resolve().parent.parent / "data" / "secrets" / "fyers_access_token.txt")))
+FYERS_APP_ID = os.environ.get("FYERS_APP_ID", "WVDZUTO6HL-100")
+
 # --- LOCKED conviction signal (the accumulation footprint) --------------------
 # LEAK-FREE by construction: every leg is knowable at the 15:15 close. Today's OHLC/
 # volume are known at the close; delivery% is NOT (NSE publishes it ~6pm), so the

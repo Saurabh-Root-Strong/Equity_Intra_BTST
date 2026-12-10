@@ -274,7 +274,8 @@ def ws_score_day(code: str, day: dt.date, expiry: str) -> list:
     """Event and yardstick rows for one finished session (the nearest expiry)."""
     rows = f.chain_log(code, day, expiry)
     base = dict(v=WS_VERSION, day=day.isoformat(), code=code, e=expiry,
-                expiry_day=expiry == day.isoformat())
+                expiry_day=expiry == day.isoformat(),
+                src=(rows[-1].get("src", "nse") if rows else None))
     if not rows or rows[-1]["t"][11:16] < MIN_END.strftime("%H:%M"):
         return [dict(base, kind="none", why="no log to the close")]
     ks, _, _ = ladder_for(rows, code, day)

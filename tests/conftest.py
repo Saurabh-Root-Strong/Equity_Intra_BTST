@@ -13,6 +13,9 @@ def _isolated_fyers_counter(tmp_path, monkeypatch):
     from eqbtst import config, live
     monkeypatch.setattr(live, "_CALLS_FILE", tmp_path / "fyers_calls_isolated.json")
     monkeypatch.setattr(config, "EQBTST_FYERS_BUDGET", 0)
+    # the board's tests fake broker replies: keep the Fyers path unless a test says otherwise
+    # (the live default is BOARD_FEED="nse" since 10 Dec 2026, see config.py)
+    monkeypatch.setattr(config, "BOARD_FEED", "fyers")
     live._CALLS.clear()
     live._PENDING.update({"calls": 0, "by_kind": {}})
     live._SRC["nse_at"] = None
