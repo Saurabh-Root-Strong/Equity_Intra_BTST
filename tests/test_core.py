@@ -615,8 +615,14 @@ def test_setup_side_is_direction_not_tag():
     # traps and squeezes take no side at all
     for tag in mtf.AVOID_TAGS | mtf.WAIT_TAGS:
         assert mtf.side_of(tag, "UP") == "—", tag
+    # COIL AT THE EXTREME keeps its arrow but takes NO side (14 Dec 2026): measured worse than
+    # a random short at every hold, and the weakest long at every hold.
+    for spot, h in ((109.5, up), (100.5, dn)):
+        c = mtf.synthesize(h, coil, spot)
+        assert c["tag"] == "COIL AT THE EXTREME" and c["dir"] in ("UP", "DOWN")
+        assert mtf.side_of(c["tag"], c["dir"]) == "—"
     # every directional outcome must resolve to a side
-    rng = {"struct": "RANGE", "hi": 110.0, "lo": 100.0, "n": 20}
+    rng ={"struct": "RANGE", "hi": 110.0, "lo": 100.0, "n": 20}
     for h, l, spot in [(rng, {"struct": "BREAKOUT_UP", "n": 20}, 109.5),
                        (rng, {"struct": "BREAKOUT_DOWN", "n": 20}, 100.5),
                        (up, {"struct": "TREND_UP", "n": 20}, 105.0)]:

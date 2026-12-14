@@ -3535,6 +3535,13 @@ if tf == "Intraday":
                         st.caption("Squeezes, traps and sideways names — the setup takes no side. "
                                    "Most of the universe lives here most of the time, and that is "
                                    "the honest default: no trade.")
+                        st.caption("🧱 **COIL AT THE EXTREME lives here now**, arrow kept. It is "
+                                   "price PAUSING on the edge of the box — at a floor (↓) or a "
+                                   "ceiling (↑) — not an entry. Measured: ↓ did worse than a "
+                                   "random short at every hold (it bounces off the floor), ↑ was "
+                                   "the weakest long at every hold. Wait for it to resolve: a dip "
+                                   "back into the box (→ WITH-TREND CONTINUATION) or a break of "
+                                   "the edge (→ RANGE BREAK) moves it to a side tab.")
                         if _warm:
                             st.info(f"⏳ **{_warm} of these {len(_no)} are UNREADABLE, not neutral** "
                                     f"— no candles came back for the {_P['ltf']}/{_P['htf']} frames "

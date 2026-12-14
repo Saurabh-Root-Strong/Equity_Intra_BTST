@@ -284,10 +284,26 @@ def synthesize(htf: dict, ltf: dict, spot: float) -> dict:
 # Splitting long/short on the tag alone therefore served bearish continuations as long
 # candidates (and pullbacks in a downtrend as dip-buys, which is precisely the trade that
 # catches a falling knife). Split on `dir`, which synthesize() now returns explicitly.
+#
+# COIL AT THE EXTREME TAKES NO SIDE (14 Dec 2026). It keeps its tag and arrow (the trend it
+# sits in) but lands on the No side tab. It is a PAUSE at the edge of the box, not an entry,
+# and serving it as LONG/SHORT sent a trader into MAHABANK (COIL ↑, -3.5% on the day) and
+# TATASTEEL (COIL ↓, pinned on a 4h/1D double floor at ~159) — both "setups" were price
+# resting ON the level the side bets against. The board's own measurement already said so
+# (SHORT_EVIDENCE / LONG_EVIDENCE below, faithful synthesize() replay, next-open entry):
+#   ↓ as a short, excess vs shorting any name:  intraday -9.1 · overnight -1.9 · 5d -37.2
+#     · 20d -70.8 — WORSE than a random short at EVERY hold (it bounces: a base forming).
+#   ↑ as a long, excess vs buying any name:     intraday -3.8 · overnight +5.2 (3 of 9 years)
+#     · 5d +7.4 · 20d +57.9 — weakest long tag at every hold, beaten by a real dip
+#     (WITH-TREND CONTINUATION) by ~6x at 5d. Only the 20d figure is material, and there
+#     CONTINUATION (+93.2) is the better entry into the same trend.
+# Wait for it to RESOLVE: a pullback into the box re-tags it WITH-TREND CONTINUATION, a
+# break of the higher-frame edge re-tags it as a break. Either way it re-enters a side tab.
 DIRECTIONAL_TAGS = {"WITH-TREND CONTINUATION", "RANGE-TOP BREAK", "RANGE-FLOOR BREAK",
-                    "PULLBACK vs HTF", "EXTENDED (aligned)", "COIL AT THE EXTREME"}
+                    "PULLBACK vs HTF", "EXTENDED (aligned)"}
 AVOID_TAGS = {"FALSE-BREAK TRAP"}
-WAIT_TAGS = {"NESTED SQUEEZE", "DRIFT-IN-RANGE", "RANGE-BOUND (no setup)"}
+WAIT_TAGS = {"NESTED SQUEEZE", "DRIFT-IN-RANGE", "RANGE-BOUND (no setup)",
+             "COIL AT THE EXTREME"}
 
 
 def side_of(tag: str, direction: str) -> str:

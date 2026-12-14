@@ -183,8 +183,12 @@ def test_short_side_is_mostly_structure_fixed_not_price_driven():
     assert len(dependent) < n_short / 2, (
         f"{len(dependent)} of {n_short} SHORT combinations now move with price -- the side is "
         f"no longer mostly structure-fixed, so an intraday flip time may beat an age here")
-    assert all(ls == "BREAKOUT_DOWN" for _, ls in dependent), (
-        f"price-dependent SHORT combos are no longer only lower-frame breakdowns: {dependent}")
+    # Since 14 Dec 2026 COIL AT THE EXTREME takes no side, so a ranging lower frame under a
+    # bearish higher frame is SHORT only once price has pulled back INTO the box (WITH-TREND
+    # CONTINUATION) and No side while pinned to the floor -- a real price dependence, which the
+    # `entered` replay times correctly. Anything else moving with price is still a regression.
+    assert all(ls in ("BREAKOUT_DOWN", "RANGE", "CONSOLIDATION") for _, ls in dependent), (
+        f"unexpected price-dependent SHORT combos: {dependent}")
 
 
 def test_bearish_daily_labels_exist_in_the_vocabulary():
