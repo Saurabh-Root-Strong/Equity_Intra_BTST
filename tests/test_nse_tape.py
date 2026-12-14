@@ -95,3 +95,28 @@ def test_trigger_fires_on_nse_bars_with_tape_volume(tape):
     # the same bars WITHOUT the tape (old behaviour): VWAP == price, the trigger is dead
     assert live._formed_at(bars("09:15", n, 5).assign(close=px, high=px + 0.05, low=px - 0.2),
                            prev_close=100.0, ref_avg_vol=500_000.0)[0] is None
+
+
+def _px_tape(tmp_path, rows):
+    with (tmp_path / f"tape_{DAY:%Y%m%d}.jsonl").open("w", encoding="utf-8") as f:
+        for t, px, v in rows:
+            f.write(json.dumps({"t": f"2026-12-10T{t}", "r": {"ABC": [px, v, v * px]}}) + "\n")
+
+
+def test_past_session_bars_rebuilt_from_tape(tape, tmp_path):
+    _px_tape(tmp_path, [("09:16:00", 100.0, 10), ("09:20:00", 103.0, 20), ("09:29:00", 99.0, 30),
+                        ("09:31:00", 101.0, 45)])
+    b = nt.bars_for_day("ABC", DAY, 15)
+    assert b["ts"].dt.strftime("%H:%M").tolist() == ["09:15", "09:30"]
+    assert b.iloc[0][["open", "high", "low", "close"]].tolist() == [100.0, 103.0, 99.0, 99.0]
+    assert b["volume"].tolist() == [30, 15]
+
+
+def test_fill_gaps_adds_only_missing_bars_never_overwrites_cache(tape, tmp_path):
+    # 14 Dec 2026: a session the board was not open on (no cache) blanked every 1h/4h frame.
+    _px_tape(tmp_path, [("09:16:00", 100.0, 10), ("09:31:00", 101.0, 45)])
+    cached = pd.DataFrame({"ts": [pd.Timestamp("2026-12-10 09:15")], "open": [1.0], "high": [1.0],
+                           "low": [1.0], "close": [1.0], "volume": [999.0]})
+    g = nt.fill_gaps("ABC", cached, today=dt.date(2026, 12, 11))
+    assert g["ts"].tolist() == [pd.Timestamp("2026-12-10 09:30")]    # broker 09:15 bar kept
+    assert nt.fill_gaps("ABC", cached, today=DAY).empty              # today is never "past"

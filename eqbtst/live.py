@@ -1184,6 +1184,18 @@ def _prior_15m(sym: str) -> pd.DataFrame:
     except Exception:                                           # noqa: BLE001
         pass
     own = nf.cache_get(sym)
+    # SESSIONS THE BOARD WAS NOT OPEN ON. The cache only grows while the board runs; the
+    # always-on capture's quote tape covers the rest. Without this one missed session (Fri 11
+    # Dec) made the history "stale" and blanked every 1h/2h/4h frame universe-wide.
+    if sym not in _INDEX_BARE:
+        try:
+            from . import nse_tape
+            gap = nse_tape.fill_gaps(sym, own, today)
+            if not gap.empty:
+                nf.cache_put(sym, gap)          # gap bars never overlap a cached broker bar
+                own = nf.cache_get(sym)
+        except Exception:                                       # noqa: BLE001
+            pass
     if not own.empty:
         parts.append(own)
     out = pd.DataFrame()
@@ -1201,7 +1213,8 @@ def _prior_15m(sym: str) -> pd.DataFrame:
             out = f
     if len(_PRIOR_MEMO) > 2000:
         _PRIOR_MEMO.clear()
-    _PRIOR_MEMO[key] = out
+    if not out.empty:              # an EMPTY read is retried: the gap may be healed later today
+        _PRIOR_MEMO[key] = out
     return out
 
 

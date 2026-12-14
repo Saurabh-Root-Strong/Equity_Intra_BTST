@@ -127,8 +127,15 @@ def _housekeep(today: dt.date) -> None:
             p.unlink(missing_ok=True)
 
 
+_LOAD_LOCK = threading.Lock()
+
+
 def _load(day: dt.date) -> dict:
-    """{sym: (t, cum_vol, cum_val)} for `day`, cached until the file changes."""
+    """{sym: (t, cum_vol, cum_val, px)} for `day`, cached until the file changes.
+
+    Several days stay in memory (up to KEEP_DAYS + a few): the gap backfill below reads the
+    PAST days for every symbol from a thread pool, and a one-day memo thrashed — each
+    alternate-day read re-parsed a whole gzip file."""
     p = _path(day)
     gz = p.with_suffix(".jsonl.gz")
     src = p if p.exists() else gz if gz.exists() else None
@@ -138,26 +145,92 @@ def _load(day: dt.date) -> dict:
     hit = _MEMO.get(day)
     if hit and hit[0] == m:
         return hit[1]
-    opener = gzip.open if src.suffix == ".gz" else open
-    acc: dict = {}
-    with opener(src, "rt", encoding="utf-8") as f:
-        for line in f:
-            try:
-                j = json.loads(line)
-            except ValueError:
-                continue
-            t = j.get("t")
-            for sym, (px, v, val) in (j.get("r") or {}).items():
-                acc.setdefault(sym, []).append((t, v, val))
-    out = {}
-    for sym, xs in acc.items():
-        xs.sort()
-        out[sym] = (np.array([np.datetime64(x[0]) for x in xs]),
-                    np.maximum.accumulate(np.array([x[1] for x in xs], float)),
-                    np.maximum.accumulate(np.array([x[2] for x in xs], float)))
-    _MEMO.clear()                      # one day in memory at a time
-    _MEMO[day] = (m, out)
-    return out
+    with _LOAD_LOCK:
+        hit = _MEMO.get(day)
+        if hit and hit[0] == m:
+            return hit[1]
+        opener = gzip.open if src.suffix == ".gz" else open
+        acc: dict = {}
+        with opener(src, "rt", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    j = json.loads(line)
+                except ValueError:
+                    continue
+                t = j.get("t")
+                for sym, (px, v, val) in (j.get("r") or {}).items():
+                    acc.setdefault(sym, []).append((t, v, val, px))
+        out = {}
+        for sym, xs in acc.items():
+            xs.sort()
+            out[sym] = (np.array([np.datetime64(x[0]) for x in xs]),
+                        np.maximum.accumulate(np.array([x[1] for x in xs], float)),
+                        np.maximum.accumulate(np.array([x[2] for x in xs], float)),
+                        np.array([x[3] for x in xs], float))
+        if len(_MEMO) > KEEP_DAYS + 5:
+            _MEMO.clear()
+        _MEMO[day] = (m, out)
+        return out
+
+
+def tape_days(before: dt.date) -> list[dt.date]:
+    """Sessions with a tape file, strictly before `before`, oldest first."""
+    out = []
+    for p in TAPE_DIR.glob("tape_*.jsonl*"):
+        try:
+            d = dt.datetime.strptime(p.name[5:13], "%Y%m%d").date()
+        except ValueError:
+            continue
+        if d < before:
+            out.append(d)
+    return sorted(set(out))
+
+
+def bars_for_day(sym: str, day: dt.date, freq_min: int = 15) -> pd.DataFrame:
+    """A PAST session's OHLC bars rebuilt from the tape's once-a-minute LTP samples, with the
+    tape's real per-bar volume/value. High/low are from minute samples (same caveat as the
+    live NSE-built bars). Empty when the tape has nothing for the symbol that day."""
+    tape = _load(day).get(sym)
+    if tape is None or not len(tape[0]):
+        return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+    t, _, _, px = tape
+    ts = pd.to_datetime(t)
+    ok = (ts.time >= SESSION[0]) & (ts.time < dt.time(15, 30))
+    pts = pd.DataFrame({"ts": ts[ok], "px": px[ok]})
+    if pts.empty:
+        return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+    g = pts.set_index("ts")["px"].groupby(
+        pd.Grouper(freq=f"{freq_min}min", origin="start_day", offset="9h15min"))
+    b = g.agg(["first", "max", "min", "last"]).dropna().reset_index()
+    b.columns = ["ts", "open", "high", "low", "close"]
+    b["volume"] = 0.0
+    return with_volume(sym, b, freq_min)
+
+
+def fill_gaps(sym: str, cached: pd.DataFrame, today: dt.date | None = None) -> pd.DataFrame:
+    """15m bars for PAST sessions the candle cache is missing, rebuilt from the tape.
+
+    THE HOLE THIS CLOSES (14 Dec 2026). With the board on NSE, the 15m cache only grows while
+    the Intraday board is open (live._keep_nse_15m). A session nobody opened the board on —
+    Fri 11 Dec — never reached the cache, so the newest prior day was older than the previous
+    session, live._prior_15m called the history stale, and EVERY 1h/2h/4h frame of all 249
+    names read n/a: the BTST (1h×4h) and Intraday (15m×1h) presets showed LONG 0 / SHORT 0.
+    The tape is written by the always-on capture process whether or not the board is open,
+    so it holds those sessions. Only bars whose timestamp the cache does NOT have are returned:
+    a broker bar already in the cache is never overwritten."""
+    today = today or dt.date.today()
+    have = set(pd.to_datetime(cached["ts"])) if cached is not None and not cached.empty else set()
+    parts = []
+    for d in tape_days(today):
+        b = bars_for_day(sym, d, 15)
+        if b.empty:
+            continue
+        b = b[~b["ts"].isin(have)]
+        if not b.empty:
+            parts.append(b[["ts", "open", "high", "low", "close", "volume"]])
+    if not parts:
+        return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+    return pd.concat(parts, ignore_index=True)
 
 
 def with_volume(sym: str, bars: pd.DataFrame, freq_min: int) -> pd.DataFrame:
@@ -173,7 +246,7 @@ def with_volume(sym: str, bars: pd.DataFrame, freq_min: int) -> pd.DataFrame:
     tape = _load(day).get(sym)
     if tape is None or not len(tape[0]):
         return bars
-    t, cv, cval = tape
+    t, cv, cval = tape[:3]
     start = bars["ts"].to_numpy("datetime64[ns]")
     end = start + np.timedelta64(freq_min, "m")
     tt = t.astype("datetime64[ns]")
