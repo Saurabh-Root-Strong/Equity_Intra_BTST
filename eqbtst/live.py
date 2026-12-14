@@ -2399,7 +2399,21 @@ def mtf_structure(sym: str) -> dict:
         d = _daily_hist().get(sym)
         if d is not None and len(d) >= 5:
             _set("1D", d.tail(config.SR_DAILY_LOOKBACK), sr_lb=config.SR_DAILY_LOOKBACK)
-            _set("1W", weekly_frame(d))
+            _wf = weekly_frame(d)
+            _set("1W", _wf)
+            # THE EDGE-ZONE REFERENCE BOX NEVER CONTAINS TODAY (mtf.edge_zone). In session the
+            # archive ends yesterday and the box above IS the prior box; after the evening DCM
+            # sync today's bar is in it, the box high becomes TODAY's high, and a name that
+            # broke out +5% today re-read as "under the ceiling" and was held back. Same on a
+            # Friday evening for the week. The study the gate rests on measured the box
+            # through the bar BEFORE the signal, so the reference is pinned to that.
+            _today = pd.Timestamp(dt.date.today())
+            _lb = config.STRUCT_LOOKBACK
+            for _tf, _fr in (("1D", d[d["ts"] < _today]), ("1W", _wf[_wf["ts"] < _today])):
+                _w = _fr.tail(_lb)
+                if len(_w) >= 5:
+                    out[f"eh{_tf}"] = float(_w["high"].max())
+                    out[f"el{_tf}"] = float(_w["low"].min())
             # MONTHLY S/R walls only — the ONE-higher-frame the POSITIONAL horizon (1D/1W)
             # checks for its big-wall (1W is the top of the intraday ladder, so the frame above
             # it is the month). Not a full frame (no struct/box/band): the big-wall check needs
@@ -2603,6 +2617,9 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
                for t in _TFS for p in ("sup", "supt", "res", "rest", "hup", "hdn", "wall", "atr",
                                        "wallx", "wallk", "blind")},
             # MONTHLY walls (Positional big-wall only) — carried explicitly, not a full frame
+            # edge-zone reference box (excludes today / this week) — see mtf_structure
+            **{f"ebox_{p}{t}": _mtf.get(f"e{p}{t}", float("nan"))
+               for t in ("1D", "1W") for p in ("h", "l")},
             "sr_wall1M": _mtf.get("wall1M"), "sr_atr1M": _mtf.get("atr1M"),
             "sr_wallx1M": _mtf.get("wallx1M"), "sr_blind1M": _mtf.get("blind1M"),
             # carried for enrich_mtf (needs the authoritative live prev_close + EOD baselines):
@@ -3021,7 +3038,9 @@ def add_setup(board: pd.DataFrame, ltf: str, htf: str,
         return board
     b = board.copy()
     tags, reads, ranks, locs = [], [], [], []
-    dirs, sides = [], []
+    dirs, sides, edges = [], [], []
+    _gate = htf in _mtf_mod.EDGE_ZONE_HTF       # Positional: gates the side (mtf.edge_zone)
+    _note = htf in _mtf_mod.EDGE_NOTE_HTF       # Swing: annotates, never moves the row
     for _, r in b.iterrows():
         def _side(tf):
             return {"struct": r.get(f"s{tf}", "n/a"),
@@ -3031,7 +3050,31 @@ def add_setup(board: pd.DataFrame, ltf: str, htf: str,
         tags.append(s["tag"])
         reads.append(s["read"])
         dirs.append(s.get("dir", "NONE"))
-        sides.append(_mtf_mod.side_of(s["tag"], s.get("dir", "NONE")))
+        _dir = s.get("dir", "NONE")
+        sd = _mtf_mod.side_of(s["tag"], _dir)
+        why = None
+        if _gate or _note:
+            # the 1W reference box, PRIOR weeks only (ebox_*); a board built without it (older
+            # callers, tests) falls back to the 1W structure box
+            _rt = _mtf_mod.EDGE_REF_TF
+            _eh, _el = r.get(f"ebox_h{_rt}"), r.get(f"ebox_l{_rt}")
+            if not (_eh == _eh and _el == _el and _eh and _el):
+                _eh, _el = r.get(f"box_h{_rt}"), r.get(f"box_l{_rt}")
+            why = _mtf_mod.edge_zone(_dir, r.get("ltp"), _eh, _el)
+            # COIL ↑ IS A POSITIONAL LONG WHEN IT IS NOT ON THE EDGE: measured +24.3bps/5d
+            # (NW t2.5, 8 of 9 years) outside the zone vs +1.0 inside it. The blanket No-side
+            # rule (mtf.WAIT_TAGS) mixed the two. Swing / BTST coils measured null: stay out.
+            if (_gate and why is None and s["tag"] == "COIL AT THE EXTREME" and _dir == "UP"):
+                sd = "LONG"
+        if _gate and sd != "—" and why:
+            sides.append("—")             # Positional: ON THE EDGE -> No side, reason carried
+            edges.append(why)
+        else:
+            sides.append(sd)
+            # Swing: the same read as a NOTE on a row that keeps its side (not measured to
+            # matter on 4h x 1D) — and only on rows that have a side, so No-side stays quiet
+            edges.append(_mtf_mod.edge_note(_dir, r.get("ltp"), _eh, _el)
+                         if (_note and why and sd != "—") else "")
         ranks.append(_mtf_mod.TAG_RANK.get(s["tag"], 9))
         locs.append(round(s["loc"], 2) if s.get("loc") is not None else np.nan)
     b["setup"] = tags
@@ -3040,6 +3083,7 @@ def add_setup(board: pd.DataFrame, ltf: str, htf: str,
     b["setup_read"] = reads
     b["dir"] = dirs
     b["side"] = sides
+    b["edge"] = edges                    # why a multi-day side was held back ("" = not)
 
     # ── TOUCH-COUNTED S/R for the chosen pair ────────────────────────────────────────
     # The HIGHER frame supplies the levels that matter (a 4h wall outranks a 1h one), but

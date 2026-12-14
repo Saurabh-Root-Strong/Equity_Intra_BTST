@@ -3403,6 +3403,11 @@ if tf == "Intraday":
                             if _e in df_.columns and _e not in _c:
                                 _c.insert(_base + _i, _e)
                 for _e in extra_cols:                 # per-side columns (e.g. the short verdict)
+                    # a reason column that is blank on every row (`edge` outside Swing /
+                    # Positional) would be a wide empty column: leave it out
+                    if _e == "edge" and _e in df_.columns and \
+                            not df_[_e].astype(str).str.len().gt(0).any():
+                        continue
                     if _e in df_.columns and _e not in _c:
                         # LANDS WITH THE DELIVERY BLOCK, not beside `side`. It used to sit right
                         # after the side column, which pushed the level columns out and put a
@@ -3473,19 +3478,19 @@ if tf == "Intraday":
                     with tL:
                         st.caption("Setups pointing UP: an uptrend coiling for continuation, a break "
                                    "at the top of the higher-TF range, or a pullback INTO an uptrend.")
-                        _side_table(_lo, extra_cols=("long_note",), timed=True)
+                        _side_table(_lo, extra_cols=("long_note", "edge"), timed=True)
                     with tS:
                         _cash_ok = mtf.SHORTABLE_IN_CASH.get(preset, False)
                         _edge = mtf.SHORT_EDGE_BPS.get(preset, 0.0)
                         if _cash_ok:
-                            _side_table(_sh, extra_cols=("short_note",), timed="SHORT", note=(
+                            _side_table(_sh, extra_cols=("short_note", "edge"), timed="SHORT", note=(
                                 "⚠ **Intraday only — square off before the close.** Measured on this "
                                 "universe (43,042 down-structure days, 2018–2026): a same-day short "
                                 f"earns **{_edge:+.1f}bps** before the ~22bps round-trip cost. That is "
                                 "the BEST case on this board and it is still under the cost floor — "
                                 "a weakness screen, not an entry signal."))
                         else:
-                            _side_table(_sh, extra_cols=("short_note",), timed="SHORT", note=(
+                            _side_table(_sh, extra_cols=("short_note", "edge"), timed="SHORT", note=(
                                 f"🛑 **This horizon cannot hold a short — twice over.**\n\n"
                                 f"**1. Mechanically:** Indian cash equity has no overnight short — it "
                                 f"must be squared off the SAME DAY. The *{_P['hold']}* hold is "
@@ -3535,7 +3540,9 @@ if tf == "Intraday":
                         st.caption("Squeezes, traps and sideways names — the setup takes no side. "
                                    "Most of the universe lives here most of the time, and that is "
                                    "the honest default: no trade.")
-                        st.caption("🧱 **COIL AT THE EXTREME lives here now**, arrow kept. It is "
+                        st.caption("🧱 **COIL AT THE EXTREME lives here**, arrow kept (on "
+                                   "**Positional** a COIL ↑ that is NOT on the 1W edge is a LONG: "
+                                   "+24bps/5d, 8 of 9 years). It is "
                                    "price PAUSING on the edge of the box — at a floor (↓) or a "
                                    "ceiling (↑) — not an entry. Measured: ↓ did worse than a "
                                    "random short at every hold (it bounces off the floor), ↑ was "
@@ -3551,7 +3558,24 @@ if tf == "Intraday":
                                     + f"so they could not be judged either way. "
                                     f"↻ refresh retries them. The **Positional** horizon reads "
                                     f"1D/1W from the EOD archive and can judge all of them.")
-                        _side_table(_no)
+                        # HELD BACK BY THE HIGHER FRAME'S EDGE (Swing / Positional only). These
+                        # have a directional setup but sit in the zone that measured as a trap:
+                        # under the ceiling, a <3% break of it, or on/under the floor.
+                        _held = int((_no.get("edge", pd.Series("", index=_no.index))
+                                     .astype(str) != "").sum())
+                        if _held:
+                            st.warning(
+                                f"🧱 **{_held} of these have a {_P['htf']} setup but sit on the "
+                                f"{_P['htf']} box's own edge** — see the `edge` column. Measured "
+                                f"(1D×1W, 2018–26, 16,386 longs): from 3% under the ceiling to 3% "
+                                f"above it a long earned **−5.7bps over 5 days, 3 of 9 years** — "
+                                f"vs **+32.8bps, 9 of 9 years** everywhere else; a short within 3% "
+                                f"of the floor or below it lost 35bps (1 of 9 years). It moves to "
+                                f"a side tab once price clears the level by 3% or comes back "
+                                f"well inside the box.")
+                        _side_table(_no.sort_values("edge", ascending=False)
+                                    if "edge" in _no.columns else _no,
+                                    extra_cols=("edge",))
                 _side_tabs()
             else:
                 _lt = arb.annotate(fno.annotate(_wt(_dw(light, _ASOF_LIVE, _hz), _ASOF_LIVE), _ASOF_LIVE), _ASOF_LIVE)

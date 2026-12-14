@@ -306,6 +306,95 @@ WAIT_TAGS = {"NESTED SQUEEZE", "DRIFT-IN-RANGE", "RANGE-BOUND (no setup)",
              "COIL AT THE EXTREME"}
 
 
+# ── THE EDGE ZONE: A MULTI-DAY SIDE MUST NOT SIT ON THE HIGHER FRAME'S OWN EDGE ──────
+# User, 14 Dec 2026 (APOLLOTYRE): "RANGE-TOP BREAK" at 461 with the 1W ceiling at 464.5 —
+# rejected there on 29 Jun, 6 Jul and 25 Aug. near_hi only asks for the top 28% of the box, so
+# a "break" never had to clear the ceiling; a chartist's break clears it by 3-4%.
+# Measured, faithful 1D x 1W synthesize() replay, 2018-2026, current F&O universe, entry next
+# open, excess bps vs the same-date universe, P&L-signed. Zone = close vs the 1W box edge in
+# the trade's direction (+ = cleared):
+#   LONG, all tags       n       5d           20d        5d yrs+
+#     >5% under the high 10,091  +40.8 t3.0   +133.6 t7.1   8/9
+#     3-5% under          3,369  +36.8 t3.9   +113.6 t4.2   8/9
+#     3% under..3% over  16,386   -5.7 t-3.5   +23.3        3/9   <- THE ZONE (held back)
+#       (worst slice: cleared 1-2%, -19.3 t-1.9, 2/9 — the marginal break is a trap)
+#     cleared >3%         5,872  +17.0        +109.5 t5.0   6/9   <- a REAL break
+#     everything outside the zone: +32.8 t4.2, +122.8 t8.1, 9 of 9 years
+#   RANGE-TOP BREAK cleared 0-3%: -22.7 next session (t-3.0), -36.9 5d, -70.3 20d, 1/9 years.
+#   SHORT, all tags (positive = the short paid)
+#     within 3% above the floor or anywhere below it   9,305  -35.4 t-3.4  -66.9 t-3.5  1/9
+#     further up inside the box                        7,015   +3.8        +21.0        5/9
+#     (a big breakdown, >3% through the floor: -68.6 5d, 0 of 9 years — it BOUNCES)
+# The cut sits at 3% both ways because the bins say so: 3-5% under the high is as good as
+# deep inside (+36.8, 8/9) while 2-3% under is already dead (-7.6, 3/9); and 3% is the
+# trader's own "a break clears the level by 3-4%".
+# OVERNIGHT IS THE EXCEPTION, so the gate is for MULTI-DAY holds only: close -> next open,
+# RANGE-TOP BREAK earns +9.5..+18.3 bps (t 2.4-5.6) in EVERY zone — the BTST carry is paid
+# before the ceiling matters. BTST and Intraday presets are untouched.
+#
+# AUDIT (same day) — what survived and what did not:
+#   * Robust on 1D x 1W: Newey-West t (lag = horizon) zone -2.6 vs kept +3.1; FIRST APPEARANCE
+#     only (a name re-counted every day it sits there removed) zone -9.7 t-2.7 vs kept +12.2
+#     t2.1; both halves (2018-21, 2022-26) and every box-width tercile keep the sign; and it
+#     holds inside the 2024-07..2026-11 window alone (zone +8.6 vs kept +40.7, t2.2).
+#   * Does NOT transfer to SWING (4h x 1D). Faithful replay on the 2-year 15m download
+#     (210 names, 2024-07..2026-11, 6,726 longs): vs the 1D box 71% of longs sit in the zone
+#     (median 20-day box is only 13.5% wide) and zone +10.3 vs kept +16.2 (t ~ +-1); vs the 1W
+#     box zone +15.8 vs kept +9.1. Same window where Positional shows the effect, so it is
+#     the pair, not the period. Swing therefore gets the 1W-ceiling NOTE on the row and keeps
+#     its side — gating it would hide ~half the list on no evidence.
+#   * The short gate is weaker than the long one: first-appearance only it fades to
+#     -7.3 vs +2.0 (t<1.3). Kept on Positional (all-rows -35.4 t-2.2, 1/9 years; same sign
+#     in both halves) — the short list is an avoid-list there anyway.
+#   * Reference box = PRIOR bars only (live.mtf_structure ebox_*): never today's daily bar or
+#     this week's weekly bar, which after the evening archive sync would make today's breakout
+#     its own ceiling.
+EDGE_ZONE_LONG = (-3.0, 3.0)        # % vs the 1W box HIGH: under-by-3% .. cleared-by-3%
+EDGE_ZONE_SHORT_FROM = -3.0         # % vs the 1W box LOW: within 3% above it, or anywhere below
+EDGE_ZONE_HTF = {"1W"}              # GATES the side: Positional (1D x 1W)
+EDGE_NOTE_HTF = {"1D"}              # NOTE only, vs the 1W box one frame up: Swing (4h x 1D)
+EDGE_REF_TF = "1W"                  # the box the zone is measured against, for both
+
+
+def edge_zone(direction: str, spot, hi, lo) -> str | None:
+    """Why a multi-day side is blocked by the higher frame's own edge, or None.
+    'clr' = % past the edge in the trade's direction (+ = cleared, - = still inside)."""
+    try:
+        spot, hi, lo = float(spot), float(hi), float(lo)
+    except (TypeError, ValueError):
+        return None
+    if not (spot > 0 and hi > 0 and lo > 0):
+        return None
+    if direction == "UP":
+        clr = (spot / hi - 1) * 100
+        if EDGE_ZONE_LONG[0] < clr <= 0:
+            return f"🧱 under the ceiling {hi:,.2f} ({clr:+.1f}%) — wait for a >3% clear"
+        if 0 < clr <= EDGE_ZONE_LONG[1]:
+            return f"🧱 marginal break of {hi:,.2f} ({clr:+.1f}%) — <3% clears fail; wait"
+    elif direction == "DOWN":
+        clr = (1 - spot / lo) * 100
+        if clr > EDGE_ZONE_SHORT_FROM:
+            return (f"🧱 on/under the floor {lo:,.2f} ({clr:+.1f}% past) — multi-day shorts "
+                    f"here bounce")
+    return None
+
+
+def edge_note(direction: str, spot, hi, lo) -> str:
+    """The SWING wording for the same geometry: a fact about the weekly level, no verdict.
+    On 4h x 1D the zone measured null, so the note must not say "fails" or "wait"."""
+    try:
+        spot, hi, lo = float(spot), float(hi), float(lo)
+    except (TypeError, ValueError):
+        return ""
+    if direction == "UP" and hi > 0:
+        return (f"🧱 1W high {hi:,.2f} ({(spot / hi - 1) * 100:+.1f}%) — weekly ceiling in "
+                f"view; a trap on Positional, not measured to matter on Swing")
+    if direction == "DOWN" and lo > 0:
+        return (f"🧱 1W low {lo:,.2f} ({(1 - spot / lo) * 100:+.1f}% past) — weekly floor in "
+                f"view; shorts bounce there on Positional, not measured on Swing")
+    return ""
+
+
 def side_of(tag: str, direction: str) -> str:
     """LONG / SHORT / — for one row. A setup only takes a side when it is BOTH directional
     and pointing somewhere; traps and squeezes take none."""

@@ -1518,3 +1518,74 @@ def test_daily_sr_uses_a_longer_lookback_than_intraday():
         f"longer daily window must count more touches of a long-standing level: "
         f"{touches(short)} (60) vs {touches(longw)} (180)")
     assert touches(longw) >= 4, "the 6-touch base must be seen as a strong level by the daily window"
+
+
+def test_edge_zone_holds_back_multiday_sides_on_the_htf_edge():
+    """REGRESSION 14 Dec 2026 (APOLLOTYRE): 'RANGE-TOP BREAK' at 461 under a 1W ceiling of
+    464.5. near_hi only needs the top 28% of the box, so the 'break' never cleared the
+    ceiling. Measured 1D x 1W: longs from 1% under to 3% above the box high, and shorts on or
+    under the floor, are traps over multi-day holds."""
+    from eqbtst import mtf
+    hi, lo = 464.5, 380.0
+    assert "under the ceiling" in mtf.edge_zone("UP", 461.2, hi, lo)        # -0.7%
+    assert "marginal break" in mtf.edge_zone("UP", 470.0, hi, lo)           # +1.2%
+    assert "under the ceiling" in mtf.edge_zone("UP", 452.0, hi, lo)        # -2.7%: still dead
+    assert mtf.edge_zone("UP", 480.0, hi, lo) is None                       # +3.3%: real break
+    assert mtf.edge_zone("UP", 440.0, hi, lo) is None                       # well inside
+    assert "floor" in mtf.edge_zone("DOWN", 381.0, hi, lo)                  # on the floor
+    assert "floor" in mtf.edge_zone("DOWN", 350.0, hi, lo)                  # big breakdown
+    assert mtf.edge_zone("DOWN", 400.0, hi, lo) is None                     # rally inside box
+    assert mtf.edge_zone("UP", None, hi, lo) is None and mtf.edge_zone("NONE", 461, hi, lo) is None
+
+
+def test_edge_zone_gates_positional_notes_swing_leaves_btst():
+    """Audit 14 Dec 2026. Positional (1D x 1W): GATE (8yr, NW t, first-appearance, both halves).
+    Swing (4h x 1D): NOTE only — faithful 2-year replay found no ceiling effect, and gating
+    would hide ~half the list. BTST: untouched (the overnight gap is paid in every zone)."""
+    import pandas as pd
+    from eqbtst import live
+
+    def board(ltp, **over):
+        row = {"symbol": "X", "ltp": ltp}
+        for tf in ("15m", "1h", "2h", "4h", "1D", "1W"):
+            row.update({f"s{tf}": "RANGE", f"box_h{tf}": 464.5, f"box_l{tf}": 380.0,
+                        f"box_n{tf}": 20})
+        row.update({"s1D": "BREAKOUT_UP", "s1h": "BREAKOUT_UP", "s4h": "BREAKOUT_UP"})
+        row.update(over)
+        return pd.DataFrame([row])
+
+    b = board(461.2)
+    pos = live.add_setup(b, ltf="1D", htf="1W")
+    assert pos["setup"].iloc[0] == "RANGE-TOP BREAK"
+    assert pos["side"].iloc[0] == "—" and "ceiling" in pos["edge"].iloc[0]
+    sw = live.add_setup(b, ltf="4h", htf="1D")
+    assert sw["side"].iloc[0] == "LONG"                          # Swing keeps its side ...
+    assert "not measured" in sw["edge"].iloc[0]                  # ... and carries the read
+    assert "wait" not in sw["edge"].iloc[0]                       # no verdict on Swing
+    bt = live.add_setup(b, ltf="1h", htf="4h")
+    assert bt["side"].iloc[0] == "LONG" and bt["edge"].iloc[0] == ""
+
+    # THE REFERENCE BOX EXCLUDES TODAY / THIS WEEK: after the evening sync the 1W structure box
+    # can hold today's high (470 here) — the prior-weeks box (ebox, 450) is what counts, and a
+    # close 3.6% above it is a REAL break, not "under the ceiling".
+    late = board(466.2, box_h1W=470.0, ebox_h1W=450.0, ebox_l1W=380.0)
+    assert live.add_setup(late, ltf="1D", htf="1W")["edge"].iloc[0] == ""
+
+
+def test_positional_coil_up_off_the_edge_is_a_long():
+    """COIL ↑ outside the 1W edge zone measured +24.3bps/5d (NW t2.5, 8 of 9 years) on
+    Positional; inside it +1.0. Swing coils measured null and stay No side."""
+    import pandas as pd
+    from eqbtst import live
+    row = {"symbol": "X"}
+    for tf in ("15m", "1h", "2h", "4h", "1D", "1W"):
+        row.update({f"s{tf}": "RANGE", f"box_h{tf}": 500.0, f"box_l{tf}": 300.0,
+                    f"box_n{tf}": 20})
+    row.update({"s1W": "TREND_UP", "s1D": "CONSOLIDATION", "s4h": "CONSOLIDATION"})
+    far = pd.DataFrame([{**row, "ltp": 470.0}])                 # loc 0.85, 6% under the high
+    near = pd.DataFrame([{**row, "ltp": 495.0}])                # 1% under the high
+    p_far = live.add_setup(far, ltf="1D", htf="1W")
+    assert p_far["setup"].iloc[0] == "COIL AT THE EXTREME" and p_far["side"].iloc[0] == "LONG"
+    assert live.add_setup(near, ltf="1D", htf="1W")["side"].iloc[0] == "—"
+    sw = pd.DataFrame([{**row, "s1D": "TREND_UP", "ltp": 470.0}])
+    assert live.add_setup(sw, ltf="4h", htf="1D")["side"].iloc[0] == "—"
