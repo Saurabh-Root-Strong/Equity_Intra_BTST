@@ -2161,3 +2161,275 @@ def test_the_options_section_has_no_futures_price_panel():
     view = body[:body.index("st.caption(\n        \"Every option contract")]
     assert "futures move since yesterday" not in view
     assert view.count("st.altair_chart(") == 1                # one call inside the per-side loop
+
+
+# ── futures pressure as candles (8 Dec 2026) ─────────────────────────────────────────────
+_CD = dt.date(2026, 12, 8)
+
+
+def _ser(pairs):
+    return pd.Series([v for _, v in pairs],
+                     index=pd.DatetimeIndex([pd.Timestamp(f"2026-12-08 {t}") for t, _ in pairs]))
+
+
+def test_candles_are_cut_on_the_exchange_clock_from_0915():
+    c = im.block_candles(_ser([("09:16", 1.0), ("09:29", 2.0), ("09:30", 3.0), ("09:44", 2.5)]),
+                         15, _CD)
+    assert [f"{t:%H:%M}" for t in c["t"]] == ["09:15", "09:30"]
+    assert c["n"].tolist() == [2, 2]
+
+
+def test_a_candle_opens_where_the_one_before_closed_and_its_wicks_include_the_open():
+    c = im.block_candles(_ser([("09:16", 1.0), ("09:20", 4.0), ("09:28", 2.0),
+                               ("09:31", 2.5), ("09:40", 3.0)]), 15, _CD)
+    first, second = c.iloc[0], c.iloc[1]
+    assert (first.o, first.h, first.l, first.c) == (1.0, 4.0, 1.0, 2.0)
+    assert (second.o, second.h, second.l, second.c) == (2.0, 3.0, 2.0, 3.0)  # low = the open
+    assert first.dir == "up" and second.dir == "up"
+    assert c["gap_from"].isna().all()
+
+
+def test_after_a_hole_in_the_log_the_candle_opens_at_its_own_first_reading():
+    """Laptop asleep 11:15-11:45: a candle opening at the pre-gap close would show a body that
+    'traded' through half an hour nobody saw."""
+    c = im.block_candles(_ser([("11:10", 5.0), ("11:14", 6.0), ("11:47", 9.0),
+                               ("11:58", 8.0)]), 15, _CD)
+    after = c.iloc[-1]
+    assert f"{after.t:%H:%M}" == "11:45"
+    assert after.o == 9.0 and after.l == 8.0 and after.h == 9.0
+    assert after.gap_from == 6.0 and f"{after.t_prev:%H:%M}" == "11:00"   # dashed link
+
+
+def test_the_running_block_is_marked_forming_and_empty_input_is_safe():
+    s = _ser([("10:01", 1.0), ("10:16", 2.0)])
+    c = im.block_candles(s, 15, _CD, running=pd.Timestamp("2026-12-08 10:15"))
+    assert c["forming"].tolist() == [False, True]
+    assert im.block_candles(pd.Series(dtype=float), 15, _CD).empty
+    assert im.block_candles(None, 15, _CD).empty
+    nan = _ser([("10:01", np.nan), ("10:03", 2.0)])
+    assert im.block_candles(nan, 5, _CD)["n"].tolist() == [1]          # below-quorum dropped
+
+
+def test_a_one_hour_block_starts_at_0915_not_on_the_hour():
+    c = im.block_candles(_ser([("10:10", 1.0), ("10:20", 2.0)]), 60, _CD)
+    assert [f"{t:%H:%M}" for t in c["t"]] == ["09:15", "10:15"]
+
+
+# ── bucket futures / calls − puts as state candles (8 Dec 2026) ──────────────────────────
+def _fr(rows, cols):
+    return pd.DataFrame([r[1:] for r in rows], columns=cols,
+                        index=pd.DatetimeIndex([pd.Timestamp(f"2026-12-08 {r[0]}") for r in rows]))
+
+
+def test_oi_candles_open_at_zero_and_a_late_log_shows_the_morning_as_a_hole():
+    s = _ser([("09:18", 50.0), ("09:28", 80.0), ("09:35", 70.0)])
+    c = im.block_candles(s, 15, _CD, first_open=0.0)
+    assert c.iloc[0].o == 0.0 and c.iloc[0].l == 0.0 and c.iloc[0].h == 80.0
+    assert pd.isna(c.iloc[0].gap_from)
+    late = im.block_candles(_ser([("11:02", 300.0), ("11:10", 320.0)]), 15, _CD, first_open=0.0)
+    assert late.iloc[0].o == 300.0                       # no fake body over the unseen morning
+    assert late.iloc[0].gap_from == 0.0 and f"{late.iloc[0].t_prev:%H:%M}" == "09:15"
+
+
+def test_per_block_delta_matches_the_candle_rules():
+    fr = _fr([("09:20", 10.0, np.nan), ("09:29", 12.0, np.nan), ("09:40", 15.0, 5.0),
+              ("10:20", 30.0, 9.0), ("10:25", 31.0, 9.5)], ["a", "b"])
+    d = im._per_block_delta(fr.ffill(), 15, _CD)
+    assert d["a"].tolist() == [12.0, 3.0, 1.0]           # from 0, joined, after-hole own first
+    assert pd.isna(d["b"].iloc[0])                       # not seen yet
+    assert pd.isna(d["b"].iloc[1])                       # first seen: NOT its whole day's change
+    assert d["b"].iloc[2] == 0.5
+
+
+def test_bucket_quiet_floor_scales_with_block_length():
+    g = 100_000.0                                        # 0.03% per 15 min = Rs 30 Cr here
+    assert im._fut_state(25.0, 0.5, g, 15) == "Quiet"
+    assert im._fut_state(35.0, 0.5, g, 15) == "Long build-up"
+    assert im._fut_state(35.0, 0.5, g, 30) == "Quiet"    # 30-min floor is Rs 60 Cr
+    assert im._fut_state(-35.0, 0.5, g, 15) == "Short covering"
+    assert im._fut_state(35.0, -0.5, g, 15) == "Short build-up"
+    assert im._fut_state(-35.0, -0.5, g, 15) == "Long unwinding"
+    assert im._fut_state(35.0, 0.01, g, 15) == "Unclear"  # price did not move enough to say
+    assert im._fut_state(np.nan, 0.5, g, 15) == "Unclear"
+
+
+def test_bucket_futures_candles_state_tags_and_the_stocks_inside():
+    """The colour is the bucket's net; 'inside' keeps a minority short build visible."""
+    t = ["09:20", "09:29", "09:35", "09:44"]
+    oi = _fr([(t[0], 100.0, 0.0), (t[1], 200.0, 0.0), (t[2], 200.0, 60.0), (t[3], 200.0, 60.0)],
+             ["A", "B"])
+    px = _fr([(t[0], 0.5, 0.0), (t[1], 1.0, 0.0), (t[2], 1.2, -2.5), (t[3], 1.4, -3.0)], ["A", "B"])
+    gross = _fr([(x, 50_000.0, 50_000.0) for x in t], ["A", "B"])
+    r = im.bucket_fut_blocks({"oi": oi, "px": px, "gross": gross}, ["A", "B"],
+                             {"A": 0.7, "B": 0.3}, 15, _CD)
+    c = r["oi"]
+    assert c["kind"].tolist() == ["Long build-up", "Short build-up"]
+    assert c["d_oi"].tolist() == [200.0, 60.0]
+    assert c.iloc[0].lab == "LB +200"
+    assert c.iloc[1].inside == "SB ₹60 Cr (1)"           # B built shorts; A did nothing new
+    assert r["day"]["kind"] == "Long build-up" and r["day"]["stocks"] == 2
+    # weighted price: 0.7 x 1.4 + 0.3 x -3.0
+    assert r["px"].iloc[-1].c == pytest.approx(0.08)
+    assert im.bucket_fut_blocks({"oi": oi, "px": px, "gross": gross}, ["A", "B", "C", "D", "E"],
+                                {}, 15, _CD) is None    # 2 of 5 stocks: under quorum
+
+
+def test_calls_minus_puts_candles_are_coloured_by_what_the_block_did_to_the_index():
+    cp = _ser([("09:20", 50.0), ("09:29", 100.0), ("09:40", 60.0), ("09:58", 70.0)])
+    net = _ser([("09:20", 10.0), ("09:29", 40.0), ("09:40", -20.0), ("09:58", -19.0)])
+    quad = _fr([("09:20", 0.0, 0.0), ("09:29", 0.0, 30.0), ("09:40", 55.0, 30.0),
+                ("09:58", 56.0, 30.0)], ["CE|writing", "PE|writing"])
+    c = im.bucket_cp_blocks(cp, net, quad, 15, _CD)
+    assert c["effect"].tolist() == ["helps the index UP", "pushes the index DOWN", "small move"]
+    assert c.iloc[0].drivers == "PW+ ₹30 Cr"             # put writers in: helps up
+    assert c.iloc[1].drivers == "CW+ ₹55 Cr"             # call writers in: pushes down
+    assert c.iloc[0].lab == "PW+ 30"
+    none = im.bucket_cp_blocks(cp, None, None, 15, _CD)
+    assert set(none["effect"]) == {"no buyer/writer read"} and set(none["lab"]) == {""}
+
+
+def test_option_positioning_keeps_each_side_and_kind_in_rupees(monkeypatch):
+    monkeypatch.setattr(im, "SERIES_QUORUM", 0.5)
+    tape = [dict(t="2026-11-05T10:00:00", q={"A": _q(CE_writing=10.0, PE_long_build=4.0)}),
+            dict(t="2026-11-05T10:02:00", q={"A": _q(CE_writing=12.0, PE_writing=3.0)})]
+    q = im.option_positioning(tape, {"Top": ["A"]})["quad"]["Top"]
+    assert q["CE|writing"].tolist() == [10.0, 12.0]
+    assert q["PE|long build"].tolist() == [4.0, 0.0]
+    assert len(q.columns) == 8
+
+
+# ── the candle charts over several sessions (8 Dec 2026) ──────────────────────────────────
+_W1, _W2 = dt.date(2026, 12, 3), dt.date(2026, 12, 4)
+_WEXP = "2026-12-29"
+_WFAR = "2027-01-25"                  # a quiet far month: proving a lot needs two expiries
+_WBASE = {"A": {"fut_by_exp": {dt.date(2026, 12, 29): 100_000.0, dt.date(2027, 1, 25): 20_000.0},
+                "ce": 50_000.0, "pe": 50_000.0}}
+
+
+def _wread(day, hhmm, oi, ltp, prev_oi=1000.0, prev_px=100.0, ce=0.0, pe=0.0, c_prev=500.0):
+    """One sweep for stock A (lot 100): futures OI / price, call and put OI change."""
+    F = {_WEXP: [oi, oi - prev_oi, 0.0, ltp, prev_px], _WFAR: [200.0, 0.0, 0.0, ltp, prev_px]}
+    x = {"F": F, "C": {_WEXP: [c_prev + ce, ce, 0.0]}, "P": {_WEXP: [500.0 + pe, pe, 0.0]},
+         "S": ltp}
+    return {"t": f"{day}T{hhmm}:00", "x": {"A": x},
+            "d": {"A": [oi + 200.0, oi - prev_oi, c_prev + ce, ce, 500.0 + pe, pe]}}
+
+
+def _wbooks(prev_oi2=1150.0, prev_px2=102.5, c_prev2=500.0, expiry2=False):
+    t1 = [_wread(_W1, "09:20", 1100.0, 101.0, ce=4.0), _wread(_W1, "09:40", 1200.0, 102.0, ce=10.0)]
+    t2 = [_wread(_W2, "09:20", prev_oi2 + 100.0, 103.0, prev_oi=prev_oi2, prev_px=prev_px2,
+                 ce=5.0, c_prev=c_prev2),
+          _wread(_W2, "09:22", prev_oi2 + 100.0, 103.0, prev_oi=prev_oi2, prev_px=prev_px2,
+                 ce=6.0, c_prev=c_prev2)]
+    b1 = im.day_book(t1, _WBASE, {}, _W1)
+    base2 = {"A": dict(_WBASE["A"], fut_by_exp={dt.date(2026, 12, 29): prev_oi2 * 100,
+                                               dt.date(2027, 1, 25): 20_000.0})}
+    b2 = im.day_book(t2, base2, {}, _W2)
+    if expiry2:
+        b2["is_expiry"] = True
+    return [(_W1, b1), (_W2, b2)]
+
+
+def test_day_book_keeps_the_official_previous_oi_and_the_last_live_reading():
+    (_, b1), (_, b2) = _wbooks()
+    assert b1["open"]["A"]["F"][_WEXP] == 1000.0          # OI − change: NSE's previous close
+    assert b1["last"]["A"]["F"][_WEXP] == 1200.0          # last live reading
+    assert b1["last"]["A"]["v"] == pytest.approx(100 * 102.0 / 1e7)
+    assert b1["front"] == dt.date(2026, 12, 29) and not b1["is_expiry"]
+    assert b1["cp"]["A"].tolist() == pytest.approx([4 * 100 * 101 / 1e7, 10 * 100 * 102 / 1e7])
+    assert b2["open"]["A"]["F"][_WEXP] == 1150.0 and b2["open"]["A"]["px"][_WEXP] == 102.5
+
+
+def test_window_futures_carry_the_level_with_the_overnight_correction():
+    books = _wbooks()
+    r = im.window_fut(books, ["A"], {"A": 1.0}, 15)
+    v1, v2 = 100 * 102.0 / 1e7, 100 * 103.0 / 1e7
+    end1 = 200 * v1                                       # day 1: +200 contracts live
+    jump = (1150.0 - 1200.0) * v1                         # official close 50 below the live count
+    assert r["links"].iloc[0].jump == pytest.approx(jump)
+    assert r["links"].iloc[0].lab.startswith("EOD")
+    d2 = r["oi"][r["oi"]["day"] == _W2.isoformat()].iloc[0]
+    assert d2.o == pytest.approx(end1 + jump)             # opens where the official count left it
+    assert d2.c == pytest.approx(end1 + jump + 100 * v2)
+    assert d2.d_level == pytest.approx(100 * v2)          # that session alone
+    assert r["head"]["eod"] == pytest.approx(jump) and r["head"]["n"] == 2
+    from eqbtst.index_fno import SESSION_MIN, SYN0
+    assert d2.t == SYN0 + pd.Timedelta(minutes=SESSION_MIN + 3 * 15)   # second slot, 09:15
+    # price compounds from the official close: 100 → 102.5 → 103 = +3.0%
+    assert r["px"].iloc[-1].c == pytest.approx(3.0)
+
+
+def test_window_price_ignores_a_corporate_action_close():
+    r = im.window_fut(_wbooks(prev_px2=51.0), ["A"], {"A": 1.0}, 15)   # 1:2 split overnight
+    # day 1's own live 2% carries instead of a −50% 'move'; day 2 = 103 / 51 − 1 on top
+    assert r["px"].iloc[-1].c == pytest.approx((1.02 * (103 / 51) - 1) * 100)
+
+
+def test_overnight_correction_leaves_out_an_expired_contract():
+    prev = {"last": {"A": {"F": {"E1": 500.0, "E2": 1000.0}, "v": 1.0}}}
+    nxt = {"open": {"A": {"F": {"E2": 990.0}}}}
+    assert im._overnight(prev, nxt, ["A"], (("F", 1),), "v") == -10.0   # E1 settled: not trading
+
+
+def test_window_calls_minus_puts_chain_live_ends_with_no_option_correction():
+    books = _wbooks(c_prev2=900.0)          # the log's option 'previous OI' is not the close
+    r = im.window_cp(books, ["A"], 15)
+    end1 = 10 * 100 * 102.0 / 1e7
+    d2 = r["c"][r["c"]["day"] == _W2.isoformat()].iloc[0]
+    assert d2.o == pytest.approx(end1)                    # chained on the live end, nothing added
+    assert r["links"].iloc[0].lab == "" and r["links"].iloc[0].jump == 0.0
+    skip = im.window_cp(_wbooks(expiry2=True), ["A"], 15)
+    assert skip["head"]["n"] == 1 and skip["skipped"] == [(_W2, "expiry day")]
+
+
+def test_window_books_count_sessions_and_stop_at_the_cycle(monkeypatch):
+    days = [dt.date(2026, 11, 26), dt.date(2026, 11, 27), dt.date(2026, 11, 30),
+            dt.date(2026, 12, 1)]
+    fronts = {days[0]: dt.date(2026, 11, 24), days[1]: dt.date(2026, 12, 29),
+              days[2]: dt.date(2026, 12, 29), days[3]: dt.date(2026, 12, 29)}
+    monkeypatch.setattr(im, "_logged_days", lambda code: set(days))
+    monkeypatch.setattr(im, "_log_size", lambda kind, code, d: 1)
+    monkeypatch.setattr(im, "_past_book", lambda code, d: {"front": fronts[d]})
+    screen = {"front": dt.date(2026, 12, 29)}
+    today = dt.date(2026, 12, 2)
+    assert [d for d, _ in im.window_books("NIFTY", today, "2 sessions", screen)] == \
+        [days[3], today]
+    assert [d for d, _ in im.window_books("NIFTY", today, "This cycle", screen)] == \
+        [days[1], days[2], days[3], today]            # 26 Nov still had the November contract
+    assert im.window_books("NIFTY", today, "Today", screen) == [(today, screen)]
+
+
+def test_window_block_sizes_keep_a_bucket_panel_readable():
+    assert im._win_block_options(2) == [5, 15, 30, 60]
+    assert im._win_block_options(5) == [15, 30, 60]
+    assert im._win_block_options(22) == [60]
+    assert im._win_block_options(40) == [60]              # never empty
+
+
+def test_bucket_fut_tip_index_f_and_o_lines():
+    """The bucket candles carry the Index F&O futures tooltip (user, 15 Dec 2026)."""
+    t = pd.to_datetime(["2026-12-14 09:15", "2026-12-14 09:30", "2026-12-14 09:45"])
+    c = pd.DataFrame({"t": t, "c": [100.0, 60.0, 90.0], "d_oi": [100.0, -40.0, 30.0],
+                      "d_px": [0.2, 0.1, -0.3], "gross": [10100.0, 10060.0, 10090.0],
+                      "kind": ["Long build-up", "Short covering", "Short build-up"]})
+    px = pd.DataFrame({"t": t, "c": [0.2, 0.3, 0.0]})
+    pts = ([pd.Timestamp("2026-12-14 09:20"), pd.Timestamp("2026-12-14 09:59")],
+           [25010.0, 24990.0], 25000.0)
+    ix = [im._ix_at_end(x, pts, 15) for x in t]
+    assert ix[0] == 25010.0 and np.isnan(ix[1]) and ix[2] == 24990.0   # none in 09:30 block
+    out = im.bucket_fut_tip(c, px, 15, ix, pts[2], "Fri 11 Dec close")
+    assert out["t_eff"].iloc[0] == "Long build-up · price up"
+    assert out["t_lvl"].iloc[1] == "+₹60 Cr since Fri 11 Dec close · −₹40 Cr this candle"
+    assert out["t_mkt"].iloc[0].startswith("+10.0 pts (+0.04%) since Fri 11 Dec close")
+    assert out["t_mkt"].iloc[1] == "—"
+    assert out["t_day"].iloc[0] == "🟢 +₹100 Cr (+1.0%) · bullish"
+    # 100 + 40 bullish vs 30 bearish so far → still bullish
+    assert out["t_day"].iloc[2].startswith("🟢 +₹90 Cr")
+    assert out["t_oi"].iloc[2] == "₹10,090 Cr of futures open · +₹90 Cr today"
+    assert out["t_px"].iloc[2] == "+0.00% since Fri 11 Dec close · −0.30 in candle"
+    # several sessions: an earlier day is named, and its total says 'that day'
+    w = c.assign(day=["2026-12-11", "2026-12-14", "2026-12-14"], d_level=[100.0, -40.0, -10.0])
+    ow = im.bucket_fut_tip(w, px, 15, ix, None, "the close before Fri 11 Dec")
+    assert ow["t_day"].iloc[0].startswith("Fri 11 Dec · ")
+    assert ow["t_oi"].iloc[0].endswith("that day") and ow["t_oi"].iloc[1].endswith("today")
+    assert ow["t_mkt"].iloc[0] == "25,010.0 at end"            # no base close: level only

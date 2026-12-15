@@ -1228,6 +1228,674 @@ SERIES_QUORUM = 0.6     # share of a bucket's stocks a reading needs before it i
 # (0.15 changed its sign on 5.3%, so 0.10 is the widest band that never moves the reading).
 PRESSURE_BAND = 0.10
 
+# Futures-pressure chart as candles (user, 8 Dec 2026) — the Index F&O page's look and colours
+PRESS_STYLES = ("Candles", "Line")
+PRESS_BLOCKS = (5, 15, 30, 60)
+PRESS_BLOCK_DEFAULT = 15
+
+
+def block_candles(s: pd.Series, mins: int, day: dt.date, running=None,
+                  first_open: float | None = None) -> pd.DataFrame:
+    """One candle per `mins` block of a reading-by-reading series (a bucket's futures move %,
+    or its bullish − bearish ₹ Cr). Blocks are cut on the exchange clock from 09:15, so a 15-min
+    candle is 09:15-09:30, 09:30-09:45 … on every day and every page.
+
+      open   = the previous block's LAST reading, so the body is exactly the block's change and
+               consecutive candles join up; the day's first block, and the first block after a
+               hole in the log (laptop asleep, feed down), open at their OWN first reading —
+               else one candle's body would span the whole hole as if it traded then. Such a
+               block carries `gap_from` / `t_prev` so the chart can draw the hole as a dashed link.
+      high / low = the highest / lowest READING in the block (~1-2 minutes apart), with the open
+               included — not tick extremes: a spike between two readings is missed, so wicks
+               run short, never long.
+      forming = the block still being filled (pass its start as `running`): its close is not
+               its close yet, so the chart draws it faint.
+      first_open = for a series counted SINCE YESTERDAY'S CLOSE (OI change): the 09:15 block
+               opens there (0), so the opening rush is in the first candle, as on the Index F&O
+               page; a log that starts later shows 09:15 → first reading as a hole link."""
+    cols = ["t", "o", "h", "l", "c", "n", "dir", "forming", "gap_from", "t_prev"]
+    s = pd.Series(s, dtype=float).dropna() if s is not None else pd.Series(dtype=float)
+    if s.empty:
+        return pd.DataFrame(columns=cols)
+    s = s[~s.index.duplicated(keep="last")].sort_index()
+    idx = pd.DatetimeIndex(s.index)
+    origin = pd.Timestamp(dt.datetime.combine(day, dt.time(9, 15)))
+    if idx.tz is not None:
+        origin = origin.tz_localize(idx.tz)
+    step = pd.Timedelta(minutes=mins)
+    blk = origin + ((idx - origin) // step) * step
+    g = s.groupby(blk)
+    c = pd.DataFrame({"first": g.first(), "h": g.max(), "l": g.min(), "c": g.last(),
+                      "n": g.size()})
+    c.index.name = "t"
+    c = c.reset_index()
+    prev_t, prev_c = c["t"].shift(1), c["c"].shift(1)
+    joined = (c["t"] - prev_t) == step                       # NaT on the first row → False
+    c["o"] = np.where(joined, prev_c, c["first"])
+    hole = prev_t.notna() & ~joined
+    c["gap_from"] = prev_c.where(hole)
+    c["t_prev"] = prev_t.where(hole)
+    if first_open is not None:
+        if c.at[0, "t"] == origin:
+            c.at[0, "o"] = float(first_open)
+        else:                                   # the log starts late: the morning is a hole
+            c.at[0, "gap_from"], c.at[0, "t_prev"] = float(first_open), origin
+    c["h"] = np.fmax(c["h"], c["o"])
+    c["l"] = np.fmin(c["l"], c["o"])
+    c["dir"] = np.where(c["c"] > c["o"], "up", np.where(c["c"] < c["o"], "down", "flat"))
+    try:
+        c["forming"] = (c["t"] == pd.Timestamp(running)).to_numpy() if running is not None \
+            else False
+    except Exception:                                        # noqa: BLE001 - odd marker = none
+        c["forming"] = False
+    return c[cols]
+
+
+# ── bucket futures and calls − puts as state-coloured candles (user, 8 Dec 2026) ─────────
+# The Index F&O page's futures / strike charts, one bucket per column.
+# QUIET FLOOR, MEASURED FOR BUCKETS. The Index F&O page's 0.1% of OI per block is one index
+# contract's; a bucket's OI is spread over 10-30 stocks and moves far less per block. On 88
+# logged sessions (Nifty / Bank / Fin / Midcap, Oct-Dec 2026) a bucket block's |OI change| as
+# a share of its gross futures OI was, median: 5 min 0.036%, 15 min 0.103%, 30 min 0.191%,
+# 1 hr 0.336% — near-linear in block length. 0.1% greyed HALF of all 15-min blocks and every
+# 5-min block on 8 Dec. 0.03% per 15 minutes, scaled linearly, greys the quietest ~15-20% at
+# every block size (the share the Index F&O floor greys on its own contract).
+BFUT_OI_FLOOR = 0.0003    # per 15 minutes of block, x mins/15
+BFUT_PX_FLOOR = 0.02      # price moved under 0.02 points of % = Unclear (Index F&O: 0.02%)
+BFUT_LABELS = 3           # biggest blocks tagged per bucket, at least 2 blocks apart
+BFUT_SHORT = {"Long build-up": "LB", "Short covering": "SC", "Short build-up": "SB",
+              "Long unwinding": "LU"}
+CP_SMALL = 0.10           # a block's option move under 10% of the bucket's biggest = grey
+CP_DRIVER = {("CE", "long build"): "CB+", ("CE", "writing"): "CW+",
+             ("CE", "short covering"): "CW−", ("CE", "long unwind"): "CB−",
+             ("PE", "long build"): "PB+", ("PE", "writing"): "PW+",
+             ("PE", "short covering"): "PW−", ("PE", "long unwind"): "PB−"}
+CP_EFFECTS = ("helps the index UP", "pushes the index DOWN", "small move", "no buyer/writer read")
+
+
+def _blocks(idx, mins: int, day: dt.date):
+    """(block start per timestamp, 09:15 origin, block length) on the exchange clock."""
+    idx = pd.DatetimeIndex(idx)
+    origin = pd.Timestamp(dt.datetime.combine(day, dt.time(9, 15)))
+    if idx.tz is not None:
+        origin = origin.tz_localize(idx.tz)
+    step = pd.Timedelta(minutes=mins)
+    return origin + ((idx - origin) // step) * step, origin, step
+
+
+def _per_block_delta(fr: pd.DataFrame, mins: int, day: dt.date) -> pd.DataFrame:
+    """Per block and column: how far the series moved IN the block — the block's last reading
+    minus the previous block's last (the 09:15 block: minus 0, as every series here counts
+    since yesterday's close; the first block after a hole: minus its own first reading, the
+    same rule as block_candles, so a candle's body and its colour describe the same move).
+    A column first seen in this block (NSE skipped the stock until now) gets NaN, not its
+    whole day's change."""
+    if fr is None or fr.empty:
+        return pd.DataFrame()
+    fr = fr.sort_index()
+    blk, origin, step = _blocks(fr.index, mins, day)
+    g = fr.groupby(blk)
+    last, first = g.last(), g.first()
+    prev = last.shift(1)
+    joined = (pd.Series(last.index, index=last.index).diff() == step).to_numpy()
+    base = first.copy()
+    base.loc[joined] = prev.loc[joined]
+    if len(base) and last.index[0] == origin:
+        base.iloc[0] = 0.0
+    return last - base
+
+
+def _fut_state(d_oi, d_px, gross, mins: int = 15) -> str:
+    """The Index F&O page's four words for a bucket block (fut_block_state, in rupees)."""
+    if d_oi is None or d_px is None or pd.isna(d_oi) or pd.isna(d_px):
+        return "Unclear"
+    if gross and pd.notna(gross) and abs(d_oi) < BFUT_OI_FLOOR * mins / 15 * gross:
+        return "Quiet"
+    if abs(d_px) < BFUT_PX_FLOOR:
+        return "Unclear"
+    return (("Long build-up" if d_px > 0 else "Short build-up") if d_oi > 0 else
+            ("Short covering" if d_px > 0 else "Long unwinding"))
+
+
+def _crk(v: float) -> str:
+    """+1.3k / +478 / −92 for rupee crore on a tag."""
+    s = f"{v / 1e3:+.1f}k" if abs(v) >= 1e3 else f"{v:+.0f}"
+    return s.replace("-", "−")
+
+
+def _rs(v: float) -> str:
+    """+₹1,552 Cr / −₹92 Cr for a header."""
+    return f"{'+' if v >= 0 else '−'}₹{abs(v):,.0f} Cr"
+
+
+def _tag_blocks(c: pd.DataFrame, size: pd.Series, ok: pd.Series, mins: int,
+                n: int = BFUT_LABELS) -> list:
+    """Row positions of the up-to-n biggest blocks (≥25% of the biggest, at least two
+    blocks apart — labels crowded each other at the open on the Index F&O page)."""
+    a = size.abs().where(ok, 0.0).fillna(0.0)
+    if not len(a) or a.max() <= 0:
+        return []
+    picked, at = [], []
+    for i in a.sort_values(ascending=False).index:
+        if len(picked) == n or a[i] < 0.25 * a.max():
+            break
+        t = c.at[i, "t"]
+        if all(abs((t - q).total_seconds()) > 2 * mins * 60 for q in at):
+            picked.append(i)
+            at.append(t)
+    return picked
+
+
+def bucket_fut_series(oi_tape: list, oi_base: dict, fut_close: dict, day: dt.date) -> dict:
+    """Per reading and STOCK (a stock NSE skipped keeps its last value): futures OI change
+    since yesterday's close in Rs Cr (contracts x lot x near-month futures price — the same
+    rupees as pressure_level), gross futures OI in Rs Cr, and the near-month futures move %
+    since yesterday's close. {"oi"|"gross"|"px": frame [t x stock]}, {} with no readings."""
+    lots: dict = {}
+    recs = []
+    for e in oi_tape:
+        if not e.get("x"):
+            continue
+        ts = pd.Timestamp(e["t"])
+        for s, d in e["d"].items():
+            F = e["x"].get(s, {}).get("F", {})
+            k = _near(F, day)
+            if not k or d[1] is None:
+                continue
+            ltp = F[k][3]
+            prev = F[k][4] if len(F[k]) > 4 and F[k][4] else fut_close.get(s, {}).get(k)
+            if s not in lots or lots[s] is None:
+                lots[s] = _lot(F, oi_base.get(s), s)
+            if not lots[s] or not ltp or not prev:
+                continue
+            v = lots[s] * ltp / 1e7
+            recs.append((ts, s, d[1] * v, d[0] * v if d[0] else np.nan, (ltp / prev - 1) * 100))
+    if not recs:
+        return {}
+    df = pd.DataFrame(recs, columns=["t", "s", "oi", "gross", "px"])
+    return {f: df.pivot_table(index="t", columns="s", values=f, aggfunc="last").sort_index().ffill()
+            for f in ("oi", "gross", "px")}
+
+
+def bucket_fut_blocks(ser: dict, mem: list, weights: dict, mins: int, day: dt.date,
+                      running=None) -> dict | None:
+    """One bucket's futures as Index-F&O-style candles. {"oi": candles of the OI change since
+    yesterday (Rs Cr, opens at 0), each with its state, tag and what the stocks inside did;
+    "px": candles of the index-weighted futures move %; "day": the session so far}.
+    None when fewer than SERIES_QUORUM of the bucket's stocks have readings.
+
+    THE STATE IS THE BUCKET'S NET. A block where 3 stocks built shorts and 5 covered can read
+    'Short covering' overall — the tooltip's 'inside' line shows each kind's rupees and stock
+    count so the split is never hidden."""
+    if not ser:
+        return None
+    cols = [s for s in mem if s in ser["oi"].columns]
+    need = max(1, int(np.ceil(len(mem) * SERIES_QUORUM)))
+    if len(cols) < need:
+        return None
+    oi, px = ser["oi"][cols], ser["px"][cols]
+    ok = oi.notna().sum(axis=1) >= need
+    if ok.sum() < 1:
+        return None
+    lvl = oi.sum(axis=1, min_count=1)[ok]
+    gross = ser["gross"][cols].sum(axis=1, min_count=1)[ok]
+    w = pd.Series({s: float(weights.get(s) or 0.0) for s in cols})
+    if w.sum() <= 0:
+        w[:] = 1.0                               # no weights logged: equal weight, not nothing
+    den = px.notna().mul(w, axis=1).sum(axis=1).replace(0.0, np.nan)
+    pxb = (px.fillna(0.0).mul(w, axis=1).sum(axis=1) / den)[ok].dropna()
+    co = block_candles(lvl, mins, day, running, first_open=0.0)
+    if co.empty:
+        return None
+    cp = block_candles(pxb, mins, day, running)
+    dlt = _per_block_delta(pd.DataFrame({"oi": lvl, "px": pxb}), mins, day)
+    blk, _, _ = _blocks(gross.index, mins, day)
+    g_last = gross.groupby(blk).last()
+    # what each stock did inside each block (its own OI and price move in the block)
+    so, sp = _per_block_delta(oi, mins, day), _per_block_delta(px, mins, day)
+    c = co.copy()
+    c["d_oi"] = (c["c"] - c["o"]).astype(float)
+    c["d_px"] = dlt["px"].reindex(c["t"]).to_numpy()
+    c["gross"] = g_last.reindex(c["t"]).to_numpy()
+    c["kind"] = [_fut_state(a, b, g, mins) for a, b, g in zip(c["d_oi"], c["d_px"], c["gross"])]
+    c["up"] = c["d_oi"] >= 0
+    inside = []
+    for t in c["t"]:
+        if t not in so.index:
+            inside.append("—")
+            continue
+        a, b = so.loc[t], sp.loc[t]
+        parts = []
+        for name, short in BFUT_SHORT.items():
+            m = (((a > 0) if name in ("Long build-up", "Short build-up") else (a < 0))
+                 & ((b > BFUT_PX_FLOOR) if name in ("Long build-up", "Short covering")
+                    else (b < -BFUT_PX_FLOOR)))
+            if m.any():
+                parts.append(f"{short} ₹{a[m].abs().sum():,.0f} Cr ({int(m.sum())})")
+        inside.append(" · ".join(parts) or "no stock moved past the floors")
+    c["inside"] = inside
+    c["lab"] = ""
+    sig = c["kind"].isin(list(BFUT_SHORT))
+    for i in _tag_blocks(c, c["d_oi"], sig, mins):
+        c.at[i, "lab"] = f"{BFUT_SHORT[c.at[i, 'kind']]} {_crk(c.at[i, 'd_oi'])}"
+    day_px = float(pxb.iloc[-1]) if len(pxb) else np.nan
+    day_oi, day_g = float(lvl.iloc[-1]), float(gross.iloc[-1]) if len(gross) else np.nan
+    return dict(oi=c, px=cp, day=dict(oi=day_oi, px=day_px, gross=day_g,
+                                     kind=_fut_state(day_oi, day_px, day_g),
+                                     stocks=int(oi.iloc[-1].notna().sum()), of=len(mem)))
+
+
+def bucket_cp_blocks(cp: pd.Series, net: pd.Series | None, quad: pd.DataFrame | None,
+                     mins: int, day: dt.date, running=None) -> pd.DataFrame:
+    """One bucket's calls − puts (Rs Cr since yesterday's close; cycle-adjusted or raw, as
+    passed) as candles, each coloured by what the block did to the index — the change in the
+    buyer/writer read's bullish − bearish rupees (option_positioning, both sides counted), as
+    the Index F&O strike charts colour theirs: helps UP / pushes DOWN, grey under CP_SMALL of
+    the bucket's biggest block. 'drivers' = the kinds of trading that GREW most in the block
+    (PW+ 120 = put writers added Rs 120 Cr); the biggest blocks are tagged with the top one."""
+    c = block_candles(cp, mins, day, running, first_open=0.0)
+    if c.empty:
+        return c
+    c["step"] = (c["c"] - c["o"]).astype(float)
+    dn = (_per_block_delta(net.dropna().to_frame("n"), mins, day)["n"]
+          if net is not None and net.notna().any() else pd.Series(dtype=float))
+    c["d_net"] = dn.reindex(c["t"]).to_numpy() if len(dn) else np.nan
+    big = np.nanmax(np.abs(c["d_net"])) if c["d_net"].notna().any() else 0.0
+    c["effect"] = np.where(c["d_net"].isna(), CP_EFFECTS[3],
+                           np.where(np.abs(c["d_net"]) < CP_SMALL * big, CP_EFFECTS[2],
+                                    np.where(c["d_net"] > 0, CP_EFFECTS[0], CP_EFFECTS[1])))
+    dq = (_per_block_delta(quad, mins, day) if quad is not None and not quad.empty
+          else pd.DataFrame())
+    drv, top = [], []
+    for t in c["t"]:
+        if t not in dq.index:
+            drv.append("—")
+            top.append("")
+            continue
+        r = dq.loc[t].dropna()
+        r = r[r > 0].sort_values(ascending=False)
+        names = [f"{CP_DRIVER[tuple(k.split('|'))]} ₹{v:,.0f} Cr" for k, v in r.head(3).items()]
+        drv.append(" · ".join(names) or "nothing grew")
+        top.append(f"{CP_DRIVER[tuple(r.index[0].split('|'))]} {r.iloc[0]:,.0f}" if len(r)
+                   else "")
+    c["drivers"], c["top"], c["lab"] = drv, top, ""
+    for i in _tag_blocks(c, c["step"], c["effect"].isin(CP_EFFECTS[:2]) & (np.array(top) != ""),
+                         mins):
+        c.at[i, "lab"] = top[i]
+    c["up"] = c["step"] >= 0
+    return c
+
+
+# ── the candle charts over several sessions (user, 8 Dec 2026) ───────────────────────────
+# The Index F&O page's Window switch (Today / 2 / 3 / 5 sessions / This cycle): the sessions
+# side by side on one axis, nights cut out, the level carried from one session to the next.
+WIN_CHOICES = ("Today", "2 sessions", "3 sessions", "5 sessions", "This cycle")
+WIN_N = {"2 sessions": 2, "3 sessions": 3, "5 sessions": 5}
+WIN_AUTO = {"2 sessions": 15, "3 sessions": 15, "5 sessions": 30, "This cycle": 60}
+WIN_MAX_CANDLES = 160     # per panel: a bucket column is about a third of the page wide
+WIN_CYCLE_MAX = 30        # sessions looked back for 'This cycle' (a monthly cycle is ~20)
+WIN_BOOK_N = 30           # finished sessions kept in memory (about 1 MB each)
+WIN_BOOK_VER = 1          # bump when day_book's shape changes: older disk copies are rebuilt
+WIN_DISK_DAYS = 60        # disk copies older than this are deleted
+WIN_MEMO_N = 120          # per-bucket results kept per session (buckets x charts x sizes)
+WIN_PX_JUMP = 0.2         # official close >20% off the previous one = corporate action, not a move
+WIN_EOD_COLOR = "#ffb74d"
+_WIN_BOOKS: dict = {}     # (code, day) -> (oi log size, day_book)
+_QCOLS = tuple(f"{leg}|{name}" for leg in ("CE", "PE") for name in OPT_QUADS)
+
+
+def day_book(oi_tape: list, oi_base: dict, fut_close: dict, day: dt.date,
+             ser: dict | None = None) -> dict:
+    """One session reduced to what the several-session charts need, per STOCK (any bucket is
+    summed from it later, and a finished session is read from disk only once):
+      ser    bucket_fut_series — futures OI change / gross OI / move %, per reading
+      cp     calls − puts opened since yesterday, Rs Cr (call_put_series' arithmetic)
+      cpu    the expiry-cycle drift before its rate (call_put_usual / rate)
+      quad   {"CE|writing" …: frame} the buyer/writer read's rupees (option_positioning's input)
+      open   per stock: per leg (F/C/P) and contract the OFFICIAL previous-close OI (OI − its
+             change: the same in every reading), and the futures' previous close price
+      last   per stock: the last live OI per leg and contract, the near month, Rs Cr per
+             contract (v = lot x futures price / 1e7, vs = lot x share price / 1e7)
+      front  the nearest futures expiry still alive (= the day itself on expiry day)
+    Every per-reading frame is [t x stock], forward-filled: a stock NSE skipped in one
+    sweep keeps its last value, as on the one-session charts."""
+    lots: dict = {}
+    cp_rec, cu_rec, q_rec = [], [], []
+    opn: dict = {}
+    last: dict = {}
+    for e in oi_tape:
+        ts = pd.Timestamp(e["t"])
+        for s, q in (e.get("q") or {}).items():
+            r = q.get("iv") if q else None
+            if r:
+                try:
+                    q_rec.append((ts, s, *[float(r[leg][i][1]) for leg in ("CE", "PE")
+                                           for i in range(len(OPT_QUADS))]))
+                except (KeyError, IndexError, TypeError, ValueError):
+                    pass
+        if not e.get("x"):
+            continue
+        frac = session_fraction(ts.to_pydatetime())
+        for s, d in (e.get("d") or {}).items():
+            x = e["x"].get(s) or {}
+            F = x.get("F") or {}
+            o = opn.setdefault(s, {"F": {}, "C": {}, "P": {}, "px": {}})
+            lt = last.setdefault(s, {"F": {}, "C": {}, "P": {}})
+            for leg in ("F", "C", "P"):
+                for k, v in (x.get(leg) or {}).items():
+                    if v and v[0] is not None:
+                        lt[leg][k] = float(v[0])
+                        if len(v) > 1 and v[1] is not None and k not in o[leg]:
+                            o[leg][k] = float(v[0] - v[1])
+            for k, v in F.items():
+                if v and len(v) > 4 and v[4] and k not in o["px"]:
+                    o["px"][k] = float(v[4])
+            if s not in lots or lots[s] is None:
+                lots[s] = _lot(F, oi_base.get(s), s)
+            lot = lots[s]
+            k = _near(F, day)
+            spot = x.get("S") or (F[k][3] if k else None)
+            if k and F[k][3]:
+                lt["near"] = k
+                if lot:
+                    lt["v"] = lot * F[k][3] / 1e7
+            if not lot or not spot:
+                continue
+            lt["vs"] = lot * spot / 1e7
+            if len(d) > 5 and d[3] is not None and d[5] is not None:
+                cp_rec.append((ts, s, (d[3] - d[5]) * lot * spot / 1e7))
+            b = oi_base.get(s)
+            if b and b.get("ce") is not None and b.get("pe") is not None:
+                cu_rec.append((ts, s, frac * (b["ce"] + b["pe"]) / 2 * spot / 1e7))
+
+    def piv(rec, cols):
+        if not rec:
+            return {c: pd.DataFrame() for c in cols}
+        df = pd.DataFrame(rec, columns=["t", "s", *cols])
+        return {c: df.pivot_table(index="t", columns="s", values=c, aggfunc="last")
+                .sort_index().ffill() for c in cols}
+
+    fr = sorted({k for o in opn.values() for k in o["F"] if k >= day.isoformat()})
+    front = dt.date.fromisoformat(fr[0]) if fr else None
+    return dict(day=day,
+                ser=ser if ser is not None else bucket_fut_series(oi_tape, oi_base, fut_close, day),
+                cp=piv(cp_rec, ["v"])["v"], cpu=piv(cu_rec, ["v"])["v"],
+                quad=piv(q_rec, list(_QCOLS)), open=opn, last=last, front=front,
+                is_expiry=front == day, left=_sessions_left(day, front) if front else None)
+
+
+def _book_memo(book: dict, key: tuple, make):
+    """A session's per-bucket result, worked out once per book: a finished session never
+    changes, so redraws (every 15 s live) only re-block the session on screen. Kept small."""
+    memo = book.setdefault("_memo", {})
+    if key not in memo:
+        if len(memo) >= WIN_MEMO_N:
+            memo.pop(next(iter(memo), None), None)
+        memo[key] = make()
+    return memo[key]
+
+
+def _bucket_sum(fr: pd.DataFrame | None, mem: list) -> pd.Series:
+    """A bucket's total per reading, only where SERIES_QUORUM of its stocks have a value."""
+    if fr is None or fr.empty:
+        return pd.Series(dtype=float)
+    cols = [s for s in mem if s in fr.columns]
+    need = max(1, int(np.ceil(len(mem) * SERIES_QUORUM)))
+    if len(cols) < need:
+        return pd.Series(dtype=float)
+    sub = fr[cols]
+    return sub.sum(axis=1, min_count=1).where(sub.notna().sum(axis=1) >= need).dropna()
+
+
+def _overnight(prev: dict, nxt: dict, mem: list, legs: tuple, unit: str) -> float:
+    """Rs Cr between two shown sessions: NSE's official close OI (the next session's
+    'previous' OI) minus the last live reading, over contracts alive on BOTH (a contract that
+    expired left at settlement — not trading), valued like the live line (lot x the last
+    reading's price). Includes whatever happened on sessions in between that were not shown.
+    FUTURES ONLY: a futures contract's OI − change was identical in every reading (0 of ~150
+    contracts moved, 4-7 Dec 2026); the options' sums are not (see window_cp)."""
+    tot = 0.0
+    for s in mem:
+        a, b = prev["last"].get(s), nxt["open"].get(s)
+        if not a or not b or not a.get(unit):
+            continue
+        for leg, sign in legs:
+            for k, oi in a[leg].items():
+                if k in b[leg]:
+                    tot += sign * (b[leg][k] - oi) * a[unit]
+    return tot
+
+
+def _close_move(prev: dict, nxt: dict, mem: list, weights: dict) -> float | None:
+    """A bucket's futures move from `prev`'s previous close to its OFFICIAL close, %
+    (index-weighted like the live line): per stock, the next session's previous-close price
+    of prev's near-month contract over prev's own. The last live reading instead when that
+    contract is gone (expired) or the ratio is a corporate action (> WIN_PX_JUMP)."""
+    px = (prev.get("ser") or {}).get("px")
+    mv, w = [], []
+    for s in mem:
+        a = prev["last"].get(s) or {}
+        k = a.get("near")
+        p0 = ((prev["open"].get(s) or {}).get("px") or {}).get(k)
+        p1 = ((nxt["open"].get(s) or {}).get("px") or {}).get(k)
+        if p0 and p1 and abs(p1 / p0 - 1) <= WIN_PX_JUMP:
+            m = (p1 / p0 - 1) * 100
+        elif px is not None and s in px.columns and px[s].notna().any():
+            m = float(px[s].dropna().iloc[-1])
+        else:
+            continue
+        mv.append(m)
+        w.append(float(weights.get(s) or 0.0))
+    if not mv:
+        return None
+    w = np.array(w) if sum(w) > 0 else np.ones(len(mv))
+    return float(np.dot(mv, w) / w.sum())
+
+
+def _wsyn(ts, idx: int, d: dt.date, mins: int):
+    """A real time on the idx-th shown session → the joined axis (Index F&O's _syn): sessions
+    side by side, each SESSION_MIN + 3 blocks wide, nights cut out. NaT stays NaT."""
+    from .index_fno import SESSION_MIN, SYN0
+    if ts is None or pd.isna(ts):
+        return pd.NaT
+    ts = pd.Timestamp(ts)
+    if ts.tzinfo is not None:
+        ts = ts.tz_localize(None)
+    open_ = pd.Timestamp(dt.datetime.combine(d, dt.time(9, 15)))
+    return SYN0 + pd.Timedelta(minutes=idx * (SESSION_MIN + 3 * mins)) + (ts - open_)
+
+
+def _win_place(c: pd.DataFrame, idx: int, d: dt.date, mins: int) -> pd.DataFrame:
+    """A session's candles moved onto the joined axis, with the date in the 'when' label."""
+    c = c.copy()
+    t = pd.to_datetime(c["t"])
+    if getattr(t.dt, "tz", None) is not None:
+        t = t.dt.tz_localize(None)
+    c["when"] = (f"{d:%a %d %b} " + t.dt.strftime("%H:%M") + "–"
+                 + (t + pd.Timedelta(minutes=mins)).dt.strftime("%H:%M")
+                 + np.where(c["forming"].astype(bool), " (forming)", ""))
+    c["day"] = d.isoformat()
+    c["t_real"] = t                           # the block's own clock time (tooltips: the index)
+    from .index_fno import SESSION_MIN, SYN0
+    off = SYN0 + pd.Timedelta(minutes=idx * (SESSION_MIN + 3 * mins)) \
+        - pd.Timestamp(dt.datetime.combine(d, dt.time(9, 15)))
+    tp = pd.to_datetime(c["t_prev"])
+    if getattr(tp.dt, "tz", None) is not None:
+        tp = tp.dt.tz_localize(None)
+    c["t"], c["t_prev"] = t + off, tp + off                  # NaT stays NaT
+    return c
+
+
+def _win_link(p: dict, idx: int, d: dt.date, mins: int, y: float, jump: float,
+              what: str) -> dict:
+    """The dashed overnight link from the last candle of the previous shown session to the
+    first of this one (its 09:15 slot)."""
+    miss = int(np.busday_count(p["day"] + dt.timedelta(days=1), d))
+    return dict(t0=p["t"], t=_wsyn(pd.Timestamp(dt.datetime.combine(d, dt.time(9, 15))), idx, d,
+                                   mins),
+                y0=p["c"], y=y, jump=jump, lab=f"EOD {_crk(jump)}",
+                span=f"{p['day']:%a %d %b} last reading → {d:%a %d %b} open",
+                note=((f"{miss} weekday(s) in between not shown (no log, holiday or expiry "
+                       "day) — their trading is in this jump too · " if miss > 0 else "")
+                      + what))
+
+
+def window_fut(books: list, mem: list, weights: dict, mins: int, running=None) -> dict | None:
+    """One bucket's futures candles over several sessions, joined as the Index F&O page joins
+    a contract's (fut_window). books = [(day, day_book)] oldest first; `running` = the last
+    session's forming block. {"oi", "px": candles on the joined axis, "links": the overnight
+    jumps, "head": totals}, None when no session has enough of the bucket read.
+
+    OI counts from the close BEFORE the first shown session: each session's own change since
+    its yesterday (exactly the Today view's candles), lifted by everything before it — the
+    earlier sessions' live change PLUS each night's jump = NSE's official close OI minus the
+    last live reading. Futures do not trade after 15:30: the jump is the live running count
+    being corrected (live near-month OI ended HIGH on most sessions), plus anything the log
+    missed — never 'positions closed overnight'. Price compounds from the official closes."""
+    oi_p, px_p, links = [], [], []
+    prev = None          # the previous SHOWN session: its book, level shift, price base, last
+    eod = 0.0
+    last_r = None
+    wkey = tuple((s, weights.get(s)) for s in mem)
+    for idx, (d, bk) in enumerate(books):
+        run = running if idx == len(books) - 1 else None
+        r = _book_memo(bk, ("fut", mins, wkey, str(run)),
+                       lambda: bucket_fut_blocks(bk["ser"], mem, weights, mins, d, run))
+        if not r or r["oi"].empty:
+            continue
+        if prev is None:
+            shift, P = 0.0, 0.0
+        else:
+            jump = _overnight(prev["book"], bk, mem, (("F", 1),), "v")
+            shift = prev["shift"] + prev["lvl"] + jump
+            cm = _close_move(prev["book"], bk, mem, weights)
+            P = (1 + prev["P"]) * (1 + (cm if cm is not None else prev["px"]) / 100) - 1
+            eod += jump
+            links.append(_win_link(prev, idx, d, mins, shift, jump,
+                                   "NSE's official close OI minus the last live reading — the "
+                                   "live count corrected, not trading"))
+        oi = _book_memo(bk, ("fut_oi@", mins, wkey, str(run), idx),
+                        lambda: _win_place(r["oi"], idx, d, mins)).copy()
+        oi["d_level"] = oi["c"]                   # that session's own change since its yesterday
+        for c in ("o", "h", "l", "c", "gap_from"):
+            oi[c] = oi[c] + shift
+        px = r["px"]
+        if not px.empty:
+            px = _book_memo(bk, ("fut_px@", mins, wkey, str(run), idx),
+                             lambda: _win_place(r["px"], idx, d, mins)).copy()
+            px["d_level"] = px["c"]
+            for c in ("o", "h", "l", "c", "gap_from"):
+                px[c] = ((1 + P) * (1 + px[c] / 100) - 1) * 100
+            px_p.append(px)
+        oi_p.append(oi)
+        prev = dict(book=bk, shift=shift, P=P, lvl=float(r["day"]["oi"]),
+                    px=float(r["day"]["px"]) if pd.notna(r["day"]["px"]) else 0.0,
+                    day=d, t=oi["t"].iloc[-1], c=float(oi["c"].iloc[-1]))
+        last_r = r
+    if not oi_p:
+        return None
+    oi = pd.concat(oi_p, ignore_index=True)
+    oi["lab"] = ""
+    for i in _tag_blocks(oi, oi["d_oi"], oi["kind"].isin(list(BFUT_SHORT)), mins,
+                         n=min(6, BFUT_LABELS + len(oi_p) // 2)):
+        oi.at[i, "lab"] = f"{BFUT_SHORT[oi.at[i, 'kind']]} {_crk(oi.at[i, 'd_oi'])}"
+    px = pd.concat(px_p, ignore_index=True) if px_p else pd.DataFrame()
+    return dict(oi=oi, px=px, links=pd.DataFrame(links),
+                head=dict(oi=float(oi["c"].iloc[-1]), eod=eod,
+                          px=float(px["c"].iloc[-1]) if len(px) else np.nan,
+                          first=dt.date.fromisoformat(oi["day"].iloc[0]),
+                          n=len(oi_p), today=last_r["day"]))
+
+
+def _bucket_quad(bk: dict, mem: list) -> tuple:
+    """(net, quad) for a bucket from a day_book, in option_positioning's shapes."""
+    q = bk.get("quad") or {}
+    quad = pd.DataFrame({c: _bucket_sum(q.get(c), mem) for c in _QCOLS})
+    if quad.empty or quad.isna().all().all():
+        return None, None
+    sign = pd.Series({c: (1.0 if c.split("|")[1] in OPT_BULL[c.split("|")[0]] else -1.0)
+                      for c in _QCOLS})
+    net = quad.mul(sign, axis=1).sum(axis=1, min_count=1)
+    return net, quad
+
+
+def window_cp(books: list, mem: list, mins: int, running=None, rates: dict | None = None,
+              adjusted: bool = False) -> dict | None:
+    """One bucket's calls − puts candles over several sessions, joined like window_fut: each
+    session's own line (since its yesterday; minus that session's usual expiry-cycle drift
+    when adjusted), lifted by the earlier sessions' LIVE end totals — no overnight correction
+    (it cannot be measured for options from this log, see below). Colour and tags as on
+    one session, but 'small' and the tags are judged against the whole window's biggest
+    block. Expiry days are left out (their options settle through the session); so is a
+    session whose drift is unknown when adjusted. {"c", "links", "head", "skipped"}."""
+    parts, links, skipped = [], [], []
+    prev = None
+    eod = 0.0
+    for idx, (d, bk) in enumerate(books):
+        if bk.get("is_expiry"):
+            skipped.append((d, "expiry day"))
+            continue
+        rate = None
+        if adjusted:
+            left = bk.get("left")
+            rate = rates.get(min(int(left), CP_RATE_CAP)) if rates and left else None
+            if rate is None:
+                skipped.append((d, "no expiry-cycle drift for it"))
+                continue
+        run = running if idx == len(books) - 1 else None
+
+        def one(bk=bk, d=d, rate=rate, run=run):
+            s = _bucket_sum(bk.get("cp"), mem)
+            if rate is not None and len(s):
+                s = (s - _bucket_sum(bk.get("cpu"), mem).reindex(s.index) * rate).dropna()
+            if len(s) < 2:
+                return None
+            net, quad = _bucket_quad(bk, mem)
+            c = bucket_cp_blocks(s, net, quad, mins, d, run)
+            return None if c.empty else (c, float(s.iloc[-1]))
+
+        got = _book_memo(bk, ("cp", mins, tuple(mem), rate, str(run)), one)
+        if got is None:
+            continue
+        c, s_last = got
+        if prev is None:
+            shift = 0.0
+        else:
+            # NO OVERNIGHT CORRECTION FOR OPTIONS. The log's option totals cover only the
+            # strikes that have traded so far — their 'previous OI' (OI − change) grew through
+            # every session (all 100 stock-legs on 3-8 Dec 2026; ICICIBANK calls 38,243 at
+            # 09:17 → 48,120 by noon), so NSE's official close count cannot be read from it
+            # and a 'correction' from it was +10,859 Cr of nothing on Nifty Top 10 over 4
+            # nights. Sessions are chained on their live ends; the link only joins them.
+            shift = prev["shift"] + prev["lvl"]
+            lk = _win_link(prev, idx, d, mins, shift, 0.0,
+                           "chained on the last live reading — the official overnight count "
+                           "for options cannot be read from this log")
+            lk["lab"] = ""
+            links.append(lk)
+        c = _book_memo(bk, ("cp@", mins, tuple(mem), rate, str(run), idx),
+                       lambda: _win_place(got[0], idx, d, mins)).copy()
+        c["d_level"] = c["c"]
+        for k in ("o", "h", "l", "c", "gap_from"):
+            c[k] = c[k] + shift
+        parts.append(c)
+        prev = dict(book=bk, shift=shift, lvl=s_last, day=d, t=c["t"].iloc[-1],
+                    c=float(c["c"].iloc[-1]))
+    if not parts:
+        return None
+    c = pd.concat(parts, ignore_index=True)
+    big = np.nanmax(np.abs(c["d_net"])) if c["d_net"].notna().any() else 0.0
+    c["effect"] = np.where(c["d_net"].isna(), CP_EFFECTS[3],
+                           np.where(np.abs(c["d_net"]) < CP_SMALL * big, CP_EFFECTS[2],
+                                    np.where(c["d_net"] > 0, CP_EFFECTS[0], CP_EFFECTS[1])))
+    c["lab"] = ""
+    for i in _tag_blocks(c, c["step"], c["effect"].isin(CP_EFFECTS[:2]) & (c["top"] != ""),
+                         mins, n=min(6, BFUT_LABELS + len(parts) // 2)):
+        c.at[i, "lab"] = c.at[i, "top"]
+    return dict(c=c, links=pd.DataFrame(links), skipped=skipped,
+                head=dict(cp=float(c["c"].iloc[-1]), eod=eod,
+                          first=dt.date.fromisoformat(c["day"].iloc[0]), n=len(parts)))
+
 
 def session_series(oi_tape: list, tape: list, buckets: dict, weights: dict, oi_base: dict,
                    fut_close: dict, cash_prev: dict, day: dt.date) -> dict:
@@ -2281,6 +2949,7 @@ def option_positioning(oi_tape: list, buckets: dict, mode: str = "iv") -> dict:
     keeps its last read; a bucket is drawn once SERIES_QUORUM of its stocks have one."""
     cur: dict = {}
     rows, rows_leg = [], {"CE": [], "PE": []}
+    rows_quad: dict = {lbl: [] for lbl in buckets}  # per bucket: Rs Cr of each side x kind
     for e in oi_tape:
         for s, q in (e.get("q") or {}).items():
             if q and q.get(mode):
@@ -2301,6 +2970,9 @@ def option_positioning(oi_tape: list, buckets: dict, mode: str = "iv") -> dict:
                         per[leg] += q[leg][i][1] if name in OPT_BULL[leg] else -q[leg][i][1]
             row[lbl] = per["CE"] + per["PE"]
             legrow["CE"][lbl], legrow["PE"][lbl] = per["CE"], per["PE"]
+            rows_quad[lbl].append({"t": t, **{f"{leg}|{name}": sum(q[leg][i][1] for q in have)
+                                              for leg in ("CE", "PE")
+                                              for i, name in enumerate(OPT_QUADS)}})
         rows.append(row)
         for leg in ("CE", "PE"):
             rows_leg[leg].append(legrow[leg])
@@ -2318,7 +2990,8 @@ def option_positioning(oi_tape: list, buckets: dict, mode: str = "iv") -> dict:
         return pd.DataFrame(rs).set_index("t").astype(float) if rs else pd.DataFrame()
     # net = calls + puts together; net_leg = each side on its own (the page draws these two)
     return dict(last=last, net=frame(rows), n=len(cur),
-                net_leg={leg: frame(rows_leg[leg]) for leg in ("CE", "PE")})
+                net_leg={leg: frame(rows_leg[leg]) for leg in ("CE", "PE")},
+                quad={lbl: frame(r) for lbl, r in rows_quad.items()})
 
 
 def observed_refresh(tape: list) -> float | None:
@@ -4369,7 +5042,12 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
     g["to"] = g["end"].dt.strftime("%H:%M")
     g["what"] = g["quadrant"].map(_Q_LABEL)
     px = pr[[bk]].reset_index().rename(columns={bk: "price"}).dropna()
-    st.markdown(f"**{bk} — net direction through the session (bullish minus bearish)**")
+    # the chart folds away; the bucket / block pickers above stay out, because they also
+    # drive the ranking, unusual blocks and options ranking below. Stable label (no bucket
+    # name) so picking another bucket or the 15-second refresh does not snap it shut
+    exp = st.expander("Net direction through the session — futures price, running total "
+                      "and change per block")
+    exp.markdown(f"**{bk} — net direction through the session (bullish minus bearish)**")
     x = alt.X("end:T", title=None, axis=alt.Axis(format="%H:%M"))
     top = (alt.Chart(px).mark_line(strokeWidth=2, color="#9aa4b2")
            .encode(x=x, y=alt.Y("price:Q", title="futures move since yesterday, %",
@@ -4404,9 +5082,8 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
                                              format="+,.0f")])
                 .properties(height=170))
         zero0 = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#666").encode(y="y:Q")
-        st.altair_chart(alt.vconcat(top, cum + zero0, step + zero0).resolve_scale(x="shared"),
-                        width="stretch")
-        st.caption(f"Middle: {bk}'s running total of bullish minus bearish futures money since "
+        _stack_panels(exp, [top, cum + zero0, step + zero0], "end")
+        exp.caption(f"Middle: {bk}'s running total of bullish minus bearish futures money since "
                    "this morning's first reading — every stock's positions opened or closed and "
                    "its price move over the same span (price up: long build + short covering = "
                    "bullish; price down: short build + long unwind = bearish). Rising = buyers "
@@ -4419,6 +5096,9 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
                    "the same line is cut into bars. One quirk: a stock whose price crosses back "
                    "over its morning level moves its whole position from one side to the other, "
                    "so a single bar can jump without much new trading — hover a bar to see it.")
+    else:
+        exp.caption("The running total needs a few open-interest readings with futures "
+                    "prices for this bucket.")
     with st.expander(f"{bk} detail — the four kinds of trading behind each block"):
         _quadrant_bars(st, g, top, x, mins, unchanged, bk)
     sh = [r for r in res["sharp"] if r["bucket"] == bk]
@@ -4790,8 +5470,7 @@ def _quadrant_bars(st, g, top, x, mins, unchanged, bk) -> None:
                              alt.Tooltip("sum(stocks):Q", title="stocks")])
             .properties(height=230))
     zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#666").encode(y="y:Q")
-    st.altair_chart(alt.vconcat(top, bars + zero).resolve_scale(x="shared"),
-                    width="stretch")
+    _stack_panels(st, [top, bars + zero], "end")
     st.caption(f"Each {mins}-minute block split into the four kinds of trading: above the line "
                "bullish — dark green long build (fresh buying), light green short covering "
                "(sellers leaving); below bearish — dark red short build (fresh selling), orange "
@@ -4805,16 +5484,872 @@ def _quadrant_bars(st, g, top, x, mins, unchanged, bk) -> None:
 _MOVE_COLOR = {"price up": "#2e9d5b", "price down": "#d64545", "price unchanged": "#8a8f98"}
 
 
+def _block_x_axis(ts, n: int = 14):
+    """Time axis with ticks ON block starts (a 30-min / 1-hr block starts at :15 or :45, never
+    on the hour), thinned to ~n labels — 75 five-minute labels overprint into one smear."""
+    import altair as alt
+    starts = list(ts)
+    every = max(1, -(-len(starts) // n))
+    return alt.Axis(format="%H:%M", labelOverlap=True, labelAngle=0,
+                    values=[alt.DateTime(year=t.year, month=t.month, date=t.day,
+                                         hours=t.hour, minutes=t.minute)
+                            for t in starts[::every]])
+
+
+def _running_block(snap: dict, mins: int):
+    """Start of the block still being filled (live session only), else None."""
+    now = _now()
+    if not (snap.get("live") and snap["day"] == now.date() and now.time() <= dt.time(15, 31)):
+        return None
+    origin = dt.datetime.combine(snap["day"], dt.time(9, 15))
+    step = dt.timedelta(minutes=mins)
+    return origin + ((now.replace(tzinfo=None) - origin) // step) * step
+
+
+def _candle_body(k: pd.DataFrame, mins: int, doji: float) -> pd.DataFrame:
+    """Body ends (a doji still gets a visible body), candle half-width and the block's time
+    span, added to a block_candles frame."""
+    from .index_fno import FUT_CANDLE_W
+    lo, hi = float(np.nanmin(k["l"])), float(np.nanmax(k["h"]))
+    rng = max(hi - lo, abs(hi) * 0.0005, 1e-9)
+    eps = rng * doji / 2
+    lo_b, hi_b = np.fmin(k["o"], k["c"]), np.fmax(k["o"], k["c"])
+    thin = (hi_b - lo_b) < 2 * eps
+    mid = (lo_b + hi_b) / 2
+    k["b_lo"], k["b_hi"] = np.where(thin, mid - eps, lo_b), np.where(thin, mid + eps, hi_b)
+    half = pd.Timedelta(minutes=mins) * FUT_CANDLE_W
+    k["xa"], k["xb"] = k["t"] - half, k["t"] + half
+    if "when" not in k.columns:                   # several sessions: _win_place dated it
+        k["when"] = (k["t"].dt.strftime("%H:%M") + "–"
+                     + (k["t"] + pd.Timedelta(minutes=mins)).dt.strftime("%H:%M")
+                     + np.where(k["forming"].astype(bool), " (forming)", ""))
+    return k
+
+
+def _win_layers(x_axis, ysc, y_ax, links: pd.DataFrame | None, seps: pd.DataFrame | None,
+                fmt: str = "+,.0f") -> list:
+    """Several sessions: a faint line between sessions and, on the open-interest panels, the
+    amber dashed overnight correction with its size."""
+    import altair as alt
+    out = []
+    if seps is not None and len(seps):
+        out.append(alt.Chart(seps).mark_rule(color="#3a3f4b", strokeWidth=1)
+                   .encode(x=alt.X("t:T", title=None, axis=x_axis)))
+    if links is not None and len(links):
+        tip = [alt.Tooltip("span:N", title="overnight"),
+               alt.Tooltip("jump:Q", title="official close − last live reading, ₹ Cr",
+                           format=fmt),
+               alt.Tooltip("note:N", title="what it is")]
+        # amber = a measured correction (futures); grey = sessions only joined (options)
+        out += [alt.Chart(links).mark_rule(strokeWidth=2, strokeDash=[5, 3])
+                .encode(x=alt.X("t0:T", title=None, axis=x_axis), x2="t:T",
+                        y=alt.Y("y0:Q", scale=ysc, axis=y_ax), y2="y:Q", tooltip=tip,
+                        color=alt.condition("datum.lab != ''", alt.value(WIN_EOD_COLOR),
+                                            alt.value("#6b7280"))),
+                alt.Chart(links).transform_calculate(ym="(datum.y0 + datum.y) / 2")
+                .mark_text(fontSize=10, fontWeight="bold", color=WIN_EOD_COLOR, dx=3,
+                           align="left")
+                .encode(x=alt.X("t:T", title=None, axis=x_axis),
+                        y=alt.Y("ym:Q", scale=ysc, axis=y_ax), text="lab:N", tooltip=tip)]
+    return out
+
+
+def _state_panel(c: pd.DataFrame, mins: int, title: str, field: str, domain: list,
+                 colors: list, hollow: bool, tip_extra: list, height: int, ticks: int,
+                 x_axis=None, links: pd.DataFrame | None = None,
+                 seps: pd.DataFrame | None = None, tip_full: list | None = None):
+    """Index-F&O-style candles whose COLOUR is a state, not up / down: futures blocks by
+    build-up / covering / unwinding (FILLED when OI was added, HOLLOW when it was closed, so the
+    two greens and two reds also differ by shape), calls − puts blocks by what they did to the
+    index. Tags on the biggest blocks, a dashed 0 (= yesterday's close), a hole as a dashed
+    link, the forming block faint, crosshair + tooltip on the block nearest the pointer."""
+    import altair as alt
+    from .index_fno import FUT_DOJI, _crosshair
+    k = _candle_body(c.copy(), mins, FUT_DOJI)
+    lo, hi = min(float(k["l"].min()), 0.0), max(float(k["h"].max()), 0.0)
+    if links is not None and len(links):
+        lo, hi = min(lo, float(links["y"].min())), max(hi, float(links["y"].max()))
+    rng = max(hi - lo, 1e-9)
+    ysc = alt.Scale(domain=[lo - rng * 0.16, hi + rng * 0.18], nice=False, zero=False)
+    y_ax = alt.Axis(title=title, format="~s", tickCount=6)
+    x_axis = x_axis or _block_x_axis(k["t"], ticks)
+    xt = alt.X("t:T", title=None, axis=x_axis)
+    xa = alt.X("xa:T", title=None, axis=x_axis)
+    y_b = alt.Y("b_lo:Q", scale=ysc, axis=y_ax)
+    col = alt.Color(f"{field}:N", legend=None, scale=alt.Scale(domain=domain, range=colors))
+    op = alt.condition("datum.forming", alt.value(0.45), alt.value(1.0))
+    tip = ([alt.Tooltip("when:N", title="block"), alt.Tooltip(f"{field}:N", title="state")]
+           + tip_extra
+           + [alt.Tooltip("o:Q", title="open", format="+,.0f"),
+              alt.Tooltip("h:Q", title="high (highest reading)", format="+,.0f"),
+              alt.Tooltip("l:Q", title="low (lowest reading)", format="+,.0f"),
+              alt.Tooltip("c:Q", title="close", format="+,.0f"),
+              alt.Tooltip("n:Q", title="readings in the block", format=",.0f")])
+    if tip_full is not None:                  # the Index F&O futures tooltip (bucket_fut_tip)
+        tip = tip_full
+    B = lambda: alt.Chart(k)                                  # noqa: E731
+    layers = [alt.Chart(pd.DataFrame({"z": [0.0]})).mark_rule(color="#666", strokeDash=[3, 3])
+              .encode(y=alt.Y("z:Q", scale=ysc, axis=y_ax))]
+    layers += _win_layers(x_axis, ysc, y_ax, links, seps)
+    h = k[k["gap_from"].notna()]
+    if len(h):
+        layers.append(alt.Chart(h).mark_rule(strokeWidth=1.5, strokeDash=[4, 4], color="#6b7280")
+                      .encode(x=alt.X("t_prev:T", title=None, axis=x_axis), x2="t:T",
+                              y=alt.Y("gap_from:Q", scale=ysc, axis=y_ax), y2="o:Q"))
+    layers.append(B().mark_rule(strokeWidth=1.5).encode(
+        x=xt, y=alt.Y("l:Q", scale=ysc, axis=y_ax), y2="h:Q", color=col, opacity=op,
+        tooltip=tip))
+    full = B().transform_filter("datum.up") if hollow else B()
+    layers.append(full.mark_bar(strokeWidth=1).encode(
+        x=xa, x2="xb:T", y=y_b, y2="b_hi:Q", color=col, stroke=col, opacity=op, tooltip=tip))
+    if hollow:
+        layers.append(B().transform_filter("!datum.up").mark_bar(fill="#0e1117", strokeWidth=1.6)
+                      .encode(x=xa, x2="xb:T", y=y_b, y2="b_hi:Q", stroke=col, opacity=op,
+                              tooltip=tip))
+    y_c = alt.Y("c:Q", scale=ysc, axis=y_ax)
+    tagged = B().transform_filter("datum.lab != ''")
+    layers += [
+        tagged.mark_circle(size=45, color="#f2f4f7", stroke="#0e1117", strokeWidth=1.2)
+        .encode(x=xt, y=y_c, tooltip=tip),
+        tagged.transform_filter("datum.up").mark_text(dy=-11, fontSize=10, fontWeight="bold",
+                                                      color="#f2f4f7")
+        .encode(x=xt, y=y_c, text="lab:N"),
+        tagged.transform_filter("!datum.up").mark_text(dy=13, fontSize=10, fontWeight="bold",
+                                                       color="#f2f4f7")
+        .encode(x=xt, y=y_c, text="lab:N")]
+    layers += _crosshair(alt.Undefined, x_axis, "c", ysc, y_ax, "+,.0f", data=k, tip=tip,
+                         when="when")
+    return alt.layer(*layers).properties(height=height)
+
+
+def _candle_panel(c: pd.DataFrame, mins: int, title: str, fmt: str, height: int,
+                  zero: str | None, tags: bool = False, ticks: int = 14, x_axis=None,
+                  seps: pd.DataFrame | None = None):
+    """One candle panel in the Index F&O page's look: green = the block closed above its open,
+    red = below, grey = unchanged; faint = the block still forming; a hole in the log as a
+    dashed grey link; crosshair + tooltip on the block nearest the pointer.
+    zero: None, "always" (the bullish/bearish line — its side IS the reading) or "near" (only
+    when the range comes near it, so a day far from yesterday's close is not squashed flat).
+    tags: the session's high / low reading and the last close printed on the panel."""
+    import altair as alt
+    from .index_fno import FUT_CANDLE_W, FUT_DN, FUT_DOJI, FUT_FLAT, FUT_UP, _crosshair
+    k = c.copy()
+    lo, hi = float(k["l"].min()), float(k["h"].max())
+    rng = max(hi - lo, abs(hi) * 0.0005, 1e-9)
+    eps = rng * FUT_DOJI / 2
+    lo_b, hi_b = np.fmin(k["o"], k["c"]), np.fmax(k["o"], k["c"])
+    thin = (hi_b - lo_b) < 2 * eps                            # doji: still a visible body
+    mid = (lo_b + hi_b) / 2
+    k["b_lo"], k["b_hi"] = np.where(thin, mid - eps, lo_b), np.where(thin, mid + eps, hi_b)
+    k["pc"] = np.where(k["c"] > k["o"], FUT_UP, np.where(k["c"] < k["o"], FUT_DN, FUT_FLAT))
+    half = pd.Timedelta(minutes=mins) * FUT_CANDLE_W
+    k["xa"], k["xb"] = k["t"] - half, k["t"] + half
+    if "when" not in k.columns:                   # several sessions: _win_place dated it
+        k["when"] = (k["t"].dt.strftime("%H:%M") + "–"
+                     + (k["t"] + pd.Timedelta(minutes=mins)).dt.strftime("%H:%M")
+                     + np.where(k["forming"].astype(bool), " (forming)", ""))
+    show0 = zero == "always" or (zero == "near" and lo - rng * 0.5 <= 0 <= hi + rng * 0.5)
+    d_lo, d_hi = lo - rng * 0.08, hi + rng * 0.12
+    if show0:
+        d_lo, d_hi = min(d_lo, -rng * 0.04), max(d_hi, rng * 0.04)
+    if tags:                                                  # headroom for the tags
+        d_lo, d_hi = d_lo - rng * 0.06, d_hi + rng * 0.08
+    ysc = alt.Scale(domain=[d_lo, d_hi], nice=False, zero=False)
+    y_ax = alt.Axis(title=title, format=fmt.lstrip("+"), tickCount=6)
+    x_axis = x_axis or _block_x_axis(k["t"], ticks)
+    xt = alt.X("t:T", title=None, axis=x_axis)
+    col = alt.Color("pc:N", scale=None, legend=None)
+    op = alt.condition("datum.forming", alt.value(0.45), alt.value(1.0))
+    tip = [alt.Tooltip("when:N", title="block"),
+           alt.Tooltip("o:Q", title="open", format=fmt),
+           alt.Tooltip("h:Q", title="high (highest reading)", format=fmt),
+           alt.Tooltip("l:Q", title="low (lowest reading)", format=fmt),
+           alt.Tooltip("c:Q", title="close", format=fmt),
+           alt.Tooltip("dir:N", title="candle"),
+           alt.Tooltip("n:Q", title="readings in the block", format=",.0f")]
+    if "d_level" in k.columns:
+        tip.insert(5, alt.Tooltip("d_level:Q", title="that session alone, since its yesterday",
+                                  format=fmt))
+    layers = _win_layers(x_axis, None, None, None, seps)
+    if show0:
+        layers.append(alt.Chart(pd.DataFrame({"z": [0.0]})).mark_rule(
+            color="#888", strokeDash=[] if zero == "always" else [4, 4])
+            .encode(y=alt.Y("z:Q", scale=ysc, axis=y_ax)))
+    h = k[k["gap_from"].notna()]
+    if len(h):
+        layers.append(alt.Chart(h).mark_rule(strokeWidth=1.5, strokeDash=[4, 4],
+                                             color="#6b7280")
+                      .encode(x=alt.X("t_prev:T", title=None, axis=x_axis), x2="t:T",
+                              y=alt.Y("gap_from:Q", scale=ysc, axis=y_ax), y2="o:Q"))
+    layers += [
+        alt.Chart(k).mark_rule(strokeWidth=1.5).encode(
+            x=xt, y=alt.Y("l:Q", scale=ysc, axis=y_ax), y2="h:Q", color=col, opacity=op,
+            tooltip=tip),
+        alt.Chart(k).mark_bar().encode(
+            x=alt.X("xa:T", title=None, axis=x_axis), x2="xb:T",
+            y=alt.Y("b_lo:Q", scale=ysc, axis=y_ax), y2="b_hi:Q", color=col, opacity=op,
+            tooltip=tip)]
+    if tags and len(k):
+        i_hi, i_lo, i_last = k["h"].idxmax(), k["l"].idxmin(), k.index[-1]
+        unit = "%" if "%" in title else ""
+        tg = [dict(t=k.at[i_hi, "t"], y=k.at[i_hi, "h"], tag=f"high {k.at[i_hi, 'h']:{fmt}}{unit}",
+                   dy=-9),
+              dict(t=k.at[i_lo, "t"], y=k.at[i_lo, "l"], tag=f"low {k.at[i_lo, 'l']:{fmt}}{unit}",
+                   dy=12)]
+        if all(abs(list(k.index).index(i_last) - list(k.index).index(i)) > 2
+               for i in (i_hi, i_lo)):                       # else the tags overprint
+            tg.append(dict(t=k.at[i_last, "t"], y=k.at[i_last, "c"],
+                           tag=f"{k.at[i_last, 'c']:{fmt}}{unit}", dy=-9))
+        for r in tg:
+            layers.append(alt.Chart(pd.DataFrame([r])).mark_text(
+                dy=r["dy"], fontSize=10, fontWeight="bold", color="#ffd54f")
+                .encode(x=alt.X("t:T", title=None, axis=x_axis),
+                        y=alt.Y("y:Q", scale=ysc, axis=y_ax), text="tag:N"))
+    layers += _crosshair(alt.Undefined, x_axis, "c", ysc, y_ax, fmt, data=k, tip=tip,
+                         when="when")
+    return alt.layer(*layers).properties(height=height)
+
+
+def _bfut_ser(snap: dict) -> dict:
+    """bucket_fut_series for this snapshot, worked out once per redraw (both charts use it)."""
+    if "_bfut_ser" not in snap:
+        syms = tuple(sorted(snap["stocks"]["symbol"]))
+        snap["_bfut_ser"] = bucket_fut_series(snap["oi_tape"], _archive_oi_base(syms, snap["day"]),
+                                              _archive_fut_close(syms, snap["day"]), snap["day"])
+    return snap["_bfut_ser"]
+
+
+def _screen_book(snap: dict) -> dict:
+    """day_book of the session on screen, from the page's own readings (once per redraw)."""
+    if "_wbook" not in snap:
+        syms = tuple(sorted(snap["stocks"]["symbol"]))
+        snap["_wbook"] = day_book(snap["oi_tape"], _archive_oi_base(syms, snap["day"]),
+                                  _archive_fut_close(syms, snap["day"]), snap["day"],
+                                  ser=_bfut_ser(snap))
+    return snap["_wbook"]
+
+
+def _past_book(code: str, day: dt.date) -> dict | None:
+    """day_book of a finished session from its log, kept until the log changes size. Read
+    with the lot memory off (_replay): an old day must not be lent today's lot, nor stamp one."""
+    import pickle
+    size = _log_size("oi", code, day)
+    hit = _WIN_BOOKS.get((code, day))
+    if hit and hit[0] == size:
+        return hit[1]
+    # ~3 s to build from the log (JSON + two archive reads): a 20-session cycle took a
+    # minute cold, so a finished session's book is also kept on disk (our own file, ~1 MB)
+    f = DATA_DIR / "winbook" / f"{code}_{day:%Y%m%d}.pkl"
+    book = None
+    try:
+        with open(f, "rb") as fh:
+            got = pickle.load(fh)
+        if got.get("size") == size and got.get("v") == WIN_BOOK_VER:
+            book = got["book"]
+    except (OSError, ValueError, EOFError, pickle.UnpicklingError, AttributeError, KeyError,
+            TypeError):
+        book = None
+    if book is None:
+        oi_tape = _load_jsonl(_path("oi", code, day))
+        if not oi_tape:
+            return None
+        syms = tuple(sorted({s for e in oi_tape for s in (e.get("d") or {})}))
+        try:
+            with _replay():
+                book = day_book(oi_tape, _archive_oi_base(syms, day),
+                                _archive_fut_close(syms, day), day)
+        except Exception as exc:                             # noqa: BLE001 - one bad day
+            _log_error("window", f"{code} {day}: {exc!r}")
+            return None
+        # only a finished session whose archive base is there: without it no lot is proven
+        # and the book would be empty for good
+        if day < _now().date() and any(b.get("v") for b in book["last"].values()):
+            try:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
+                with open(tmp, "wb") as fh:
+                    pickle.dump(dict(size=size, v=WIN_BOOK_VER, book=book), fh)
+                os.replace(tmp, f)
+                cut = (_now().date() - dt.timedelta(days=WIN_DISK_DAYS)).strftime("%Y%m%d")
+                for old in f.parent.glob(f"{code}_*.pkl"):
+                    if old.stem.split("_")[-1] < cut:
+                        old.unlink(missing_ok=True)
+            except OSError:
+                pass
+    for k in [k for k in _WIN_BOOKS if k != (code, day)][:-(WIN_BOOK_N - 1) or None]:
+        _WIN_BOOKS.pop(k, None)
+    _WIN_BOOKS[(code, day)] = (size, book)
+    return book
+
+
+def window_books(code: str, day: dt.date, window: str, screen: dict) -> list:
+    """[(session, day_book)] oldest first, ending on the session on screen; logged sessions
+    only (one with no open-interest log is simply missing — the overnight link spans it and
+    says so). 'This cycle' = the sessions on which the screen day's nearest futures expiry
+    was ALREADY the nearest: since the previous monthly expiry (stock F&O is monthly)."""
+    out = [(day, screen)]
+    if window not in WIN_N and window != "This cycle":
+        return out
+    n = WIN_N.get(window, WIN_CYCLE_MAX)
+    past = sorted((d for d in _logged_days(code) if d < day and _log_size("oi", code, d) > 0),
+                  reverse=True)
+    for d in past:
+        if len(out) >= n:
+            break
+        b = _past_book(code, d)
+        if b is None:
+            continue
+        if window == "This cycle" and (screen.get("front") is None
+                                       or b.get("front") != screen["front"]):
+            break
+        out.append((d, b))
+    return list(reversed(out))
+
+
+def _load_window(st, snap: dict, window: str) -> list:
+    """window_books with a spinner: a session not read before takes ~3 s once."""
+    with st.spinner(f"Reading the sessions for '{window}' — a session not opened before takes a few seconds, once…"):
+        return window_books(snap["code"], snap["day"], window, _screen_book(snap))
+
+
+def _win_block_options(n_sessions: int) -> list:
+    """Block sizes that keep a bucket panel at most WIN_MAX_CANDLES candles."""
+    from .index_fno import SESSION_MIN
+    return [m for m in PRESS_BLOCKS if max(1, n_sessions) * SESSION_MIN / m <= WIN_MAX_CANDLES] \
+        or [PRESS_BLOCKS[-1]]
+
+
+def _win_block_pick(st, key: str, window: str, n_sessions: int) -> int:
+    """The Time block for a several-session window: 'auto' = the window's own size (2-3
+    sessions 15 min, 5 sessions 30 min, a cycle 1 hr), or any size that stays readable."""
+    opts = _win_block_options(n_sessions)
+    auto = next((m for m in opts if m >= WIN_AUTO.get(window, 15)), opts[-1])
+    lab = lambda m: "1 hr" if m == 60 else f"{m} min"        # noqa: E731
+    v = st.segmented_control(
+        "Time block", ["auto", *opts], default="auto", key=key,
+        format_func=lambda x: f"auto · {lab(auto)}" if x == "auto" else lab(x),
+        help="auto = the size this window picks by itself (more sessions → coarser). Sizes "
+             f"that would draw over {WIN_MAX_CANDLES} candles per bucket are not offered. "
+             "Blocks count from 09:15 each session.")
+    return auto if v in (None, "auto") else int(v)
+
+
+def _win_pick(st, key: str) -> str:
+    return st.segmented_control(
+        "Window", WIN_CHOICES, default=WIN_CHOICES[0], key=key,
+        help="Today = this session only. 2 / 3 / 5 sessions = the last logged sessions side by "
+             "side, nights cut out, the level carried from one to the next (amber dashed = "
+             "the overnight correction). This cycle = since the previous monthly expiry — "
+             "stock futures and options are monthly.") or WIN_CHOICES[0]
+
+
+def _win_axis(days: list, mins: int, most: int = 5):
+    """The joined axis: a date label at session starts, thinned to `most` (a bucket column is
+    narrow). Vega's datetime() is local time, as the data's naive stamps are."""
+    import altair as alt
+    from .index_fno import SESSION_MIN, SYN0
+    slot = SESSION_MIN + 3 * mins
+    every = max(1, -(-len(days) // most))
+    names = [f"{d:%d %b}" for d in days]
+    vals = [SYN0 + pd.Timedelta(minutes=i * slot) for i in range(0, len(days), every)]
+    expr = (f"{json.dumps(names)}[floor((datum.value - datetime(2000, 0, 3, 9, 15)) / "
+            f"{slot * 60000})] || ''")
+    return alt.Axis(labelExpr=expr, labelAngle=0, labelOverlap=False, grid=False,
+                    values=[alt.DateTime(year=v.year, month=v.month, date=v.day, hours=v.hour,
+                                         minutes=v.minute) for v in vals])
+
+
+def _win_seps(days: list, mins: int) -> pd.DataFrame:
+    """Where each session starts on the joined axis (a faint line between sessions)."""
+    from .index_fno import SESSION_MIN, SYN0
+    slot = SESSION_MIN + 3 * mins
+    return pd.DataFrame({"t": [SYN0 + pd.Timedelta(minutes=i * slot - 1.5 * mins)
+                               for i in range(1, len(days))]})
+
+
+def _block_picker(st, key: str) -> int:
+    return st.segmented_control(
+        "Time block", PRESS_BLOCKS, default=PRESS_BLOCK_DEFAULT,
+        format_func=lambda m: "1 hr" if m == 60 else f"{m} min", key=key,
+        help="One candle per block, cut on the exchange clock from 09:15.") or PRESS_BLOCK_DEFAULT
+
+
+STACK_Y_EXTENT = 52      # px for the y-axis ticks + labels of every stacked panel
+
+
+def _x_values(chart, field: str) -> list:
+    """Every `field` value in a chart's own data frames (layers included)."""
+    out = []
+    data = getattr(chart, "data", None)
+    if isinstance(data, pd.DataFrame) and field in data.columns:
+        out += list(pd.to_datetime(data[field].dropna()))
+    for sub in getattr(chart, "layer", None) or []:
+        out += _x_values(sub, field)
+    return out
+
+
+def _stack_panels(target, panels: list, field: str = "t", pad=None, key: str | None = None):
+    """Panels stacked under one another, each its own chart — NOT alt.vconcat.
+
+    Streamlit 1.57, width='stretch' on a vconcat, sets every panel's PLOT width to the full
+    container width; the y axis and its title then sit outside it, so the chart was ~70 px
+    wider than its column: the next column hid the end of the session (8 Dec: Top 10 / Next 10
+    stopped at 14:15, Rest 30 — the last column — spilled into the margin and looked fine).
+    A single chart is fitted with its axes inside. What vconcat gave for free is rebuilt:
+    one time range for all panels (an invisible pin at the extremes of `field`, ± pad) and a
+    fixed y-axis width, so a block sits at the same x in every panel."""
+    import altair as alt
+    ts = [t for p in panels for t in _x_values(p, field)]
+    pin = None
+    if ts:
+        lo, hi = min(ts), max(ts)
+        if pad is not None:
+            lo, hi = lo - pad, hi + pad
+        pin = (alt.Chart(pd.DataFrame({"x_pin": [lo, hi]})).mark_point(opacity=0)
+               .encode(x=alt.X("x_pin:T", title=None)))
+    for i, p in enumerate(panels):
+        if pin is not None:
+            p = p + pin
+        p = p.configure_axisY(minExtent=STACK_Y_EXTENT, maxExtent=STACK_Y_EXTENT)
+        target.altair_chart(p, width="stretch", **({"key": f"{key}_{i}"} if key else {}))
+
+
+# ── the Index F&O futures tooltip on the bucket candles (user, 15 Dec 2026) ──────────────
+BFUT_LEAN = {"Long build-up": 1.0, "Short covering": 1.0, "Short build-up": -1.0,
+             "Long unwinding": -1.0}
+_IX_PTS: dict = {}        # (code, day) -> (tape log size, (times, index levels, prev close))
+
+
+def _ix_points(code: str, day: dt.date, tape: list | None = None) -> tuple:
+    """(times, index levels, previous close) from this page's own price tape for one session.
+    A finished session's tape is read once per file size; the session on screen passes its
+    in-memory tape."""
+    if tape is None:
+        size = _log_size("tape", code, day)
+        hit = _IX_PTS.get((code, day))
+        if hit and hit[0] == size:
+            return hit[1]
+        tape = _load_jsonl(_path("tape", code, day))
+    else:
+        size = None
+    ts, vs, prev = [], [], None
+    for e in tape:
+        if e.get("last") is None:
+            continue
+        t = pd.Timestamp(e["t"])
+        ts.append(t.tz_localize(None) if t.tzinfo is not None else t)
+        vs.append(float(e["last"]))
+        if prev is None and e.get("prev"):
+            prev = float(e["prev"])
+    out = (ts, vs, prev)
+    if size is not None:
+        if len(_IX_PTS) > WIN_BOOK_N:
+            _IX_PTS.pop(next(iter(_IX_PTS)), None)
+        _IX_PTS[(code, day)] = (size, out)
+    return out
+
+
+def _ix_at_end(t_block, pts: tuple, mins: int) -> float:
+    """The index's last reading INSIDE the block (none in it = NaN, not an older reading)."""
+    import bisect
+    ts, vs, _ = pts
+    if not ts or t_block is None or pd.isna(t_block):
+        return np.nan
+    b = pd.Timestamp(t_block)
+    b = b.tz_localize(None) if b.tzinfo is not None else b
+    i = bisect.bisect_left(ts, b + pd.Timedelta(minutes=mins)) - 1
+    return vs[i] if i >= 0 and ts[i] >= b else np.nan
+
+
+def _ix_pts_move(now, base) -> str:
+    """'+123.4 pts (+0.48%)' / '—' (the Index F&O page's wording)."""
+    if now is None or base is None or pd.isna(now) or pd.isna(base) or not base:
+        return "—"
+    v = float(now) - float(base)
+    return f"{v:+,.1f} pts ({v / float(base):+.2%})".replace("-", "−")
+
+
+def bucket_fut_tip(c: pd.DataFrame, px: pd.DataFrame, mins: int, ix: list, ix_base,
+                   base_lab: str) -> pd.DataFrame:
+    """The Index F&O futures tooltip lines on a bucket's OI candles (₹ Cr, not contracts):
+      t_eff  'Long build-up · price up'
+      t_lvl  '+₹1,556 Cr since Fri 11 Dec close · +₹78 Cr this candle'
+      t_mkt  the index over the SAME span: '+64.5 pts (+0.25%) since … · 25,883.8 at end'
+      t_day  'OI ± today': '🟢 +₹1,556 Cr (+1.2%) · bullish' — the dot is the day's position
+             so far (each block's |OI change| counted bullish LB/SC or bearish SB/LU; ⚪ under
+             a 10% lean), a block of an earlier session named by its day first
+      t_oi   '₹1,28,456 Cr of futures open · +₹1,556 Cr today' (gross OI at block end)
+      t_px   the bucket's futures price: '+0.73% since … · +0.05 in candle' (% points)
+    ix = the index level at each block's end (NaN where no reading), ix_base = the close the
+    OI line counts from. Window frames carry 'day' and 'd_level' (that session alone)."""
+    c = c.copy()
+    n = len(c)
+    kind = c["kind"].astype(str)
+    dp = pd.to_numeric(c["d_px"], errors="coerce")
+    c["t_eff"] = [k if pd.isna(p) else
+                  f"{k} · price {'up' if p > 0 else 'down' if p < 0 else 'flat'}"
+                  for k, p in zip(kind, dp)]
+    lvl = pd.to_numeric(c["c"], errors="coerce")
+    d = pd.to_numeric(c["d_oi"], errors="coerce")
+    c["t_lvl"] = ["—" if pd.isna(a) else
+                  f"{_rs(a)} since {base_lab}" + ("" if pd.isna(b) else f" · {_rs(b)} this candle")
+                  for a, b in zip(lvl, d)]
+    c["t_mkt"] = ["—" if pd.isna(x) else
+                  (f"{_ix_pts_move(x, ix_base)} since {base_lab} · " if ix_base else "")
+                  + f"{x:,.1f} at end" for x in (list(ix) + [np.nan] * n)[:n]]
+    v = pd.to_numeric(c["d_level"] if "d_level" in c else c["c"], errors="coerce")
+    g = pd.to_numeric(c["gross"], errors="coerce") if "gross" in c else pd.Series(np.nan, index=c.index)
+    base = g - v
+    pct = (v / base).where(base > 0)
+    keys = c["day"].astype(str) if "day" in c else pd.Series("", index=c.index)
+    newest = keys.max() if "day" in c else None
+    a = d.abs().fillna(0.0)
+    ln = kind.map(BFUT_LEAN).fillna(0.0)
+    bsum = (ln * a).groupby(keys).cumsum()
+    msum = a.where(ln != 0, 0.0).groupby(keys).cumsum()
+    t_day, t_oi = [], []
+    for i in range(n):
+        x, p, b, m = v.iloc[i], pct.iloc[i], bsum.iloc[i], msum.iloc[i]
+        if pd.isna(x):
+            t_day.append("—")
+        else:
+            s = _rs(x) + ("" if pd.isna(p) else f" ({p:+.1%})".replace("-", "−"))
+            if m > 0:
+                s = ("⚪ " + s + " · mixed" if abs(b) < 0.1 * m else
+                     "🟢 " + s + " · bullish" if b > 0 else "🔴 " + s + " · bearish")
+            dy = keys.iloc[i]
+            if newest is not None and dy != newest and dy not in ("", "nan", "None"):
+                s = f"{pd.Timestamp(dy):%a %d %b} · " + s
+            t_day.append(s)
+        gi = g.iloc[i]
+        when_ = ("that day" if newest is not None and keys.iloc[i] != newest else "today")
+        t_oi.append("—" if pd.isna(gi) else
+                    f"₹{gi:,.0f} Cr of futures open" + ("" if pd.isna(x) else f" · {_rs(x)} {when_}"))
+    c["t_day"], c["t_oi"] = t_day, t_oi
+    pmap = (dict(zip(pd.to_datetime(px["t"]), pd.to_numeric(px["c"], errors="coerce")))
+            if px is not None and not px.empty else {})
+    pc = [pmap.get(pd.Timestamp(t), np.nan) for t in c["t"]]
+    c["t_px"] = [("—" if pd.isna(a_) else f"{a_:+.2f}% since {base_lab}".replace("-", "−"))
+                 + ("" if pd.isna(b_) else f" · {b_:+.2f} in candle".replace("-", "−"))
+                 for a_, b_ in zip(pc, dp)]
+    return c
+
+
+def bucket_fut_tip_fields(ix_name: str) -> list:
+    """The Index F&O futures tooltip, in its order, for the bucket candles."""
+    import altair as alt
+    return [alt.Tooltip("when:N", title="candle"), alt.Tooltip("t_eff:N", title="state"),
+            alt.Tooltip("t_lvl:N", title="OI change"),
+            alt.Tooltip("t_mkt:N", title=f"{ix_name}, same span"),
+            alt.Tooltip("t_day:N", title="OI ± today, up to this candle"),
+            alt.Tooltip("t_oi:N", title="total OI at candle end"),
+            alt.Tooltip("t_px:N", title="bucket futures price (index-weighted)"),
+            alt.Tooltip("inside:N", title="stocks inside (₹ Cr, count)")]
+
+
+def _close_lab(d) -> str:
+    """'Fri 11 Dec close' for the archive base date, else 'yesterday's close'."""
+    try:
+        return f"{pd.Timestamp(d):%a %d %b} close" if d else "yesterday's close"
+    except (ValueError, TypeError):
+        return "yesterday's close"
+
+
+def _bucket_px_panel(px: pd.DataFrame, mins: int, bk: str):
+    return _candle_panel(px, mins, f"{bk} futures, % since yesterday", "+.2f", 230, "near",
+                         tags=True, ticks=8)
+
+
+def _fut_state_view(st, snap: dict, labels: list, buckets: dict, mins: int) -> None:
+    """Every bucket side by side, as the Index F&O page draws each futures contract: OI
+    change candles coloured by build-up / covering / unwinding, the futures price under them."""
+    import altair as alt
+    from .index_fno import FUT_PATH_COLORS
+    ser = _bfut_ser(snap)
+    running = _running_block(snap, mins)
+    res = {bk: bucket_fut_blocks(ser, buckets[bk], snap.get("weights") or {}, mins, snap["day"],
+                                 running) for bk in labels}
+    if not any(res.values()):
+        st.caption("Needs a few futures readings with proven lot sizes from today.")
+        return
+    tip = bucket_fut_tip_fields(snap.get("display") or "index")
+    pts = _ix_points(snap["code"], snap["day"], snap.get("tape") or [])
+    base_lab = _close_lab(snap.get("oi_base_date"))
+    cols = st.columns(len(labels))
+    for col, bk in zip(cols, labels):
+        r = res[bk]
+        if r:
+            r = dict(r, oi=bucket_fut_tip(r["oi"], r["px"], mins,
+                                          [_ix_at_end(t, pts, mins) for t in r["oi"]["t"]],
+                                          pts[2], base_lab))
+        if not r:
+            col.caption(f"**{bk}** — not enough of its stocks read yet.")
+            continue
+        d = r["day"]
+        pct = f" ({d['oi'] / d['gross'] * 100:+.1f}%)" if d["gross"] else ""
+        col.markdown(f"**{bk} futures** · live OI {_rs(d['oi'])} since yesterday{pct} · "
+                     f"price {d['px']:+.2f}% · live reads **{d['kind'].lower()}** · "
+                     + (":orange[build or covering not known until the evening file]"
+                        if snap.get("live") else
+                        ":orange[live readings — NSE's evening file can differ]")
+                     + (f" · {d['stocks']} of {d['of']} stocks read" if d["stocks"] < d["of"]
+                        else ""))
+        oi = _state_panel(r["oi"], mins, f"{bk} futures OI change, ₹ Cr", "kind",
+                          list(FUT_PATH_COLORS), list(FUT_PATH_COLORS.values()), True, [],
+                          260, 8, tip_full=tip)
+        panels = [oi] + ([_bucket_px_panel(r["px"], mins, bk)] if not r["px"].empty else [])
+        _stack_panels(col, panels, pad=pd.Timedelta(minutes=mins / 2),
+                      key=f"im_fut_state_{snap['code']}_{bk}_{mins}")
+    span = "1 hr" if mins == 60 else f"{mins} min"
+    st.caption(
+        f"**Candles: one per {span} block per bucket**, on the exchange clock from 09:15. Top: "
+        "the bucket's futures open interest change since yesterday's close in rupees (every "
+        "stock's contracts × lot × futures price, all months — a roll nets out); the first "
+        "candle opens at 0, so the opening rush is in it. **Colour = what the block did**, from "
+        "its OI change and the bucket's (index-weighted) futures price move: 🟩 **long build-up** "
+        "(OI up, price up) · light-green hollow **short covering** (OI down, price up) · 🟥 "
+        "**short build-up** (OI up, price down) · light-red hollow **long unwinding** (OI "
+        "down, price down). Filled = positions added, hollow = positions closed. Grey = quiet "
+        f"(OI moved under {BFUT_OI_FLOOR * mins / 15:.3%} of the bucket's futures OI in the "
+        "block — the quietest ~15-20% of blocks, measured on 88 sessions) or unclear (price "
+        f"moved under {BFUT_PX_FLOOR:.2f} points of %). Tags = the biggest blocks (LB/SC/SB/LU "
+        "and ₹ Cr). **The colour is the bucket's NET** — hover a candle: 'stocks inside' "
+        "shows each kind's rupees and how many stocks did it, so 3 names building shorts "
+        "inside a 'short covering' block are not hidden. Bottom: the bucket's futures price, "
+        "same blocks, with the session's high / low reading and the last close; yesterday's "
+        "close dashed when near. Wicks = highest / lowest READING (about one a minute or two), "
+        "faint = the block still forming, dashed link = a gap in the log. **Live stock-futures "
+        "OI is provisional**: NSE's evening file agreed with the live day change in SIGN on "
+        "only 42-74% of stock-days, and the live near month runs HIGH — so expect more filled "
+        "(build-up) candles live than the evening file will bear out. Describes the session; "
+        "not tested as a forecast. Switch to **Line** for all buckets on one chart.")
+
+
+WIN_NIGHT_FUT = (
+    "**Amber dashed = the overnight jump**: NSE's official close futures OI (the next "
+    "session's 'previous' count) minus the last live reading, on contracts alive on both "
+    "sessions. Futures do not trade after 15:30, so it is the live running count being "
+    "corrected — the typical Nifty stock's live futures OI ended 1.2-2% HIGH on each of the "
+    "3 nights checked (3-8 Dec 2026), so the jump is usually DOWN — plus anything the log missed or a session not shown; a "
+    "contract expiring at settlement is NOT in it.")
+WIN_NIGHT_CP = (
+    "**Grey dashed = sessions only joined**: each session starts from the previous one's last "
+    "LIVE reading. NSE's official overnight count for options cannot be read from this log "
+    "(its option totals cover only the strikes traded so far), so the live counts are simply "
+    "added up — for futures the same shortcut overstated OI by 1.2-2% a night, so read the "
+    "running total over many sessions as approximate; each session's own candles are exact "
+    "to the live feed.")
+
+
+def _win_caption(books: list, mins: int, what: str, night: str) -> str:
+    days = [d for d, _ in books]
+    span = "1 hr" if mins == 60 else f"{mins} min"
+    return (f"**{len(days)} sessions joined** ({days[0]:%d %b} – {days[-1]:%d %b}), {span} "
+            "blocks, nights cut out, a faint line between sessions. **Every session uses "
+            f"{days[-1]:%d %b}'s buckets and weights**, so the same stocks are followed "
+            "throughout (a stock moving between Top 10 and Next 10 would otherwise jump "
+            f"buckets overnight). {what} {night} Hover a candle for that session's own figure. "
+            "Describes the sessions; not tested as a forecast.")
+
+
+def _fut_window_view(st, snap: dict, labels: list, buckets: dict, books: list,
+                     mins: int) -> None:
+    """The futures state candles over several sessions, one column per bucket."""
+    import altair as alt
+    from .index_fno import FUT_PATH_COLORS
+    if len(books) < 2:
+        st.caption("Only this session has an open-interest log in this window — the chart "
+                   "would show nothing more than Today.")
+        return
+    running = _running_block(snap, mins)
+    weights = snap.get("weights") or {}
+    days = [d for d, _ in books]
+    x_axis, seps = _win_axis(days, mins), _win_seps(days, mins)
+    tip = bucket_fut_tip_fields(snap.get("display") or "index")
+    pts = {d: (_ix_points(snap["code"], d, snap.get("tape") or []) if d == snap["day"]
+               else _ix_points(snap["code"], d)) for d in days}
+    cols = st.columns(len(labels))
+    for col, bk in zip(cols, labels):
+        r = window_fut(books, buckets[bk], weights, mins, running)
+        if not r:
+            col.caption(f"**{bk}** — not enough of its stocks read in these sessions.")
+            continue
+        h = r["head"]
+        o = r["oi"]
+        ix = [(_ix_at_end(t, pts.get(dt.date.fromisoformat(d)), mins)
+               if pts.get(dt.date.fromisoformat(d)) else np.nan)
+              for t, d in zip(o["t_real"] if "t_real" in o else [None] * len(o), o["day"])]
+        r = dict(r, oi=bucket_fut_tip(o, r["px"], mins, ix, (pts.get(h["first"]) or [None] * 3)[2],
+                                      f"the close before {h['first']:%a %d %b}"))
+        col.markdown(f"**{bk} futures** · {h['n']} sessions · OI {_rs(h['oi'])} since the "
+                     f"close before {h['first']:%d %b} · of it overnight corrections "
+                     f"{_rs(h['eod'])}" + (f" · price {h['px']:+.2f}%" if pd.notna(h["px"])
+                                            else ""))
+        oi = _state_panel(r["oi"], mins, f"{bk} futures OI change, ₹ Cr", "kind",
+                          list(FUT_PATH_COLORS), list(FUT_PATH_COLORS.values()), True, [],
+                          260, 8, x_axis=x_axis, links=r["links"], seps=seps, tip_full=tip)
+        panels = [oi]
+        if not r["px"].empty:
+            panels.append(_candle_panel(r["px"], mins, f"{bk} futures, % since {h['first']:%d %b}"
+                                        "'s yesterday", "+.2f", 230, "near", tags=True,
+                                        x_axis=x_axis, seps=seps))
+        _stack_panels(col, panels, pad=pd.Timedelta(minutes=mins / 2),
+                      key=f"im_fut_win_{snap['code']}_{bk}_{mins}_{len(books)}")
+    st.caption(_win_caption(
+        books, mins,
+        "Top: futures open interest change counted from the close BEFORE the first session — "
+        "each session's own candles (exactly the Today view's, same colours, same floors) "
+        "lifted by everything before it. Bottom: the bucket's futures price, compounded from "
+        "NSE's official closes (the last live reading where a contract expired or a corporate "
+        "action moved the price) — so the overnight gap shows as a jump between sessions. "
+        "Tags = the window's biggest blocks. **Live stock-futures OI is provisional** — expect "
+        "more filled (build-up) candles in the live session than the evening file bears out.",
+        WIN_NIGHT_FUT))
+
+
+def _cp_window_view(st, snap: dict, labels: list, buckets: dict, books: list, mins: int,
+                    adjusted: bool, rates: dict | None) -> None:
+    """Calls − puts candles over several sessions, one column per bucket."""
+    import altair as alt
+    if len(books) < 2:
+        st.caption("Only this session has an open-interest log in this window — the chart "
+                   "would show nothing more than Today.")
+        return
+    running = _running_block(snap, mins)
+    weights = snap.get("weights") or {}
+    days = [d for d, _ in books]
+    x_axis, seps = _win_axis(days, mins), _win_seps(days, mins)
+    tip = [alt.Tooltip("d_net:Q", title="buyer/writer read: bullish − bearish change, ₹ Cr",
+                       format="+,.0f"),
+           alt.Tooltip("drivers:N", title="grew most in the block"),
+           alt.Tooltip("step:Q", title="calls − puts in the block, ₹ Cr", format="+,.0f"),
+           alt.Tooltip("d_level:Q", title="that session alone, since its yesterday, ₹ Cr",
+                       format="+,.0f")]
+    cols = st.columns(len(labels))
+    skipped: dict = {}
+    for col, bk in zip(cols, labels):
+        r = window_cp(books, buckets[bk], mins, running, rates, adjusted)
+        if not r:
+            col.caption(f"**{bk}** — not enough readings in these sessions.")
+            continue
+        for d, why in r["skipped"]:
+            skipped[d] = why
+        h = r["head"]
+        col.markdown(f"**{bk} calls − puts** · {h['n']} sessions · {_rs(h['cp'])} since the "
+                     f"close before {h['first']:%d %b}, live sessions added up"
+                     + (" (minus each session's usual expiry-cycle drift)" if adjusted
+                        else " (as traded)"))
+        panels = [_state_panel(r["c"], mins, f"{bk} calls − puts, ₹ Cr", "effect",
+                               list(CP_EFFECTS), ["#22b864", "#e04848", "#8a93a3", "#4a505a"],
+                               False, tip, 260, 8, x_axis=x_axis, links=r["links"], seps=seps)]
+        f = window_fut(books, buckets[bk], weights, mins, running)
+        if f and not f["px"].empty:
+            panels.append(_candle_panel(f["px"], mins, f"{bk} futures, % since "
+                                        f"{f['head']['first']:%d %b}'s yesterday", "+.2f", 230,
+                                        "near", tags=True, x_axis=x_axis, seps=seps))
+        _stack_panels(col, panels, pad=pd.Timedelta(minutes=mins / 2),
+                      key=f"im_cp_win_{snap['code']}_{bk}_{mins}_{len(books)}_{int(adjusted)}")
+    st.caption(_win_caption(
+        books, mins,
+        "Top: calls − puts counted from the close BEFORE the first session — each session's own "
+        "candles lifted by everything before it"
+        + (", each session minus ITS OWN usual expiry-cycle drift (by its sessions to expiry)"
+           if adjusted else "")
+        + ". Colours as on one session, but 'small' and the tags are judged against the "
+        "whole window's biggest block."
+        + (" Left out: " + ", ".join(f"{d:%d %b} ({why})" for d, why in sorted(skipped.items()))
+           + "." if skipped else ""), WIN_NIGHT_CP))
+
+
+def _cp_candles_view(st, snap: dict, labels: list, buckets: dict, cp: pd.DataFrame,
+                     mins: int, adjusted: bool) -> None:
+    """Calls − puts per bucket as the Index F&O strike charts draw it: candles coloured by what
+    each block did to the index, tags naming who drove the biggest moves; price underneath."""
+    import altair as alt
+    running = _running_block(snap, mins)
+    try:
+        op = option_positioning(snap["oi_tape"], buckets, "iv")
+    except Exception:                                        # noqa: BLE001 - no read = grey
+        op = dict(net=pd.DataFrame(), quad={})
+    ser = _bfut_ser(snap)
+    tip = [alt.Tooltip("d_net:Q", title="buyer/writer read: bullish − bearish change, ₹ Cr",
+                       format="+,.0f"),
+           alt.Tooltip("drivers:N", title="grew most in the block"),
+           alt.Tooltip("step:Q", title="calls − puts in the block, ₹ Cr", format="+,.0f")]
+    cols = st.columns(len(labels))
+    drew = False
+    for col, bk in zip(cols, labels):
+        s = cp[bk].dropna() if bk in cp.columns else pd.Series(dtype=float)
+        if len(s) < 2:
+            col.caption(f"**{bk}** — not enough readings yet.")
+            continue
+        net = op["net"][bk] if bk in op.get("net", pd.DataFrame()).columns else None
+        c = bucket_cp_blocks(s, net, op.get("quad", {}).get(bk), mins, snap["day"], running)
+        if c.empty:
+            col.caption(f"**{bk}** — not enough readings yet.")
+            continue
+        drew = True
+        col.markdown(f"**{bk} calls − puts** · {_rs(s.iloc[-1])} since yesterday"
+                     + (" (minus the usual expiry-cycle drift)" if adjusted else " (as traded)"))
+        panels = [_state_panel(c, mins, f"{bk} calls − puts, ₹ Cr", "effect", list(CP_EFFECTS),
+                               ["#22b864", "#e04848", "#8a93a3", "#4a505a"], False, tip, 260, 8)]
+        r = bucket_fut_blocks(ser, buckets[bk], snap.get("weights") or {}, mins, snap["day"],
+                              running)
+        if r and not r["px"].empty:
+            panels.append(_bucket_px_panel(r["px"], mins, bk))
+        _stack_panels(col, panels, pad=pd.Timedelta(minutes=mins / 2),
+                      key=f"im_cp_candles_{snap['code']}_{bk}_{mins}_{int(adjusted)}")
+    if not drew:
+        return
+    span = "1 hr" if mins == 60 else f"{mins} min"
+    st.caption(
+        f"**Candles: one per {span} block per bucket.** Each candle runs from where calls − "
+        "puts stood at the end of the previous block to where it stood at the end of this one "
+        "(the first from 0 = yesterday's close): rising = more call exposure added than put. "
+        "**Colour is NOT up / down** — as on the Index F&O strike charts it is what the block "
+        "did to the index, both sides counted, from the buyer/writer read below (the trade-"
+        "gated implied-volatility judge): 🟢 more money helping it up (call buyers in, call "
+        "writers out, put writers in, put buyers out), 🔴 more pushing it down; grey = a small "
+        f"move (under {CP_SMALL:.0%} of the bucket's biggest block); dark = no buyer/writer read "
+        "for that block. So a red candle rising = call writing; a green candle falling = put "
+        "writing. Tags name what GREW most in the biggest blocks, in ₹ Cr: C/P = calls/puts, "
+        "B+ buyers in · W+ writers in · W− writers out · B− buyers out (PW+ 120 = put writers "
+        "added ₹120 Cr). That read judges each contract by its LAST TRADE against the live "
+        "future, so it is an estimate — measured on two years of closes it agreed with the "
+        "stock's own direction on only about a third of stock-days. Bottom: the bucket's "
+        "futures price. Faint = forming, dashed link = a gap in the log. Describes the "
+        "session; not tested as a forecast.")
+
+
 def _pressure_chart(st, snap: dict, labels: list, buckets: dict) -> None:
     """All buckets: futures price on top, bullish - bearish rupees underneath (block-free)."""
     import altair as alt
     syms = tuple(sorted(snap["stocks"]["symbol"]))
     st.markdown("**Futures pressure through the session — bullish minus bearish, by bucket**")
-    since = st.segmented_control("Counted from", ["close", "open"], default="close",
+    r1, r2 = st.columns([3, 1])
+    since = r1.segmented_control("Counted from", ["close", "open"], default="close",
                                  format_func=lambda v: ("since yesterday's close" if v == "close"
                                                         else "since this morning's first reading"),
                                  key=f"im_press_since_{snap['code']}",
                                  label_visibility="collapsed") or "close"
+    style = r2.segmented_control(
+        "Chart", PRESS_STYLES, default=PRESS_STYLES[0], key=f"im_press_style_{snap['code']}",
+        label_visibility="collapsed",
+        help="Candles = as the Index F&O page draws a futures contract, one column per "
+             "bucket: OI change candles coloured long build-up / short covering / short "
+             "build-up / long unwinding, the futures price under them. Line = all three "
+             "buckets' bullish − bearish money, reading by reading.") or PRESS_STYLES[0]
+    candles = style == "Candles"
+    window, books = WIN_CHOICES[0], None
+    if candles:
+        w1, w2 = st.columns([3, 2])
+        window = _win_pick(w1, f"im_press_win_{snap['code']}")
+        if window == WIN_CHOICES[0]:
+            mins = _block_picker(w2, f"im_press_block_{snap['code']}")
+        else:
+            books = _load_window(st, snap, window)
+            mins = _win_block_pick(w2, f"im_press_wblk_{snap['code']}_{window}", window,
+                                   len(books))
     base, fc = _archive_oi_base(syms, snap["day"]), _archive_fut_close(syms, snap["day"])
     lv = pressure_level(snap["oi_tape"], buckets, base, fc, snap["day"], since=since,
                         band=PRESSURE_BAND)
@@ -4831,6 +6366,22 @@ def _pressure_chart(st, snap: dict, labels: list, buckets: dict) -> None:
                       f"(archive holds {snap['oi_base_date']:%d %b})."
                       if snap.get("oi_base_date") and not net.empty else "."))
         return
+    if candles:
+        if books is not None:
+            _fut_window_view(st, snap, labels, buckets, books, mins)
+        else:
+            _fut_state_view(st, snap, labels, buckets, mins)
+        st.markdown("**Where each bucket's pressure stands now** — "
+                    + ("since yesterday's close" if since == "close" else
+                       "since this morning's first reading"))
+    else:
+        _pressure_lines(st, net, price, labels)
+    _pressure_table(st, parts, net, labels, since)
+
+
+def _pressure_lines(st, net: pd.DataFrame, price: pd.DataFrame, labels: list) -> None:
+    """Line view: every bucket, reading by reading."""
+    import altair as alt
     long_p = _with_segments(net[labels].reset_index().melt("t", var_name="bucket",
                                                            value_name="cr").dropna(),
                             "t", "bucket")
@@ -4857,7 +6408,12 @@ def _pressure_chart(st, snap: dict, labels: list, buckets: dict) -> None:
                             alt.Tooltip("cr:Q", title="bullish − bearish ₹ Cr",
                                         format="+,.0f")])
            .properties(height=220))
-    st.altair_chart(alt.vconcat(top, bot + zero).resolve_scale(x="shared"), width="stretch")
+    _stack_panels(st, [top, bot + zero])
+
+
+def _pressure_table(st, parts: pd.DataFrame, net: pd.DataFrame, labels: list,
+                    since: str) -> None:
+    """Where each bucket's pressure stands now, by kind of trading, and how it is built."""
     last = parts.groupby("bucket").tail(1).set_index("bucket").reindex(labels)
     st.dataframe(_blank(pd.DataFrame({
         "Bucket": labels,
@@ -4911,17 +6467,47 @@ def _call_put_chart(st, snap: dict, labels: list, buckets: dict, price: pd.DataF
     rates = cp_cycle_rate(syms, snap["day"]) if left else None
     rate = rates.get(min(int(left), CP_RATE_CAP)) if rates else None
     usual = call_put_usual(snap["oi_tape"], buckets, base, snap["day"], rate)
-    mode = st.segmented_control(
+    m1, m2 = st.columns([3, 1])
+    mode = m1.segmented_control(
         "Calls minus puts", ["adjusted", "raw"], default="adjusted",
         format_func=lambda v: ("minus the usual expiry-cycle drift" if v == "adjusted"
                                else "as traded"),
         key=f"im_cp_mode_{snap['code']}", label_visibility="collapsed") or "adjusted"
+    style = m2.segmented_control(
+        "Chart", PRESS_STYLES, default=PRESS_STYLES[0], key=f"im_cp_style_{snap['code']}",
+        label_visibility="collapsed",
+        help="Candles = as the Index F&O strike charts, one column per bucket: calls − puts "
+             "candles coloured by what each block did to the index, tags naming who drove "
+             "it, the futures price under them. Line = all buckets on one chart.") \
+        or PRESS_STYLES[0]
+    cp_mins, window, books = None, WIN_CHOICES[0], None
+    if style == "Candles":
+        w1, w2 = st.columns([3, 2])
+        window = _win_pick(w1, f"im_cp_win_{snap['code']}")
+        if window == WIN_CHOICES[0]:
+            cp_mins = _block_picker(w2, f"im_cp_block_{snap['code']}")
+        else:
+            books = _load_window(st, snap, window)
+            cp_mins = _win_block_pick(w2, f"im_cp_wblk_{snap['code']}_{window}", window,
+                                      len(books))
     if mode == "adjusted" and not usual.empty:
         cp = cp.subtract(usual.reindex(cp.index)[cp.columns])
     elif mode == "adjusted":
         st.caption("The usual expiry-cycle drift is unavailable right now (needs the "
                    "archive and the sessions left to expiry) — showing the line as traded.")
         mode = "raw"
+    if books is not None:
+        _cp_window_view(st, snap, labels, buckets, books, cp_mins, mode == "adjusted", rates)
+    elif cp_mins:
+        _cp_candles_view(st, snap, labels, buckets, cp, cp_mins, mode == "adjusted")
+    else:
+        _cp_lines(st, cp, price, labels, mode)
+    _cp_notes(st, mode, left, rate)
+
+
+def _cp_lines(st, cp: pd.DataFrame, price: pd.DataFrame, labels: list, mode: str) -> None:
+    """Line view: every bucket's calls − puts under the buckets' futures price."""
+    import altair as alt
     long_cp = (cp[labels].reset_index().melt("t", var_name="bucket", value_name="cr")
                .dropna())
     long_px = (price[labels].reset_index().rename(columns={"end": "t"})
@@ -4945,8 +6531,12 @@ def _call_put_chart(st, snap: dict, labels: list, buckets: dict, price: pd.DataF
                    tooltip=[alt.Tooltip("t:T", title="time", format="%H:%M"), "bucket:N",
                             alt.Tooltip("cr:Q", title="calls − puts ₹ Cr", format="+,.0f")])
            .properties(height=230))
-    st.altair_chart(alt.vconcat(top, bot + zero).resolve_scale(x="shared"), width="stretch")
-    st.caption("Bottom line = call contracts opened today minus put contracts opened today, "
+    _stack_panels(st, [top, bot + zero])
+
+
+def _cp_notes(st, mode: str, left, rate) -> None:
+    """How calls − puts is built, the cycle adjustment, and how to read it against price."""
+    st.caption("Calls − puts = call contracts opened today minus put contracts opened today, "
                "valued at the share price (₹ crore of exposure, not premium), every strike "
                "and expiry, counted from yesterday's close. Line going UP = the call side is "
                "getting heavier; going DOWN = the put side is getting heavier. "
@@ -4968,7 +6558,7 @@ def _call_put_chart(st, snap: dict, labels: list, buckets: dict, price: pd.DataF
                   "faster early in the month, and calls are closed faster into expiry, so "
                   "this line leans up early in a cycle and down near its end on most days."))
     st.markdown("\n".join([
-        "| Bottom line | Price (top) | Usual reading |",
+        "| Calls − puts | Futures price | Usual reading |",
         "|---|---|---|",
         "| ⬆ call side heavier | ⬇ falling | calls being written into the fall — sellers "
         "building a ceiling (bearish pressure) |",
@@ -5050,9 +6640,8 @@ def _options_flow_chart(st, snap: dict, res: dict, bk: str, mins: int,
                                  alt.Tooltip("sum(stocks):Q", title="stocks")])
                 .properties(height=170)) + zero
 
-    st.altair_chart(alt.vconcat(top, leg_chart("Calls", "CALLS ₹ Cr (+ opened / − closed)"),
-                                leg_chart("Puts", "PUTS ₹ Cr (+ opened / − closed)"))
-                    .resolve_scale(x="shared"), width="stretch")
+    _stack_panels(st, [top, leg_chart("Calls", "CALLS ₹ Cr (+ opened / − closed)"),
+                       leg_chart("Puts", "PUTS ₹ Cr (+ opened / − closed)")], "end")
     st.caption("Bars = option contracts opened (above zero) or closed (below) in each block, "
                "every strike and expiry, valued at the share price (exposure, not premium "
                "paid). Colour = what the stock's price did in that SAME block: green up, red "
@@ -5473,32 +7062,37 @@ def _draw(st, code: str, snap: dict | None = None) -> None:
         er = effort_result(snap["tape"], buckets, snap["weights"],
                            _archive_norms(tuple(sorted(snap["stocks"]["symbol"])),
                                           before=snap["day"] if replay else None))
-        st.markdown("**Money vs move — traded value against price, by bucket**")
-        if er:
-            st.dataframe(_blank(pd.DataFrame([{
-                "Window": f"{r['window']} (from {r['since']})", "Bucket": r["bucket"],
-                "Price %": r["price"], "Traded ₹ Cr": r["value_cr"],
-                "Value vs normal": r["ratio"], "Value share %": r["value_share"],
-                "What it looks like": _EFFORT.get(r["word"], "—")} for r in er]),
-                ["Price %", "Traded ₹ Cr", "Value vs normal", "Value share %"]),
-                hide_index=True, width="stretch", column_config=_cfg(cc, TIP_EFFORT))
-            top = next((r for r in er if r["window"] == "last 30 min"), None)
-            if top and top["ratio"] and top["ratio"] >= EFFORT_HEAVY:
-                st.info(f"**{top['bucket']} traded {top['ratio']:.1f}× its normal in the last "
-                        "30 minutes.** Measured over 393 sessions: after that, Nifty's next "
-                        "hour moved about 20 basis points on average against about 15 "
-                        "normally — bigger swings, in EITHER direction. It did not tell "
-                        "which way.")
-            st.caption("Tested before this table was built, on 393 sessions (Oct 2024 – Jun "
-                       "2026): heavy buying, heavy selling and quiet moves in the Top 10 "
-                       "were followed by the same next-hour Nifty move as each other — "
-                       "about 50% up either way. Heavy selling was followed by a slight "
-                       "bounce, not more selling. What heavy value DID foretell is a bigger "
-                       "move (about 20 vs 15 basis points in the next hour). Read this table "
-                       "as who is trading and how hard, not as where the index goes next.")
-        else:
-            st.caption("Traded value has been logged with each price row since 15 Oct 2026; "
-                       "this fills in once this session's log has a few rows.")
+        # the one alert this table raises stays OUTSIDE the collapsed box, so folding the
+        # table away can never hide it
+        top = next((r for r in er if r["window"] == "last 30 min"), None) if er else None
+        if top and top["ratio"] and top["ratio"] >= EFFORT_HEAVY:
+            st.info(f"**{top['bucket']} traded {top['ratio']:.1f}× its normal in the last "
+                    "30 minutes.** Measured over 393 sessions: after that, Nifty's next "
+                    "hour moved about 20 basis points on average against about 15 "
+                    "normally — bigger swings, in EITHER direction. It did not tell "
+                    "which way.")
+        # stable label: Streamlit keys an expander on it, so a changing label would snap it
+        # shut on every 15-second refresh
+        with st.expander("Money vs move — traded value against price, by bucket"):
+            if er:
+                st.dataframe(_blank(pd.DataFrame([{
+                    "Window": f"{r['window']} (from {r['since']})", "Bucket": r["bucket"],
+                    "Price %": r["price"], "Traded ₹ Cr": r["value_cr"],
+                    "Value vs normal": r["ratio"], "Value share %": r["value_share"],
+                    "What it looks like": _EFFORT.get(r["word"], "—")} for r in er]),
+                    ["Price %", "Traded ₹ Cr", "Value vs normal", "Value share %"]),
+                    hide_index=True, width="stretch", column_config=_cfg(cc, TIP_EFFORT))
+                st.caption("Tested before this table was built, on 393 sessions (Oct 2024 – "
+                           "Jun 2026): heavy buying, heavy selling and quiet moves in the Top "
+                           "10 were followed by the same next-hour Nifty move as each other — "
+                           "about 50% up either way. Heavy selling was followed by a slight "
+                           "bounce, not more selling. What heavy value DID foretell is a "
+                           "bigger move (about 20 vs 15 basis points in the next hour). Read "
+                           "this table as who is trading and how hard, not as where the index "
+                           "goes next.")
+            else:
+                st.caption("Traded value has been logged with each price row since 15 Oct "
+                           "2026; this fills in once this session's log has a few rows.")
         st.markdown("**Index points contributed by each bucket (cumulative, today)**")
         _alt_lines(st, fr[labels], "index points", zero=True, fmt="+.1f")
         with st.expander("Carry spread and breadth through the session"):
@@ -5882,7 +7476,11 @@ def capture(until: dt.time = dt.time(15, 45)) -> None:
     # 09:28 kept logging without it all day). Exiting releases the lock: the dashboard
     # (restarted on the new code) takes over at once, or the next 10-minute run of the task.
     _watched = [Path(__file__), Path(__file__).with_name("index_fno.py"),
-                Path(__file__).with_name("index_scorecard.py")]
+                Path(__file__).with_name("index_scorecard.py"),
+                # the Index F&O chain's Fyers feed (10 Dec 2026) and what it imports
+                Path(__file__).with_name("fyers_chain.py"), Path(__file__).with_name("live.py"),
+                Path(__file__).with_name("config.py"), Path(__file__).with_name("nse_tape.py"),
+                Path(__file__).with_name("nse_fallback.py")]
 
     def _mtimes():
         return tuple(p.stat().st_mtime if p.exists() else None for p in _watched)
