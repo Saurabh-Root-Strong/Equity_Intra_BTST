@@ -28,7 +28,9 @@ def test_a_zero_range_is_still_dropped_in_a_live_session():
     src = _scan_src()
     i = src.index("h is None or l is None or h == l")
     blk = src[i:i + 200]
-    assert "if not allow_offhours:" in blk and "continue" in blk
+    # dropped unless test mode OR the whole feed reads flat (first minute; see
+    # test_first_minute_zero_range_is_the_feed_not_a_halt) -- a halt is still dropped
+    assert "if not (allow_offhours or _feed_flat):" in blk and "continue" in blk
 
 
 def test_offhours_keeps_the_row_and_uses_the_quote_as_the_range():
@@ -65,3 +67,18 @@ def test_offhours_is_only_ever_true_with_the_market_shut():
     live scan. Tying it to test_mode alone would keep relaxing the guard all day."""
     src = io.open("eqbtst/dashboard.py", encoding="utf-8").read()
     assert "test_mode and not live.market_open()" in src
+
+
+def test_first_minute_zero_range_is_the_feed_not_a_halt():
+    """15 Dec 2026 09:16: NSE's bulk quote had high == low for 256 of 257 names; the halt rule
+    dropped them all and the board stayed pinned to a 1-name scan. A universe-wide zero range
+    keeps every row; a handful of zero-range names mid-session are still halts."""
+    def q(n_zero, n):
+        return {f"S{i}": ({"high_price": 10.0, "low_price": 10.0} if i < n_zero
+                          else {"high_price": 11.0, "low_price": 9.0}) for i in range(n)}
+    assert live._zero_range_feed(q(256, 257)) == (256, True)
+    assert live._zero_range_feed(q(3, 257)) == (3, False)
+    assert live._zero_range_feed({}) == (0, False)
+    assert live._zero_range_feed({"A": {"high_price": None, "low_price": 5}})[1] is True
+    src = inspect.getsource(live.universe_mtf_scan)
+    assert "if not (allow_offhours or _feed_flat):" in src

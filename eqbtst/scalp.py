@@ -1062,8 +1062,7 @@ def render_page(st, key_prefix: str = "scalp") -> None:
                   nonce=st.session_state[f"{key_prefix}_nonce"])
     if not sc.get("ok"):
         st.error(f"🔑 Scalp scan unavailable — `{sc.get('status')}`. The 1-minute feed needs a "
-                 f"live Fyers token; the BTST (overnight) tab runs off the archive and does "
-                 f"not.")
+                 f"live Fyers token — re-authenticate (run_dashboard.bat).")
         return
     board = sc["board"]
     if board is None or board.empty:

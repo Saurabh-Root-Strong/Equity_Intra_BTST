@@ -169,9 +169,11 @@ def test_every_table_that_shows_the_fno_block_can_actually_render_it():
     # annotated upstream on `enr` — so only the column_config count moves. Before that table
     # existed, every no-side row was computed, enriched, counted in the funnel and then
     # dropped at render, which hid most of the S/R filter's output.
-    assert (lists, annot, cfgs) == (9, 6, 11), (
+    # 9/6/11 -> 8/5/10 (2026-12-15): the BTST (overnight) page was removed at the user's
+    # request, and with it its BUY table -- exactly one of each, removed on purpose.
+    assert (lists, annot, cfgs) == (8, 5, 10), (
         f"F&O column wiring moved: {lists} fno.COLS references / {annot} annotate calls / "
-        f"{cfgs} configs (expected 9 / 6 / 11). If you ADDED a table, wire all three and "
+        f"{cfgs} configs (expected 8 / 5 / 10). If you ADDED a table, wire all three and "
         f"update this count. If a number DROPPED, a table just lost the block silently."
     )
 

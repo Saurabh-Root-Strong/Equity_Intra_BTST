@@ -37,6 +37,8 @@ multi-day move than of a 30-minute one.
 """
 from __future__ import annotations
 
+import numpy as np
+
 # LTF = trigger/entry frame, HTF = confirmation frame. hold = intended horizon.
 PRESETS: dict[str, dict] = {
     "intraday": {
@@ -122,6 +124,7 @@ G, R, A, B, N = "#22c55e", "#f87171", "#fbbf24", "#40c4ff", "#94a3b8"
 # Setup-quality rank (best chartist context -> worst). Sorting the board by this puts the
 # textbook setups on top and the traps at the bottom. It ranks CONTEXT, not expected return.
 TAG_RANK = {
+    "BREAK & RETEST": 0,               # HTF broke its box >=2.5%, price back at the broken level
     "WITH-TREND CONTINUATION": 0,      # HTF trend + a REAL retracement coil = the textbook setup
     "RANGE-TOP BREAK": 1,              # resolution watch, at the only location it can be real
     "RANGE-FLOOR BREAK": 1,
@@ -138,7 +141,7 @@ TAG_RANK = {
 TAG_ICON = {
     "WITH-TREND CONTINUATION": "🎯", "RANGE-TOP BREAK": "🚀", "RANGE-FLOOR BREAK": "🔻",
     "PULLBACK vs HTF": "↩️", "EXTENDED (aligned)": "⚠️", "DRIFT-IN-RANGE": "〰️",
-    "COIL AT THE EXTREME": "🧱",
+    "COIL AT THE EXTREME": "🧱", "BREAK & RETEST": "🔁",
     "NESTED SQUEEZE": "🌀", "FALSE-BREAK TRAP": "🪤", "RANGE-BOUND (no setup)": "😴",
     "HTF warming": "⏳", "LTF warming": "⏳", "n/a": "—",
 }
@@ -300,7 +303,7 @@ def synthesize(htf: dict, ltf: dict, spot: float) -> dict:
 # Wait for it to RESOLVE: a pullback into the box re-tags it WITH-TREND CONTINUATION, a
 # break of the higher-frame edge re-tags it as a break. Either way it re-enters a side tab.
 DIRECTIONAL_TAGS = {"WITH-TREND CONTINUATION", "RANGE-TOP BREAK", "RANGE-FLOOR BREAK",
-                    "PULLBACK vs HTF", "EXTENDED (aligned)"}
+                    "PULLBACK vs HTF", "EXTENDED (aligned)", "BREAK & RETEST"}
 AVOID_TAGS = {"FALSE-BREAK TRAP"}
 WAIT_TAGS = {"NESTED SQUEEZE", "DRIFT-IN-RANGE", "RANGE-BOUND (no setup)",
              "COIL AT THE EXTREME"}
@@ -393,6 +396,138 @@ def edge_note(direction: str, spot, hi, lo) -> str:
         return (f"🧱 1W low {lo:,.2f} ({(1 - spot / lo) * 100:+.1f}% past) — weekly floor in "
                 f"view; shorts bounce there on Positional, not measured on Swing")
     return ""
+
+
+# ── BREAK & RETEST: A SIDE NEEDS THE HIGHER FRAME TO HAVE ACTUALLY BROKEN ITS BOX ─────
+# User, 15 Dec 2026 (IIFL on SHORT, Swing 4h x 1D): "the higher frame must BREAK OUT by at
+# least 2.5% — down for a short, up for a long — and then the lower frame pulls back to the
+# broken level; only then take it". IIFL was served SHORT as EXTENDED (both frames falling)
+# while sitting 2.4% above the 1W floor at 512.7 with no floor broken at all — a short taken
+# INTO support. The trend labels never asked whether anything was broken.
+# The rule, on CLOSED higher-frame bars only (a break is not one until its bar closes):
+#   break   = an HTF close >= BRK_CLEAR_PCT beyond the prior BRK_LOOKBACK-bar ceiling (floor),
+#             within the last BRK_RECENT HTF bars, the most recent such bar
+#   alive   = no closed HTF bar since has closed back inside by > BRK_FAIL_PCT
+#   retest  = price now within -BRK_FAIL_PCT .. +BRK_CLEAR_PCT of the broken level
+# Measured (scratchpad bnr_study, excess vs the same-date universe, first-episode in brackets):
+#   SWING 4h x 1D, 5d (15m download 2024-08..2026-11, 209 names):
+#     LONG  break-and-retest >=2.5%   n=1,451 (401 ep)  +40.4 t3.9 [+53.8]  3/3 yrs, halves +25/+27
+#           the board's own LONG rows              n=6,267          +14.0       [-7.4]
+#           same break, price RUNNING >2.5% past it                +2.7        (chasing pays nothing)
+#     SHORT break-and-retest >=2.5%                                -15.8  — no short works on Swing;
+#           the board's own SHORT rows                             -12.1    the rule removes shorts
+#                                                                           taken INTO support
+#   POSITIONAL 1D x 1W, 20d (daily archive 2018-26):
+#     SHORT break-and-retest >=2.5%   n=7,729 (1,832 ep) +26.1 t3.1 [+31.9]  7/9 yrs
+#           the board's own SHORT rows                   -30.4             3/9 yrs  <- reversed
+#           breakdown RUNNING >2.5% past the floor       -30.7  (it bounces — the old edge gate)
+#     LONG — COUNTED PER ENTRY, NOT PER DAY. Counting every day a name sits on the tab
+#     (all-rows) said the board's longs won (+77 vs +31): a months-long trend is re-counted
+#     every day it stays EXTENDED. Counted once per NEW appearance (absent >10 days before),
+#     which is what a trader acting on the tab actually takes, it reverses:
+#           the board's own LONG rows            6,808 ep  +12.0  NW t-0.4  5/9 yrs  <- null
+#             ...those with NO 1W break alive    5,822 ep   -0.6            5/9
+#           break-and-retest >=2.5%              2,669 ep  +76.2 (5d +28.5) 7/9, halves +73/+78
+#           break >=4% + retest                  1,717 ep +125.1 NW t2.4   7/9
+#           breakout RUNNING >2.5% past it       2,784 ep  +28.7            (chasing, weaker)
+#       -> Positional LONG is ruled too (user, 15 Dec: "for long tab as well").
+#   FAST PAIRS, per entry (15m download 2024-07..2026-11, production htf_breaks/break_retest):
+#     INTRADAY 15m x 1h, rest of day:  board LONG +1.9 · rule +3.4 (t1.7) · board SHORT -2.0 ·
+#       rule SHORT +3.4. Equal-or-better both ways and NOTHING beats the 22bps cost either way
+#       -> ruled, so the list follows the chart logic at no measured price.
+#     BTST 1h x 4h, overnight:  board LONG +5.0 (t2.8, 3/3) · rule +2.5 (t-0.2) · a 4h break
+#       still RUNNING +10.5 (t3.0). Overnight pays strength that is still going, not the
+#       pullback. Excess per entry: board LONG +5.6 (t2.6) · rule UP +3.3 (t0.0) · board
+#       SHORT +2.7 (t0.2) · rule DOWN -0.9 (t0.4) — all a few bps, all below cost.
+#     -> RULED ANYWAY (user, 15 Dec, JUBLFOOD): the board served JUBLFOOD LONG as RANGE-TOP
+#       BREAK at 429 while the 4h ceiling 434 (1 Dec high) was still UNBROKEN — a long INTO
+#       resistance. The user trades the chart logic; the measured cost of following it
+#       overnight is ~2 bps on longs, inside the noise. The board's BTST edge lives in the
+#       delivery/footprint lane, not in these structure tags.
+BRK_CLEAR_PCT = 2.5
+BRK_RECENT = 10
+BRK_FAIL_PCT = 1.0
+BRK_LOOKBACK = 20
+BRK_RULE = {"1D": {"UP", "DOWN"},       # Swing: the side IS the break-and-retest read
+            "1W": {"UP", "DOWN"},       # Positional: both (per-entry measurement, above)
+            "4h": {"UP", "DOWN"},       # BTST: both (user's rule; ~neutral overnight, above)
+            "1h": {"UP", "DOWN"}}       # Intraday: both (neutral-to-better, above)
+BRK_TAG = "BREAK & RETEST"
+
+
+def htf_breaks(high, low, close) -> dict:
+    """Most recent up / down break on CLOSED higher-frame bars, plus the current box.
+    Pass closed bars only — a forming bar is not a break yet."""
+    h = np.asarray(high, float); l = np.asarray(low, float); c = np.asarray(close, float)
+    n = len(c)
+    out = {"n": n}
+    if n < BRK_LOOKBACK + 1:
+        return out
+    out["ceil"] = float(np.nanmax(h[-BRK_LOOKBACK:])); out["floor"] = float(np.nanmin(l[-BRK_LOOKBACK:]))
+    for side in ("up", "dn"):
+        best = None
+        for j in range(max(BRK_LOOKBACK, n - BRK_RECENT), n):
+            if side == "up":
+                lvl = float(np.nanmax(h[j - BRK_LOOKBACK:j])); clr = (c[j] / lvl - 1) * 100
+            else:
+                lvl = float(np.nanmin(l[j - BRK_LOOKBACK:j])); clr = (1 - c[j] / lvl) * 100
+            if clr >= BRK_CLEAR_PCT:
+                best = (j, lvl, clr)
+        if best is None:
+            continue
+        j, lvl, clr = best
+        after = c[j + 1:]
+        failed = bool(len(after)) and bool(
+            (after < lvl * (1 - BRK_FAIL_PCT / 100)).any() if side == "up"
+            else (after > lvl * (1 + BRK_FAIL_PCT / 100)).any())
+        out[side] = {"lvl": lvl, "clr": round(float(clr), 2), "age": int(n - j), "failed": failed}
+    return out
+
+
+def break_retest(brk, spot, tf: str = "") -> tuple[str | None, str]:
+    """(direction the break-and-retest rule allows — "UP"/"DOWN"/None, plain reason)."""
+    try:
+        spot = float(spot)
+    except (TypeError, ValueError):
+        return None, ""
+    if not isinstance(brk, dict) or not spot or brk.get("n", 0) < BRK_LOOKBACK + 1:
+        return None, ""
+    live_ = []
+    notes = []
+    for side, d in (("up", "UP"), ("dn", "DOWN")):
+        b = brk.get(side)
+        if not b:
+            continue
+        lvl = b["lvl"]
+        dist = (spot / lvl - 1) * 100 if side == "up" else (1 - spot / lvl) * 100
+        word = "ceiling" if side == "up" else "floor"
+        if b["failed"]:
+            notes.append(f"{tf} broke the {word} {lvl:,.2f} by {b['clr']:.1f}% but closed back "
+                         f"inside — failed break")
+        elif dist < -BRK_FAIL_PCT:
+            notes.append(f"{tf} {word} {lvl:,.2f} broken {b['clr']:.1f}%, price now back inside "
+                         f"({dist:+.1f}%) — not a retest")
+        elif dist > BRK_CLEAR_PCT:
+            notes.append(f"{tf} broke the {word} {lvl:,.2f} by {b['clr']:.1f}% · now "
+                         f"{dist:+.1f}% past it — running; wait for a pullback to within "
+                         f"{BRK_CLEAR_PCT:g}%")
+        else:
+            live_.append((b["age"], d, f"🔁 {tf} broke the {word} {lvl:,.2f} by {b['clr']:.1f}% "
+                                       f"({b['age']} bar{'s' if b['age'] != 1 else ''} ago) · "
+                                       f"retest: price {dist:+.1f}% from it"))
+    if live_:
+        live_.sort()
+        if len(live_) == 2 and live_[0][0] == live_[1][0]:
+            return None, "both sides broke on the same bar — no read"
+        return live_[0][1], live_[0][2]
+    if notes:
+        return None, notes[0]
+    ce, fl = brk.get("ceil"), brk.get("floor")
+    if ce and fl:
+        return None, (f"no {tf} break ≥{BRK_CLEAR_PCT:g}% — box {fl:,.2f}–{ce:,.2f} "
+                      f"(price {(spot / fl - 1) * 100:+.1f}% above the floor, "
+                      f"{(spot / ce - 1) * 100:+.1f}% vs the ceiling)")
+    return None, ""
 
 
 def side_of(tag: str, direction: str) -> str:
@@ -538,13 +673,13 @@ SHORT_VALIDATED = {"RANGE-FLOOR BREAK"}
 # was never a trade -- it is a warning.
 SHORT_EVIDENCE = {
     "intraday":  {"WITH-TREND CONTINUATION": -8.7, "COIL AT THE EXTREME": -9.1,
-                  "RANGE-FLOOR BREAK": -41.3},
+                  "RANGE-FLOOR BREAK": -41.3, "BREAK & RETEST": +3.4},
     "overnight": {"RANGE-FLOOR BREAK": +13.4, "WITH-TREND CONTINUATION": -1.3,
-                  "COIL AT THE EXTREME": -1.9},
+                  "COIL AT THE EXTREME": -1.9, "BREAK & RETEST": -0.9},
     "5d":        {"RANGE-FLOOR BREAK": +14.0, "WITH-TREND CONTINUATION": +5.8,
-                  "COIL AT THE EXTREME": -37.2},
+                  "COIL AT THE EXTREME": -37.2, "BREAK & RETEST": -15.8},
     "20d":       {"RANGE-FLOOR BREAK": +89.6, "WITH-TREND CONTINUATION": -23.1,
-                  "COIL AT THE EXTREME": -70.8},
+                  "COIL AT THE EXTREME": -70.8, "BREAK & RETEST": +26.1},
 }
 
 
@@ -590,20 +725,20 @@ SHORT_EVIDENCE = {
 # "the session gives the gap back" reading stands for every geometry.
 LONG_EVIDENCE = {
     "intraday":  {"WITH-TREND CONTINUATION": +10.5, "COIL AT THE EXTREME": -3.8,
-                  "RANGE-TOP BREAK": -12.4},
+                  "RANGE-TOP BREAK": -12.4, "BREAK & RETEST": +3.4},
     "overnight": {"RANGE-TOP BREAK": +25.5, "COIL AT THE EXTREME": +5.2,
-                  "WITH-TREND CONTINUATION": +3.1},
+                  "WITH-TREND CONTINUATION": +3.1, "BREAK & RETEST": +3.3},
     "5d":        {"WITH-TREND CONTINUATION": +41.0, "COIL AT THE EXTREME": +7.4,
-                  "RANGE-TOP BREAK": -7.3},
+                  "RANGE-TOP BREAK": -7.3, "BREAK & RETEST": +40.4},
     "20d":       {"WITH-TREND CONTINUATION": +93.2, "COIL AT THE EXTREME": +57.9,
-                  "RANGE-TOP BREAK": +24.4},
+                  "RANGE-TOP BREAK": +24.4, "BREAK & RETEST": +76.2},
 }
 # ABSOLUTE long P&L for the intraday hold, so nothing here can be read as a green light:
 # baseline -10.2bps, so +10.5 excess is +0.3 absolute. Flat, not an edge.
 _INTRADAY_BASE = -10.2
 _LONG_HOLD = {"intraday": "intraday", "btst": "overnight", "swing": "5d", "positional": "20d"}
 _LONG_YRS = {"RANGE-TOP BREAK": "9 of 9", "WITH-TREND CONTINUATION": "5 of 9",
-             "COIL AT THE EXTREME": "3 of 9"}
+             "COIL AT THE EXTREME": "3 of 9", "BREAK & RETEST": "3 of 3 Swing / 7 of 9 Positional"}
 
 
 def long_rank(tag: str, preset: str = "btst") -> int:

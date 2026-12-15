@@ -978,6 +978,12 @@ def test_short_side_is_ranked_by_measurement_not_by_textbook():
     #
     # On the session AFTER the signal, NO structural short tag beats shorting at random:
     for t, v in _m.SHORT_EVIDENCE["intraday"].items():
+        if t == _m.BRK_TAG:
+            # measured on the 15m x 1h pair itself (rest of the session), not the daily
+            # next-session study: +3.4 vs a random short, -21.7 absolute -- under the cost
+            # floor, and the row must say so rather than read as a trade
+            assert v < 22 and "not an edge" in _m.short_verdict(t, "intraday")
+            continue
         assert v < 0, f"{t} must not read as a tradeable intraday short"
         _v = _m.short_verdict(t, "intraday")
         assert "Worse than shorting" in _v or "BOUNCES" in _v

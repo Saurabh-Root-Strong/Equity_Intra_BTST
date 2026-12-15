@@ -2317,6 +2317,8 @@ def mtf_structure(sym: str) -> dict:
     # construction. The flag reaches only the COIL test (see indicators.struct_full).
     _live_bar = market_open()
 
+    from . import mtf as _mtf_brk
+
     def _set(tf, frame, forming=False, sr_lb=None):
         sf = (indicators.struct_full(frame, forming=forming and _live_bar)
               if (frame is not None and len(frame) >= 5) else {"struct": "n/a", "n": 0})
@@ -2326,6 +2328,11 @@ def mtf_structure(sym: str) -> dict:
         out[f"h{tf}"] = float(sf.get("hi", float("nan")) or float("nan"))
         out[f"l{tf}"] = float(sf.get("lo", float("nan")) or float("nan"))
         out[f"n{tf}"] = int(sf.get("n", 0))
+        # BREAK & RETEST read (mtf.htf_breaks) on CLOSED bars only: a bar still printing has
+        # not broken anything yet, so the forming bar is dropped while the session runs.
+        if frame is not None and len(frame) >= 5:
+            _cf = frame.iloc[:-1] if (forming and _live_bar) else frame
+            out[f"brk{tf}"] = _mtf_brk.htf_breaks(_cf["high"], _cf["low"], _cf["close"])
         # TOUCH-COUNTED S/R on this frame — computed here because this is the one place the
         # candles exist. Carrying the result means switching horizon later costs no fetch.
         # sr_lb overrides the S/R lookback for THIS frame: the DAILY level window is longer than
@@ -2488,6 +2495,17 @@ _SCAN_WORKERS = 6                  # concurrent /history fetches — the scan is
                                    # yields 'n/a' for that name, non-fatal; a re-scan fills it).
 
 
+_ZERO_RANGE_FEED_SHARE = 0.20     # >= this share zero-range at once = the feed, not halts
+
+
+def _zero_range_feed(q: dict) -> tuple[int, bool]:
+    """(names with high == low, is that the FEED rather than a few halts?) for one batch quote."""
+    n = sum(1 for v in q.values()
+            if v.get("high_price") is None or v.get("low_price") is None
+            or v.get("high_price") == v.get("low_price"))
+    return n, bool(q) and n >= _ZERO_RANGE_FEED_SHARE * len(q)
+
+
 def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
     """STRUCTURE-FIRST scan: the WHOLE liquid universe with its 6-timeframe structure —
     NO day-move / close-strength pre-screen. This is the source list the HTF/LTF structure
@@ -2530,6 +2548,14 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
         risk_on = regime.is_risk_on_live(_nf.get("lp"), max_stale_days=config.REGIME_MAX_STALE_DAYS)
 
     # ── PHASE 1: cheap pass over the ONE batch quote — no per-name network here ──
+    # A FEED-WIDE ZERO RANGE IS NOT A HALT. The rule below drops a name whose day high equals
+    # its low mid-session (a halted or frozen stock). In the first minute after the open NSE's
+    # bulk quote still carries high == low for nearly every name: measured 15 Dec 2026, the
+    # 09:16 scan kept ONE of 257 and the board stayed pinned to that 1-name scan until a manual
+    # re-scan — every tab empty, S/R toggle or not. When a large share of the universe reads
+    # zero-range at once it is the FEED, so every row is kept; only a few at a time are halts.
+    _n_zero, _feed_flat = _zero_range_feed(q)
+    _dropped_zero = 0
     cand = []
     for fys, v in q.items():
         sym = fys.replace("NSE:", "").replace("-EQ", "")
@@ -2547,7 +2573,8 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
         # quote itself as the range; nothing below this reads h/l except the turnover estimate,
         # which is correctly ~0 when nothing has traded.
         if h is None or l is None or h == l:
-            if not allow_offhours:
+            if not (allow_offhours or _feed_flat):
+                _dropped_zero += 1
                 continue
             h = l = c
         h, l = max(float(h), float(c)), min(float(l), float(c))   # broker range can lag the LTP
@@ -2620,6 +2647,8 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
             # edge-zone reference box (excludes today / this week) — see mtf_structure
             **{f"ebox_{p}{t}": _mtf.get(f"e{p}{t}", float("nan"))
                for t in ("1D", "1W") for p in ("h", "l")},
+            # higher-frame break-and-retest read per frame (mtf.break_retest)
+            **{f"brk_{t}": _mtf.get(f"brk{t}") for t in _TFS},
             "sr_wall1M": _mtf.get("wall1M"), "sr_atr1M": _mtf.get("atr1M"),
             "sr_wallx1M": _mtf.get("wallx1M"), "sr_blind1M": _mtf.get("blind1M"),
             # carried for enrich_mtf (needs the authoritative live prev_close + EOD baselines):
@@ -2637,7 +2666,10 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
            # names that never even reached PHASE 1 because their /quotes chunk failed. These
            # are invisible everywhere else -- no row is built, so n_scanned already excludes
            # them and the board would look complete at a smaller size.
-           "n_quote_gap": int(_QUOTE_GAP[0])}
+           "n_quote_gap": int(_QUOTE_GAP[0]),
+           # names dropped as halted (zero day range) — a few are real halts; the guard above
+           # keeps them all when it is the feed (first minute after the open)
+           "n_zero_range": int(_dropped_zero), "feed_flat": _feed_flat}
     if date is None:
         _UNISCAN_CACHE.clear()                  # never hold two buckets of full-universe boards
         _UNISCAN_CACHE[key] = out
@@ -3066,6 +3098,33 @@ def add_setup(board: pd.DataFrame, ltf: str, htf: str,
             # rule (mtf.WAIT_TAGS) mixed the two. Swing / BTST coils measured null: stay out.
             if (_gate and why is None and s["tag"] == "COIL AT THE EXTREME" and _dir == "UP"):
                 sd = "LONG"
+        # BREAK & RETEST DECIDES THE SIDE where it was measured to (mtf.BRK_RULE): Swing both
+        # ways, Positional shorts. A row in a ruled direction keeps a side ONLY if the higher
+        # frame closed >=2.5% through its box and price is back at the broken level; every
+        # other row in that direction goes to No side with the reason (IIFL, 15 Dec: SHORT as
+        # EXTENDED while 2.4% above the 1W floor, nothing broken). Boards built without the
+        # read (older callers, tests) keep the tag-based side.
+        _ruled = _mtf_mod.BRK_RULE.get(htf, set())
+        _bk = r.get(f"brk_{htf}")
+        if _ruled and isinstance(_bk, dict):
+            _rd, _rtxt = _mtf_mod.break_retest(_bk, r.get("ltp"), htf)
+            if _rd in _ruled:
+                tags[-1] = _mtf_mod.BRK_TAG
+                reads[-1] = (f"{_rtxt}. The higher frame broke its box and price has come back "
+                             f"to the broken level — the entry a chartist waits for. Dead if a "
+                             f"{htf} bar closes back inside by more than {_mtf_mod.BRK_FAIL_PCT:g}%.")
+                dirs[-1] = _dir = _rd
+                sides.append("LONG" if _rd == "UP" else "SHORT")
+                edges.append(_rtxt)
+                ranks.append(_mtf_mod.TAG_RANK.get(_mtf_mod.BRK_TAG, 0))
+                locs.append(round(s["loc"], 2) if s.get("loc") is not None else np.nan)
+                continue
+            if _dir in _ruled and sd != "—":
+                sides.append("—")
+                edges.append(f"🔁 {_rtxt}" if _rtxt else "no higher-frame break")
+                ranks.append(_mtf_mod.TAG_RANK.get(s["tag"], 9))
+                locs.append(round(s["loc"], 2) if s.get("loc") is not None else np.nan)
+                continue
         if _gate and sd != "—" and why:
             sides.append("—")             # Positional: ON THE EDGE -> No side, reason carried
             edges.append(why)
@@ -3267,6 +3326,14 @@ def add_setup(board: pd.DataFrame, ltf: str, htf: str,
                 # match is the whole fix. Grows with tolerance if left unguarded: 9% of matches at
                 # 0.50%, 22% at 2.00%.
                 same_side = [z for z in hi_side if ((z[0] <= px) if look_dn else (z[0] >= px))]
+                # ...AND THE CONFIRMING LEVEL MUST HAVE DONE THE SAME JOB ON ITS OWN FRAME. The
+                # trigger-frame rejection rule below left the confirm frame unchecked: verified
+                # 15 Dec on BTST 1h x 4h, INDHOTEL served "SUP" whose 4h pivots there were ALL
+                # swing highs (a 4h ceiling), JUBLFOOD / PAYTM "RES" whose 4h pivots were all
+                # lows. A floor needs >= 1 swing LOW on the confirm frame too, a ceiling >= 1
+                # HIGH; the nearest such level is the match, not merely the nearest price.
+                if _has_kind:
+                    same_side = [z for z in same_side if (z[2] if look_dn else z[3]) >= 1]
                 if not same_side:
                     continue
                 m = min(same_side, key=lambda z: abs(z[0] - x))
@@ -3275,6 +3342,18 @@ def add_setup(board: pd.DataFrame, ltf: str, htf: str,
                 # BOTH FRAMES MUST AGREE ON WHAT THE LEVEL IS, NOT ONLY ON ITS PRICE. A 1h swing
                 # low and a 4h swing high at the same rupee are not confirmation of each other --
                 # one is a floor price bounced off, the other a ceiling it was rejected from.
+                # A LEVEL MUST HAVE DONE ITS JOB AT LEAST ONCE ON THE TRADE FRAME. A ceiling is a
+                # price that turned price DOWN — so it needs >= 1 swing HIGH in its trigger-frame
+                # cluster (a floor needs >= 1 swing LOW). Without it, "RES" was an old FLOOR
+                # price had just slipped under: verified 14 Dec on Swing at 2% / Either, ONGC
+                # (2 lows, 0 highs, 4h closes above it 57 of 60 bars), CHAMBLFERT (closed above
+                # it all 180 days), PNB, CGPOWER, KAYNES, SAIL — a breakdown in progress with no
+                # rejection yet, served on the "SHORT · at RESISTANCE" tab. A flipped level that
+                # HAS rejected a retest (BPCL: three lows, then a high on 8 Dec that fell 1.3
+                # ATR) still qualifies — that is the textbook polarity flip. Definitional, not an
+                # edge claim; boards without the kind list (no pivot split) are unaffected.
+                if _has_kind and ((nh < 1) if role == "RES" else (nl < 1)):
+                    continue
                 k_ltf = indicators.level_kind(nl, nh, role) if _has_kind else "MIXED"
                 k_htf = indicators.level_kind(m[2], m[3], role) if _has_kind else "MIXED"
                 kind = k_ltf if k_ltf == k_htf else "MIXED"
@@ -3285,18 +3364,18 @@ def add_setup(board: pd.DataFrame, ltf: str, htf: str,
                     # across frames is the same 'one swing seen twice' inflation that touches
                     # are MAXed to avoid -- and it would print 5 turns on a level with 3,
                     # contradicting the x3 sitting beside it.
-                    best = (gap, x, max(t, m[1]), kind, nl, nh, role)
+                    best = (gap, x, max(t, m[1]), kind, nl, nh, role, m[0])
         if best is None:
             conf.append(""); conf_gap.append(np.inf)
             conf_px.append(np.nan); conf_side.append(""); conf_kd.append("")
         else:
-            gap, x, t, kind, n_lo, n_hi, role = best
+            gap, x, t, kind, n_lo, n_hi, role, x_htf = best
             _ICON = {"SHELF": "\U0001f6e1\ufe0f", "FLIP": "\U0001f504", "MIXED": "\u2796"}
             # Show the pivot split (3\u2193/1\u2191 = three turns up, one turn down) so the row can
             # be checked against the chart rather than trusted.
             _split = f" {n_lo}\u2193/{n_hi}\u2191" if _has_kind else ""
             conf.append(f"\U0001f9f2 {_ICON.get(kind, '')} {sd_label(kind, role)} {x:.2f} "
-                        f"\u00d7{t}{_split} \u00b7 {ltf}+{htf}")
+                        f"\u00d7{t}{_split} \u00b7 {ltf}+{htf} {x_htf:.2f}")
             conf_gap.append(round(gap / a, 2))
             conf_px.append(x)                    # so the 5s tick re-derives the gap
             conf_side.append(role)

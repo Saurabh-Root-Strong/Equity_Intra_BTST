@@ -18,8 +18,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from eqbtst import (arb, config, data, fno, index_fno, index_mgmt, ledger, live, mtf, paper, paper_hz,
-                    scalp, screen, sector_leaders, sector_structure, sector_tilt)
+from eqbtst import (arb, config, data, fno, index_fno, index_mgmt, live, mtf, paper, paper_hz,
+                    scalp, sector_leaders, sector_structure, sector_tilt)
 
 st.set_page_config(page_title="Equity BTST Board", layout="wide", page_icon="📊")
 
@@ -218,11 +218,6 @@ LIVE_COLS = {
 }
 
 
-@st.cache_data(ttl=300)
-def _board(date_str: str):
-    return screen.board(pd.Timestamp(date_str))
-
-
 @st.cache_data(ttl=30)
 def _last_date():
     return data.last_trading_date()
@@ -277,7 +272,10 @@ if last is None:
 # a bookmark or "Duplicate tab" lands on the lane you were on instead of jumping back to BTST.
 # Data cost of a second tab: the Fyers reads sit behind st.cache_data / live's own memos, which
 # every session on this server shares, and Index Management makes no Fyers calls at all.
-LANES = {"btst": "BTST (overnight)", "intraday": "Intraday", "replay": "🎬 Replay (practice)",
+# The BTST (overnight) footprint page was removed 15 Dec 2026 at the user's request -- they
+# trade from the Intraday page and its trade horizons only. An old ?lane=btst bookmark falls
+# back to Intraday. The engine behind it (screen / ledger / cli emit-reconcile) is untouched.
+LANES = {"intraday": "Intraday", "replay": "🎬 Replay (practice)",
          "sectors": "🏭 Sector Leaders (5–10d)",
          "arbitrage": "🧮 Arbitrage", "paper": "📝 Paper trade (R)",
          "index": "🏛️ Index Management", "indexfno": "📊 Index F&O Management"}
@@ -285,16 +283,16 @@ _LANE_OF = {v: k for k, v in LANES.items()}
 
 
 def _lane_from_url() -> str:
-    """The lane named in ?lane=..., or BTST. Unknown / repeated / odd-case values fall back
+    """The lane named in ?lane=..., or Intraday. Unknown / repeated / odd-case values fall back
     instead of raising -- a hand-typed or stale bookmark must still open the board."""
     raw = st.query_params.get_all("lane")
     slug = (raw[-1] if raw else "").strip().lower()
-    return LANES.get(slug, LANES["btst"])
+    return LANES.get(slug, LANES["intraday"])
 
 
 def _lane_to_url() -> None:
     # only the lane key is touched: any other query parameter on the URL is left alone
-    st.query_params["lane"] = _LANE_OF.get(st.session_state["tf_lane"], "btst")
+    st.query_params["lane"] = _LANE_OF.get(st.session_state["tf_lane"], "intraday")
 
 
 if "tf_lane" not in st.session_state:            # once per tab: the URL decides the start lane
@@ -308,7 +306,7 @@ st.sidebar.markdown(
     + " · ".join(f"<a href='?lane={k}' target='_blank' rel='noopener'>{lbl}</a>"
                  for k, lbl in (("intraday", "Intraday"), ("index", "Index Mgmt"),
                                 ("indexfno", "Index F&O"),
-                                ("btst", "BTST"), ("sectors", "Sectors"), ("replay", "Replay"),
+                                ("sectors", "Sectors"), ("replay", "Replay"),
                                 ("arbitrage", "Arbitrage"), ("paper", "Paper")))
     + "</div>", unsafe_allow_html=True)
 # Index Management capture starts with the board, not with the page: in market hours it logs
@@ -1975,14 +1973,11 @@ if tf == "Intraday":
         st.stop()
 
     # market-closed gate: Fyers /quotes returns unreliable indicative prices outside
-    # the session (lp far off the real close, junk volume). Don't render junk — the
-    # BTST tab (EOD, delivery-confirmed) is the valid surface when the market is shut.
+    # the session (lp far off the real close, junk volume). Don't render junk.
     if not live.market_open() and not test_mode:
         st.info("🔒 **Market closed** (live scan runs Mon–Fri 09:15–15:30 IST). Fyers "
                 "quotes outside the session are unreliable indicative prices, so the live "
-                "board is hidden to avoid showing junk.\n\n**For today's data-driven picks "
-                "right now, switch to the BTST (overnight) tab** — that engine runs off the "
-                "confirmed last close and works any time.\n\n*(To exercise the live UI now, "
+                "board is hidden to avoid showing junk.\n\n*(To exercise the live UI now, "
                 "tick 🧪 Test mode in the sidebar.)*")
         st.stop()
     if not live.market_open() and test_mode:
@@ -2206,8 +2201,7 @@ if tf == "Intraday":
                     "09:15 open, so this is the normal state of the first scan each morning. "
                     "**↻ re-scan will not fix it** — no number of retries will.\n\n"
                     "**Fix:** close this, run `run_dashboard.bat` (it checks the token and walks "
-                    "you through re-auth), then come back. The BTST (overnight) tab still works "
-                    "meanwhile — it runs off the confirmed last close and needs no token.")
+                    "you through re-auth), then come back.")
                 st.stop()
             # Token is fine, so an empty scan really can be transient (the first seconds of the
             # session, or a quote-fetch miss). Auto-retry ONCE. Guarded so it can never loop.
@@ -2355,6 +2349,15 @@ if tf == "Intraday":
                      f"batch failed twice (broker timeout or rate-limit). They are not `—` "
                      f"rows; no row exists for them at all, so every count and filter on this "
                      f"page is answering from a smaller universe. ↻ re-scan.")
+        _nz = sc.get("n_zero_range", 0)
+        if _nz:
+            st.warning(f"⚠ **{_nz} names left out as halted** — their day high equals their "
+                       f"low (no trade range yet). A few are real halts; if this is a large "
+                       f"number, ↻ re-scan in a minute.")
+        if sc.get("feed_flat"):
+            st.caption("ℹ️ The quote feed had no day range yet for most names (first minute "
+                       "after the open), so every name was kept with its last price as the "
+                       "range. ↻ re-scan after 09:20 for real day ranges.")
         _nb = sc.get("n_blank_intraday", 0)
         if _nb:
             st.caption(f"⚠ **{_nb}** of {sc['n_scanned']} names have no intraday candles (broker "
@@ -3473,6 +3476,17 @@ if tf == "Intraday":
                         _sh["short_note"] = [mtf.short_verdict(t, preset) for t in _sh["setup"]]
                         _sh["_srank"] = [mtf.short_rank(t, preset) for t in _sh["setup"]]
                         _sh = _sh.sort_values(["_srank", "turn₹L"], ascending=[True, False])
+                    _ruled = mtf.BRK_RULE.get(_P["htf"], set())
+                    if _ruled:
+                        _rs = " and ".join(w for d_, w in (("UP", "LONG"), ("DOWN", "SHORT"))
+                                           if d_ in _ruled)
+                        st.caption(
+                            f"🔁 **{_rs} on this horizon = BREAK & RETEST only:** the {_P['htf']} "
+                            f"must have CLOSED ≥{mtf.BRK_CLEAR_PCT:g}% through its 20-bar box "
+                            f"(last {mtf.BRK_RECENT} bars, not closed back inside) and price must "
+                            f"be back at the broken level (−{mtf.BRK_FAIL_PCT:g}%..+"
+                            f"{mtf.BRK_CLEAR_PCT:g}%). Anything else — trend with nothing broken, "
+                            f"or a break already running — waits on No side with the reason.")
                     tL, tS, tN = st.tabs([f"🟢 LONG ({len(_lo)})", f"🔴 SHORT ({len(_sh)})",
                                           f"⚪ No side ({len(_no)})"])
                     with tL:
@@ -4191,222 +4205,3 @@ if tf == "🎬 Replay (practice)":
             st.dataframe(_fmt(sh)[_c], use_container_width=True, hide_index=True,
                          column_config={**LIVE_COLS, **TF_COLS, **SELL_COLS, **FNO_COLS, **ARB_COLS})
     st.stop()
-# ── BTST board ─────────────────────────────────────────────────────────────────
-# Guarded for the same reason as the live panel: the top-of-script check proves the archive
-# was readable a moment ago, not that it still is. A writer grabbing the DuckDB between the
-# two lines would traceback here, on the tab that matters most.
-try:
-    b = _board(pd.Timestamp(date).strftime("%Y-%m-%d"))
-except Exception as _e:
-    st.error(f"⚠ **Archive unavailable right now.** {_e}")
-    st.caption("This board only READS the archive — it never writes to it. Hit **↻ refresh** "
-               "once the other process releases the file; nothing here is broken.")
-    st.stop()
-risk_on = b["risk_on"]
-
-c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
-c1.title("Equity BTST Board")
-with st.expander("❓ What is this tab — the validated overnight edge"):
-    st.markdown(
-        "**LEAK-FREE accumulation footprint**, every leg knowable at the 15:15 close: "
-        "strong close + **trailing** delivery% (3-day avg through *yesterday* — NSE publishes "
-        "today's only at ~6pm, so the signal uses the prior days) + volume surge + up-day + "
-        "close>VWAP + persistent RS-leader. Regime-gated (Nifty>50MA), sector-capped, "
-        "earnings-guarded, liquid names only.\n\n**Edge (leak-free, 8yr):** ~+20bps net/night "
-        "gross of a soft 2025 (−3bps that year); long-only. **`delivTd`** (today's delivery) "
-        "is a POST-HOC quality check, NOT a signal input.\n\n**Plan:** LONG near the close, "
-        "exit next 09:15–09:30. Paper-first.\n\n**Intraday tab** = the live version (watch "
-        "footprints form → 🌙 BTST-CARRY at ~15:10).")
-c2.metric("Regime", "RISK-ON" if risk_on else "RISK-OFF",
-          "Nifty > 50MA" if risk_on else "Nifty < 50MA")
-c3.metric("Footprint hits", b["n_footprint"])
-c4.metric("Deployable edge", "≈ +20 bps", "leak-free net/night, long-only")
-
-st.caption(f"As of close **{pd.Timestamp(date).date()}** • BTST long-only • "
-           "act ~15:15–15:30, exit next-morning strength • paper-first, nothing auto-executes.")
-
-# ── sector rotation context — WITH the measurement, because the number is surprising ──
-try:
-    _tl, _tm = sector_tilt.sector_tilt(_ASOF_EOD)
-    if _tm.get("available"):
-        _ow = ", ".join(_tl.index[_tl["tilt"] == "OVERWEIGHT"][:6])
-        _uw = ", ".join(_tl.index[_tl["tilt"] == "UNDERWEIGHT"][:6])
-        with st.expander(f"🧭 Sector rotation context — {_tm['n_ow']} overweight / "
-                         f"{_tm['n_uw']} underweight of {_tm['n_sectors']} sectors "
-                         f"(DCM 1–2wk tilt, as-of {_tm['as_of']})"):
-            st.markdown(
-                f"**Money is rotating INTO:** {_ow or '—'}  \n"
-                f"**Rotating OUT OF:** {_uw or '—'}  \n"
-                f"Nifty backdrop: **{_tm['state']}** · {_tm['verdict']} · "
-                f"size hint {_tm['size_hint']:.2f} · {_tm['divergence']} · "
-                f"sector dispersion {_tm['dispersion']:.2f}")
-            _ms = sector_tilt.load_measurement()
-            if _ms is None:
-                st.info("This column has **not been measured against the overnight payoff on "
-                        "this machine yet** — so treat it as pure context. Run "
-                        "`python -m eqbtst.cli tilt-history` then `tilt-measure` to find out "
-                        "whether it carries anything, and this box will report the result.")
-            else:
-                _bk = {b["tilt"]: b for b in _ms.get("buckets", [])}
-                _rows = "".join(
-                    f"| {_ic} {_t} | {_bk[_t]['n']} | **{_bk[_t]['net_ON']:+.1f} bps** | "
-                    f"{_bk[_t]['win%']:.1f}% |\n"
-                    for _t, _ic in (("OVERWEIGHT", "🟢"), ("NEUTRAL", "⚪"),
-                                    ("UNDERWEIGHT", "🔴"), ("WATCH", "👁"))
-                    if _t in _bk)
-                st.warning(
-                    "**MEASURED, AND IT RUNS BACKWARDS FOR THIS BOOK — read this before you "
-                    "use the column.** DCM advertises the tilt as a 1–2 WEEK signal, but its "
-                    "headline daily-IC t≈9 was measured on a panel weighted by the SAME day's "
-                    "turnover — a lookahead, since fixed upstream but never re-measured, so "
-                    "treat that number as void. What IS measured is the line below. Joined to "
-                    f"this engine's own footprint triggers (n={_ms['n_signals']}, "
-                    f"regime-gated, {_ms['cost_bps']:.0f}bps cost), the overnight payoff goes "
-                    "the OTHER way:\n\n"
-                    "| sector tilt | n | net overnight | win% |\n|---|---|---|---|\n" + _rows +
-                    f"\nOW − UW = **{_ms['diff_ON']:+.1f} bps** (t = {_ms['t_ON']:+.2f}; "
-                    f"night-clustered t = {_ms['t_clustered']:+.2f}).\n\n"
-                    "**But most of the headline is not a sector call.** OVERWEIGHT and "
-                    f"UNDERWEIGHT signals fire on almost disjoint nights "
-                    f"({_ms['nights_ow']} vs {_ms['nights_uw']}, overlapping on only "
-                    f"{_ms['n_paired_nights']}), and a night is dominated by market-wide "
-                    "overnight beta. Splitting it:\n\n"
-                    f"* **{_ms['diff_night']:+.1f} bps** (t {_ms['t_night']:+.2f}) is simply "
-                    "WHICH NIGHTS each bucket traded — timing, not sector information.\n"
-                    f"* **{_ms['diff_xs']:+.1f} bps** (t {_ms['t_xs']:+.2f}) is genuinely "
-                    "cross-sectional (excess over that same night's universe gap).\n"
-                    f"* Same-night OW vs UW, the strictest control, is "
-                    f"{_ms['diff_paired']:+.1f} bps (t {_ms['t_paired']:+.2f}) on only "
-                    f"{_ms['n_paired_nights']} nights — too few to resolve either way.\n\n"
-                    "**Nothing is wired to this.** The pre-registered rule asked whether "
-                    "OVERWEIGHT beats UNDERWEIGHT; it does not "
-                    f"({_ms['yrs_ow_wins']} of {_ms['yrs_tested']} years), so the column is "
-                    "**DISPLAY-ONLY**. The inversion is a NEW hypothesis, not a licence: about "
-                    "a third of it is night-timing, its significance leans on one year, and "
-                    "flipping a rule after seeing its sign is exactly how two earlier 'edges' "
-                    "here were retracted. It needs its own pre-registered out-of-sample test "
-                    "before it touches selection or size.")
-                st.caption(f"Measured {_ms.get('measured_on','?')} · "
-                           "`python -m eqbtst.cli tilt` for the full ranking · `tilt-measure` "
-                           "to re-run · OVERWEIGHT is RELATIVE strength, not a forecast, and "
-                           "UNDERWEIGHT is never a short.")
-            st.markdown("---")
-            st.markdown(sector_tilt.HELP_FULL)
-except Exception as _e:
-    st.caption(f"sector tilt unavailable: {_e}")
-
-# earnings guard status
-g = b.get("guard", {})
-if not g.get("available"):
-    st.warning("⚠ **Earnings guard OFF** — NSE event calendar unreachable. A BUY name could "
-               "be reporting results tonight (an earnings gap, not the edge). **Verify each "
-               "pick manually** before acting.")
-elif b.get("n_earnings"):
-    st.success(f"✅ Earnings guard ON (NSE calendar {g.get('asof')}, {g.get('n')} events) — "
-               f"excluded {b['n_earnings']} footprint name(s) reporting during the hold.")
-else:
-    st.caption(f"✅ Earnings guard ON (NSE calendar {g.get('asof')}) — no BUY name reports "
-               "during the hold.")
-
-if not risk_on:
-    st.warning("Regime RISK-OFF (Nifty below its 50-day MA). The edge is net-negative "
-               "outside a Nifty uptrend — **no new longs tonight.** Footprint names below "
-               "are shown as AVOID for transparency.")
-
-# BUY board
-render_price_band()
-buys = price_filter(b["buys"], "close_price")
-st.subheader("🟢 BUY — tonight's long candidates" if risk_on else "🟢 BUY — (suppressed, regime off)")
-if buys.empty:
-    st.info("No BUY candidates: " + ("no name cleared the footprint + liquidity."
-            if risk_on else "regime is risk-off."))
-else:
-    show = buys.copy()
-    show["day%"] = (100 * show["ret"]).round(1)
-    show[">vwap%"] = (100 * show["close_vs_vwap"]).round(2)
-    show["RS10%"] = (100 * show["rs_idx_cum"]).round(1)
-    show["wt%"] = (100 * show["weight"]).round(0)
-    show = show.rename(columns={"deliv_trail": "delivTr", "deliv_per": "delivTd",
-                                "vol_ratio": "vol×", "close_price": "entry≈"})
-    show["band (68%)"] = show.apply(
-        lambda r: f"{r['band_lo']:.1f} – {r['band_hi']:.1f}"
-        if pd.notna(r.get("band_lo")) else "—", axis=1)
-    show["range (74%)"] = show.apply(
-        lambda r: f"{r['range_lo']:.1f} – {r['range_hi']:.1f}"
-        if pd.notna(r.get("range_lo")) else "—", axis=1)
-    show = arb.annotate(fno.annotate(_wt(show, _ASOF_EOD, "LONG"), _ASOF_EOD), _ASOF_EOD)
-    cols = (["action", "symbol", "sector", "sector tilt", "entry≈", "band (68%)", "range (74%)",
-             "exp_move%", "clr", "delivTr", "delivTd"] + fno.COLS + ["carry"] +
-            ["vol×", "day%", ">vwap%", "RS10%", "wt%"])
-    cols = _cols(show, cols)
-    st.dataframe(show[cols].round(2), use_container_width=True, hide_index=True,
-                 column_config={
-                     **FNO_COLS, **ARB_COLS,
-                     "symbol": st.column_config.TextColumn("symbol", pinned=True),
-                     "delivTr": st.column_config.NumberColumn(
-                         "delivTr", help="TRAILING delivery% (3-day avg through yesterday) — "
-                         "the LEAK-FREE signal leg, known at the 15:15 close. ≥60 = sustained "
-                         "accumulation.", format="%.1f"),
-                     "delivTd": st.column_config.NumberColumn(
-                         "delivTd", help="TODAY's delivery% — POST-HOC confirmation only (NSE "
-                         "publishes it ~6pm, AFTER entry). A quality check on what you bought, "
-                         "NOT a signal input.", format="%.1f"),
-                     "band (68%)": st.column_config.TextColumn(
-                         "band (68%)", help="Calibrated ~68% expected NEXT-DAY CLOSE range "
-                         "(close ± 0.6×ATR). Where price is LIKELY to be — not a target. "
-                         "The one validated forecast product is RANGE, not direction."),
-                     "range (74%)": st.column_config.TextColumn(
-                         "range (74%)", help="~74% full next-day HIGH/LOW range (close ± 1×ATR). "
-                         "Price likely stays within this the whole next session."),
-                     "exp_move%": st.column_config.NumberColumn(
-                         "exp_move%", help="The 68% band as ±% of price — the expected move size.",
-                         format="%.2f"),
-                     "sector tilt": st.column_config.TextColumn(
-                         "sector tilt", width="medium", help=sector_tilt.HELP)})
-    st.caption("**band (68%)** = where price likely CLOSES next day · **range (74%)** = where it "
-               "likely stays all next session. Calibrated on the F&O universe — a RANGE, not a "
-               "point forecast. Plan: LONG near close, exit next-morning; size for a ~-8% shock gap.")
-
-# AVOID
-av = b["avoid"]
-if not av.empty:
-    with st.expander(f"⚪ AVOID — {len(av)} footprint name(s) rejected (why)"):
-        a = av.copy()
-        a["day%"] = (100 * a["ret"]).round(1)
-        a = a.rename(columns={"deliv_per": "deliv%", "vol_ratio": "vol×"})
-        a = _wt(a, _ASOF_EOD, "LONG")
-        st.dataframe(a[_cols(a, ["symbol", "sector", "sector tilt", "reason", "clr", "deliv%",
-                                 "vol×", "day%", "turnover_lacs"])].round(1),
-                     use_container_width=True, hide_index=True,
-                     column_config={"sector tilt": st.column_config.TextColumn(
-                         "sector tilt", width="medium", help=sector_tilt.HELP)})
-
-# ── paper ledger ───────────────────────────────────────────────────────────────
-st.divider()
-st.subheader("📋 Paper ledger")
-led = ledger.state()
-lc1, lc2 = st.columns(2)
-op = led["open"]
-lc1.markdown("**HOLD — open positions** (exit next-morning = SELL)")
-if op.empty:
-    lc1.caption("none open.")
-else:
-    o = op.rename(columns={"entry_px": "entry", "deliv_per": "deliv%"})
-    lc1.dataframe(o[["date", "symbol", "entry", "clr", "deliv%", "score"]],
-                  use_container_width=True, hide_index=True)
-
-s = led["summary"]
-lc2.markdown("**Realized (closed, net of cost)**")
-if not s:
-    lc2.caption("no closed positions yet.")
-else:
-    m1, m2, m3 = lc2.columns(3)
-    m1.metric("trades", s["trades"])
-    m2.metric("win", f"{100*s['win']:.0f}%")
-    m3.metric("mean", f"{s['mean_bps']:+.1f} bps")
-    lc2.caption(f"total {s['total_bps']:+.0f} bps • worst {s['worst_bps']:+.0f} bps • "
-                "backtest ≈ +16–19 bps; paper must track it.")
-
-st.caption("SELL = exit an open long (there is no short entry — overnight short is "
-           "proven dead, win ~20%). Run `python -m eqbtst.cli reconcile` next morning "
-           "to fill exits.")

@@ -15,8 +15,15 @@ from eqbtst import config, live
 
 
 def _kind(walls, built):
-    """(level, touches) -> (level, touches, n_lows, n_highs), all touches of one kind.
-    `built` is "L" (swing lows = a demand shelf) or "H" (swing highs = a supply ceiling)."""
+    """(level, touches) -> (level, touches, n_lows, n_highs).
+    `built` is "L" (all swing lows = a demand shelf), "H" (all swing highs = a supply
+    ceiling), or a FLIP that has done its new job once (14 Dec 2026: a level must have turned
+    price the expected way at least once on the trade frame): "HL" = mostly highs + ONE low
+    (an old ceiling that has since held price up once), "LH" = mostly lows + ONE high."""
+    if built == "HL":
+        return [(x, t, 1, t - 1) for x, t in walls]
+    if built == "LH":
+        return [(x, t, t - 1, 1) for x, t in walls]
     return [(x, t, t if built == "L" else 0, 0 if built == "L" else t) for x, t in walls]
 
 
@@ -191,9 +198,9 @@ def test_a_support_built_from_swing_LOWS_is_a_shelf():
 def test_a_support_built_from_swing_HIGHS_is_labelled_a_FLIP_not_a_shelf():
     """An old ceiling price has broken above. Still a level under price — but it has never
     once held price up, and calling it plain 'support' is the conflation this read ends."""
-    txt, _ = _conf(_board([(99.5, 3)], [(99.5, 2)], built="H"))
+    txt, _ = _conf(_board([(99.5, 3)], [(99.5, 3)], built="HL", built_htf="HL"))
     assert "SUP-flip" in txt and "🔄" in txt
-    assert "0↓/3↑" in txt                    # every turn there was DOWN, none up
+    assert "1↓/2↑" in txt                    # mostly turns DOWN, one hold since the flip
     # the split is the TRIGGER frame's own (3), never the two frames summed (3+2=5):
     # the same "one swing seen twice" inflation that touches are MAXed to avoid.
     assert "×3" in txt
@@ -202,17 +209,21 @@ def test_a_support_built_from_swing_HIGHS_is_labelled_a_FLIP_not_a_shelf():
 def test_the_two_frames_must_agree_on_WHAT_the_level_is_not_only_its_price():
     """A 1h swing low and a 4h swing high at the same rupee do not confirm each other —
     one is a floor, the other a ceiling. Same price, opposite meaning -> MIXED, so the
-    default SHELF filter rejects it."""
+    default SHELF filter rejects it. Since 15 Dec 2026 'Either' rejects it too: the 4h never
+    held price up there, so it confirms nothing (INDHOTEL on BTST)."""
     b = _board([(99.5, 3)], [(99.5, 2)], built="L", built_htf="H")
     assert _conf(b, conf_kind="SHELF")[0] == ""
     assert _conf(b, conf_kind="FLIP")[0] == ""
-    txt, _ = _conf(b, conf_kind="ANY")       # visible, but honestly labelled unresolved
+    assert _conf(b, conf_kind="ANY")[0] == ""
+    # the frames still disagree on the KIND but both have held price there -> MIXED, labelled
+    b = _board([(99.5, 3)], [(99.5, 3)], built="L", built_htf="HL")
+    txt, _ = _conf(b, conf_kind="ANY")
     assert "SUP?" in txt and "➖" in txt
 
 
 def test_kind_filter_selects_and_ANY_keeps_everything():
     shelf = _board([(99.5, 3)], [(99.5, 2)], built="L")
-    flip = _board([(99.5, 3)], [(99.5, 2)], built="H")
+    flip = _board([(99.5, 3)], [(99.5, 3)], built="HL", built_htf="HL")
     assert _conf(shelf, conf_kind="SHELF")[0] != ""
     assert _conf(shelf, conf_kind="FLIP")[0] == ""
     assert _conf(flip, conf_kind="FLIP")[0] != ""
@@ -226,7 +237,7 @@ def test_short_side_mirrors_it_a_real_ceiling_is_built_from_swing_HIGHS():
     short, exactly as lows make a real floor under a long."""
     above = [(100.5, 3)]
     real = _conf(_board(above, above, side="SHORT", built="H"))[0]
-    flipped = _conf(_board(above, above, side="SHORT", built="L"))[0]
+    flipped = _conf(_board(above, above, side="SHORT", built="LH"))[0]
     assert "RES 100.50" in real and "🛡️" in real
     assert "RES-flip" in flipped
 
@@ -900,3 +911,48 @@ def test_the_tooltip_opens_by_naming_what_it_switches_FROM():
     assert "read two ways" in head
     assert "Structure rules" in head and "Support / Resistance rules" in head
     assert "pull against each other" in head, "the conflict is the point, not a caveat"
+
+
+def test_resistance_must_have_rejected_price_at_least_once():
+    """14 Dec 2026, Swing @2% / Either: ONGC, CHAMBLFERT, PNB, CGPOWER were served as 'SHORT ·
+    at RESISTANCE' on levels built ONLY from swing lows — old floors price had just slipped
+    under, never once turned down by. A ceiling needs >= 1 swing HIGH on the trade frame; a
+    floor needs >= 1 swing LOW. A flip that HAS rejected a retest still counts."""
+    # price 100 under a level at 100.5 built from lows only, on both frames -> not a ceiling
+    txt, _ = _conf(_board([(100.5, 3)], [(100.5, 2)], side="SHORT", built="L"),
+                   conf_any_side=True)
+    assert "RES" not in txt
+    # the same level after ONE rejection from below (3 lows + 1 high) -> a real flip
+    b = _board([(100.5, 4)], [(100.5, 2)], side="SHORT", built="L")
+    b.at[0, "sr_wallk1h"] = [(100.5, 4, 3, 1)]
+    b.at[0, "sr_wallk4h"] = [(100.5, 3, 2, 1)]  # the 4h turned it down once too
+    txt, _ = _conf(b, conf_any_side=True)
+    assert "RES-flip 100.50" in txt and "3↓/1↑" in txt
+    # mirror: a 'support' built only from swing highs it never bounced off -> not a floor
+    txt, _ = _conf(_board([(99.5, 3)], [(99.5, 2)], built="H"), conf_any_side=True)
+    assert "SUP" not in txt
+
+
+def test_label_names_the_confirm_frames_own_level():
+    """At a wide tolerance the confirm frame's level can sit up to 2% away (TATAPOWER: no 1D
+    pivot near 329 at all). The label quotes it, so the gap is visible, not implied away."""
+    txt, _ = _conf(_board([(99.5, 3)], [(98.2, 2)]), conf_tol_bps=200)
+    assert "1h+4h 98.20" in txt
+
+
+def test_confirm_frame_must_also_have_turned_price_the_same_way():
+    """15 Dec 2026, BTST 1h x 4h: INDHOTEL was served SUP where every 4h pivot at the level
+    was a swing HIGH (a 4h ceiling), JUBLFOOD/PAYTM RES where every 4h pivot was a LOW. Same
+    price is not the same level: the confirm frame must have bounced price there too."""
+    # 1h floor, 4h has the price but only as a ceiling -> no confluence, at any kind setting.
+    for k in ("ANY", None):
+        kw = {"conf_kind": k} if k else {}
+        assert _conf(_board([(99.5, 3)], [(99.5, 2)], built_htf="H"), **kw)[0] == ""
+    # 1h ceiling above price, 4h only lows there -> no RES.
+    b = _board([(100.5, 3)], [(100.5, 2)], built="H", built_htf="L", side="SHORT")
+    assert _conf(b)[0] == ""
+    # A real 4h floor slightly further away is preferred over a nearer 4h ceiling-price.
+    b = _board([(99.5, 3)], [(99.5, 2)])
+    b[f"sr_wallk4h"] = [[(99.5, 2, 0, 2), (99.3, 2, 2, 0)]]
+    txt = _conf(b)[0]
+    assert "SUP 99.50" in txt and "1h+4h 99.30" in txt
