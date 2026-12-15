@@ -2034,16 +2034,21 @@ def test_strike_panel_hover_shows_the_full_details_over_the_candles(monkeypatch,
     f._driver_panels(st, f.net_driver(s), [100.0], 100.0, 15, [], "15 min", set(), None,
                      "", {}, None, s)
     spec = st.specs[-1]
-    layers = spec["spec"]["layer"]
+    # one chart per strike now (user, 12 Dec 2026), not a facet
+    assert "facet" not in spec and "spec" not in spec
+    layers = spec["layer"]
     catch = [ly for ly in layers if _is_catch(ly)]
     assert len(catch) == 1
     titles = [x.get("title") for x in catch[0]["encoding"]["tooltip"]]
     # compact: one line per idea, not 27 fields (7 Dec 2026)
-    assert titles[:3] == ["block", "effect", "calls − puts"]
-    assert {"CALLS", "PUTS", "who? (can't tell unless ✓)"} <= set(titles) and len(titles) <= 7
+    unit = "candle" if style == "Candles" else "block"           # user, 11 Dec 2026
+    assert titles[:3] == [unit, "effect", "calls − puts"]
+    # + the day's OI ± per side (user, 11 Dec 2026)
+    assert {"CALLS", "PUTS", "who? (can't tell unless ✓)",
+            f"OI ± today, up to this {unit}"} <= set(titles) and len(titles) <= 8
     assert ("candle O·H·L·C" in titles) == (style == "Candles")
     # hover bands, keyed on the block time as a number, edges per strike panel; no voronoi
-    sel = [p for p in spec["spec"].get("params", []) + spec.get("params", [])
+    sel = [p for p in spec.get("params", []) + [q for ly in layers for q in ly.get("params", [])]
            if p.get("select", {}).get("on") == "pointermove"]
     assert sel and all(p["select"]["fields"] == ["hk"] and not p["select"].get("nearest")
                        for p in sel)
@@ -2087,8 +2092,10 @@ def test_fut_hover_carries_the_tooltip_over_the_candles(fut_env):
         layers = spec.get("layer") or spec["vconcat"][0]["layer"]
         catch = [ly for ly in layers if _is_catch(ly)]
         assert catch and catch[0]["encoding"].get("tooltip")
-    oi = json.dumps(st.specs[-2])
-    assert "OI high (highest reading)" in oi
+    oi = json.dumps(st.specs[-2], ensure_ascii=False)
+    assert "O·H·L·C" not in oi and "1st third" in oi           # no candle O·H·L·C line
+    px = json.dumps(st.specs[-1], ensure_ascii=False)
+    assert "O·H·L·C" not in px and "open (price)" not in px
 
 
 def test_fut_path_sums_to_the_day_and_labels_the_big_blocks():
@@ -3596,7 +3603,7 @@ def test_fut_window_carries_oi_across_sessions_and_shows_the_overnight_count():
         pytest.approx(1_500)
     # sessions sit side by side on the joined axis: day 2 starts one slot later
     d2 = g[g["day"] == "2026-12-04"]
-    slot = f.SESSION_MIN + 3 * 30
+    slot = f.syn_slot(30)
     assert d2["t"].min() >= f.SYN0 + pd.Timedelta(minutes=slot)
     assert d2["span"].iloc[0].startswith("Fri 04 Dec") and d2["hm"].iloc[0] == "04 Dec 09:15"
     # the note says what the jump is, and counts a weekday that was not logged
@@ -3689,7 +3696,7 @@ def test_strike_window_carries_calls_minus_puts_and_links_the_night(monkeypatch)
                                                 ["level"].iloc[-1])
     d2 = blocks[blocks["day"] == D2.isoformat()]
     assert night["level"].iloc[0] == pytest.approx(d2["y0"].iloc[0])
-    assert d2["t"].min() >= f.SYN0 + pd.Timedelta(minutes=f.SESSION_MIN + 45)
+    assert d2["t"].min() >= f.SYN0 + pd.Timedelta(minutes=f.syn_slot(15))
     assert d2["span"].iloc[0].startswith("Fri 06 Nov") and "night" in night["hm"].iloc[0]
     assert set(states["K"]) <= set(ks) and len(reads)
 
@@ -3726,6 +3733,204 @@ def test_opt_sessions_cycle_starts_after_the_previous_expiry(monkeypatch):
     assert f.opt_sessions("NIFTY", day, "2026-12-08", "This cycle") == days[1:]
     assert f.opt_sessions("NIFTY", day, "2026-12-08", "3 sessions") == days[3:]
     assert f.opt_sessions("NIFTY", day, "2026-12-08", "Today") == [day]
+
+
+# ── Pick a cycle: any expiry cycle, any of its sessions (user, 10 Dec 2026) ─────────────
+def test_expiry_cycles_split_the_log_by_expiry_and_drop_far_months(monkeypatch):
+    days = [dt.date(2026, 11, 30), dt.date(2026, 12, 1), dt.date(2026, 12, 2),
+            dt.date(2026, 12, 3), dt.date(2026, 12, 8), dt.date(2026, 12, 9)]
+    ex = {d: ["2026-12-01", "2026-12-29"] for d in days[:2]}
+    ex.update({d: ["2026-12-08", "2026-12-15", "2026-12-29"] for d in days[2:5]})
+    ex[days[5]] = ["2026-12-15", "2026-12-22", "2026-12-29"]
+    monkeypatch.setattr(f, "logged_days", lambda code: sorted(days, reverse=True))
+    monkeypatch.setattr(f, "logged_expiries", lambda code, d: ex[d])
+    cy = {c["e"]: c for c in f.expiry_cycles("NIFTY", dt.date(2026, 12, 9))}
+    # newest first, the upcoming contracts included (user, 10 Dec 2026)
+    assert list(cy) == ["2026-12-29", "2026-12-22", "2026-12-15", "2026-12-08", "2026-12-01"]
+    lab = {e: f.cycle_label(c, days[5]) for e, c in cy.items()}
+    # 29 Dec: logged every day as the month-end, its own cycle (after 22 Dec) not begun
+    assert cy["2026-12-29"]["upcoming"] and cy["2026-12-29"]["sessions"] == days
+    assert "monthly · upcoming · 6 sessions logged 30 Nov–09 Dec" in lab["2026-12-29"]
+    assert cy["2026-12-22"]["upcoming"] and cy["2026-12-22"]["sessions"] == [days[5]]
+    # 15 Dec: running; the days logged while it was the next weekly stay, before its S1
+    c15 = cy["2026-12-15"]
+    assert c15["sessions"] == days[2:] and c15["start"] == 3 and not c15["upcoming"]
+    assert "weekly · running · 1 session 09 Dec (+3 before)" in lab["2026-12-15"]
+    assert cy["2026-12-08"]["start"] == 0 and cy["2026-12-08"]["prev"] == dt.date(2026, 12, 1)
+    assert "running" not in lab["2026-12-08"] and "upcoming" not in lab["2026-12-08"]
+    assert cy["2026-12-01"]["partial"] and "mid-cycle" in lab["2026-12-01"]
+    # the ⏱ view day bounds it: on 3 Dec, 15 Dec was upcoming and 22 Dec unknown
+    cy3 = {c["e"]: c for c in f.expiry_cycles("NIFTY", days[3])}
+    assert list(cy3) == ["2026-12-29", "2026-12-15", "2026-12-08", "2026-12-01"]
+    assert cy3["2026-12-15"]["upcoming"] and cy3["2026-12-15"]["sessions"] == days[2:4]
+    assert "running" in f.cycle_label(cy3["2026-12-08"], days[3])
+
+
+def test_cycle_ladder_centres_on_that_cycles_money():
+    df = f.frame(_session(20))                       # index 25,000 -> 25,095
+    ks, centre, last = f.cycle_ladder(df, 5)
+    assert ks == [25000.0, 25050.0, 25100.0, 25150.0, 25200.0]
+    assert len(ks) == 5 and last == pytest.approx(25095.0) and centre == 25000.0
+    assert f.cycle_ladder(None, 5) == ([], None, None)
+    assert f.cycle_ladder(df.iloc[0:0], 5) == ([], None, None)
+
+
+def test_cycle_auto_window_fits_the_session_count():
+    assert f._cycle_auto_window(1) == "Today"
+    assert f._cycle_auto_window(3) == "3 sessions"
+    assert f._cycle_auto_window(5) == "5 sessions"
+    assert f._cycle_auto_window(20) == "This cycle"
+
+
+def test_driver_cycle_draws_another_cycle_on_its_own_ladder(monkeypatch):
+    _opt_frames(monkeypatch)
+    cyc = [dict(e=EXP.isoformat(), sessions=[D1, D2], partial=False, prev=dt.date(2026, 11, 3),
+                monthly=False)]
+    monkeypatch.setattr(f, "expiry_cycles", lambda code, day: cyc)
+    monkeypatch.setattr(f, "trading_days", lambda code, a, b: [dt.date(2026, 11, 4), D1, D2])
+    monkeypatch.setattr(f, "_pick", lambda st, w, kind, key, label, opts, default, **k:
+                        default if label == "Cycle (expiry)" else
+                        f.BLK_AUTO if label == "Time block" else "Line")
+    seen = {}
+    real = f.strike_window
+
+    def spy(code, day, expiry, ks, mins, sessions, today_df=None, running=None):
+        seen.update(ks=ks, expiry=expiry, today_df=today_df)
+        return real(code, day, expiry, ks, mins, sessions, today_df, running)
+    monkeypatch.setattr(f, "strike_window", spy)
+    latest = {"e": "2026-12-15", "t": "2026-12-10T10:00:00"}     # another expiry on screen
+    st = _Stub()
+    f._driver_cycle(st, "NIFTY", latest, f.frame(_session(5)), [26000.0, 26050.0],
+                    26000.0, 5, None, " · today", {26000.0: " ◀ now"})
+    assert st.specs, "nothing drawn"
+    # that cycle's money (index 25,095 at D2's last reading), as many strikes as the page
+    assert seen["ks"] == [25050.0, 25100.0] and seen["expiry"] == EXP.isoformat()
+    assert seen["today_df"] is None                     # the page's readings are another expiry
+    assert "2 sessions of the 2026-11-09 expiry joined" in st.all
+    assert "this cycle's money" in st.all and "Wed 04 Nov" in st.all   # missed session named
+    assert "cycle **09 Nov 2026**" in st.all and "today" not in st.all.split("expiry joined")[0]
+    # one session of a cycle is allowed here (not on the fixed windows)
+    cyc[0]["sessions"] = [D2]
+    st = _Stub()
+    f._driver_cycle(st, "NIFTY", latest, f.frame(_session(5)), [26000.0, 26050.0], 26000.0,
+                    5, None, "", {})
+    assert st.specs and "1 session of the 2026-11-09 expiry shown" in st.all
+
+
+def test_driver_cycle_on_the_page_expiry_keeps_the_page_ladder(monkeypatch):
+    _opt_frames(monkeypatch)
+    cyc = [dict(e=EXP.isoformat(), sessions=[D1, D2], partial=True, prev=None, monthly=False)]
+    monkeypatch.setattr(f, "expiry_cycles", lambda code, day: cyc)
+    monkeypatch.setattr(f, "_pick", lambda st, w, kind, key, label, opts, default, **k:
+                        default if label == "Cycle (expiry)" else
+                        f.BLK_AUTO if label == "Time block" else "Line")
+    seen = {}
+    real = f.strike_window
+
+    def spy(code, day, expiry, ks, mins, sessions, today_df=None, running=None):
+        seen.update(ks=ks, today_df=today_df, sessions=sessions)
+        return real(code, day, expiry, ks, mins, sessions, today_df, running)
+    monkeypatch.setattr(f, "strike_window", spy)
+    latest = {"e": EXP.isoformat(), "t": "2026-11-06T09:35:00"}
+    df = f.frame(_session(20))
+    st = _Stub()
+    f._driver_cycle(st, "NIFTY", latest, df, [25000.0, 25200.0], 25000.0, 5, None, "", {})
+    assert seen["ks"] == [25000.0, 25200.0] and seen["today_df"] is df
+    assert "ladder on screen today" in st.all
+    # another expiry on screen: the page's readings are NOT passed in as that cycle's day
+    latest = {"e": "2026-11-17", "t": "2026-11-06T09:35:00"}
+    f._driver_cycle(_Stub(), "NIFTY", latest, df, [25000.0, 25200.0], 25000.0, 5, None, "", {})
+    assert seen["today_df"] is None
+
+
+def test_driver_cycle_upcoming_expiry_shows_its_logged_sessions(monkeypatch):
+    _opt_frames(monkeypatch)
+    cyc = [dict(e=EXP.isoformat(), sessions=[D1, D2], start=2, upcoming=True,
+                prev=dt.date(2026, 11, 8), partial=False, monthly=False)]
+    monkeypatch.setattr(f, "expiry_cycles", lambda code, day: cyc)
+    monkeypatch.setattr(f, "trading_days", lambda code, a, b: [D1, D2])
+    monkeypatch.setattr(f, "_pick", lambda st, w, kind, key, label, opts, default, **k:
+                        default if label == "Cycle (expiry)" else
+                        f.BLK_AUTO if label == "Time block" else "Line")
+    latest = {"e": "2026-11-06", "t": "2026-11-06T09:35:00"}
+    st = _Stub()
+    f._driver_cycle(st, "NIFTY", latest, f.frame(_session(5)), [25000.0, 25200.0], 25000.0,
+                    5, None, "", {})
+    assert st.specs and "Upcoming expiry" in st.all and "after 08 Nov" in st.all
+    assert "2 sessions of the 2026-11-09 expiry joined" in st.all   # all it has, by default
+    assert "Not in the log" not in st.all
+
+
+def test_cycle_ladder_and_gap_helpers():
+    df = f.frame(_session(20))                       # listed every 50; index 25,000 -> 25,095
+    ks, centre, last = f.cycle_ladder(df, 3, 100.0)
+    assert ks == [25000.0, 25100.0, 25200.0] and centre == 25000.0
+    assert f.cycle_ladder(df, 3, None)[0] == [25050.0, 25100.0, 25150.0]
+    assert f.page_gap([25600.0, 25700.0, 25800.0], "NIFTY") == 100.0
+    assert f.page_gap([25650.0, 25700.0], "NIFTY") == 50.0
+    assert f.page_gap([], "BANKNIFTY") == float(f.GRID_DEFAULT["BANKNIFTY"])
+    assert f.cycle_gap_options(50.0) == ["page", "listed", 100, 200, 500]
+    assert f.cycle_gap_options(100.0) == ["page", "listed", 200, 500]     # Bank: no 50 / 100
+    assert f.cycle_gap_options(None) == ["page", "listed", 50, 100, 200, 500]
+
+
+def _cycle_env(monkeypatch, gap_pick):
+    _opt_frames(monkeypatch)
+    cyc = [dict(e=EXP.isoformat(), sessions=[D1, D2], start=0, upcoming=False,
+                prev=None, partial=True, monthly=False)]
+    monkeypatch.setattr(f, "expiry_cycles", lambda code, day: cyc)
+    monkeypatch.setattr(f, "_pick", lambda st, w, kind, key, label, opts, default, **k:
+                        default if label == "Cycle (expiry)" else
+                        f.BLK_AUTO if label == "Time block" else
+                        gap_pick(opts, default) if label == "Strike gap" else "Line")
+    seen = {}
+    real = f.strike_window
+
+    def spy(code, day, expiry, ks, mins, sessions, today_df=None, running=None):
+        seen["ks"] = ks
+        return real(code, day, expiry, ks, mins, sessions, today_df, running)
+    monkeypatch.setattr(f, "strike_window", spy)
+    return seen
+
+
+def test_old_cycle_uses_the_pages_100_point_gap_by_default(monkeypatch):
+    """11 Dec 2026: an old Nifty cycle came out on the listed 50s (25,750 / 25,850)."""
+    seen = _cycle_env(monkeypatch, lambda opts, d: d)
+    latest = {"e": "2026-12-15", "t": "2026-12-10T10:00:00"}
+    st = _Stub()
+    f._driver_cycle(st, "NIFTY", latest, None, [26000.0, 26100.0, 26200.0], 26100.0, 5,
+                    None, "", {})
+    assert seen["ks"] == [25000.0, 25100.0, 25200.0]
+    assert "strikes 100 pts apart" in st.all
+    # 'listed' on request: every listed strike nearest the index
+    seen = _cycle_env(monkeypatch, lambda opts, d: "listed")
+    f._driver_cycle(_Stub(), "NIFTY", latest, None, [26000.0, 26100.0, 26200.0], 26100.0, 5,
+                    None, "", {})
+    assert seen["ks"] == [25050.0, 25100.0, 25150.0]
+    # a stale remembered gap (not offered for this cycle) falls back to the page's
+    seen = _cycle_env(monkeypatch, lambda opts, d: 25)
+    f._driver_cycle(_Stub(), "NIFTY", latest, None, [26000.0, 26100.0, 26200.0], 26100.0, 5,
+                    None, "", {})
+    assert seen["ks"] == [25000.0, 25100.0, 25200.0]
+
+
+def test_page_expiry_keeps_page_ladder_unless_another_gap_is_picked(monkeypatch):
+    latest = {"e": EXP.isoformat(), "t": "2026-11-06T09:35:00"}
+    df = f.frame(_session(20))
+    seen = _cycle_env(monkeypatch, lambda opts, d: d)
+    f._driver_cycle(_Stub(), "NIFTY", latest, df, [25000.0, 25200.0], 25000.0, 5, None, "", {})
+    assert seen["ks"] == [25000.0, 25200.0]                   # the page's own ladder
+    seen = _cycle_env(monkeypatch, lambda opts, d: "listed")
+    f._driver_cycle(_Stub(), "NIFTY", latest, df, [25000.0, 25200.0], 25000.0, 5, None, "", {})
+    assert seen["ks"] == [25050.0, 25100.0]                   # re-cut on the listed grid
+
+
+def test_driver_cycle_without_cycles_says_so(monkeypatch):
+    monkeypatch.setattr(f, "expiry_cycles", lambda code, day: [])
+    st = _Stub()
+    f._driver_cycle(st, "NIFTY", {"e": EXP.isoformat(), "t": "2026-11-06T09:35:00"},
+                    f.frame(_session(5)), [25000.0], 25000.0, 5, None, "", {})
+    assert not st.specs and "No expiry cycle" in st.all
 
 
 # ── a chart's own Time block beside its Window switch (user, 8 Dec 2026) ─────────────────
@@ -3888,7 +4093,7 @@ def test_index_window_blocks_sit_on_the_joined_axis_with_the_date():
     d1["t"] = d1["t"] - pd.Timedelta(days=1)
     ix = f.index_window_blocks(pd.concat([d1, d2]), [dt.date(2026, 12, 7), dt.date(2026, 12, 8)], 15)
     assert list(ix["day"]) == ["2026-12-07", "2026-12-08"]
-    assert ix["t"].iloc[0] == f.SYN0 and ix["t"].iloc[1] == f.SYN0 + pd.Timedelta(minutes=f.SESSION_MIN + 45)
+    assert ix["t"].iloc[0] == f.SYN0 and ix["t"].iloc[1] == f.SYN0 + pd.Timedelta(minutes=f.syn_slot(15))
     assert ix["o"].iloc[1] == 110                       # a session opens at its own first reading
     assert ix["hm"].iloc[1] == "08 Dec 09:15" and ix["span"].iloc[1].startswith("Tue 08 Dec")
 
@@ -3996,3 +4201,471 @@ def test_logged_expiries_disk_cache_survives_a_restart(tmp_path, monkeypatch):
     monkeypatch.setattr(f, "_EXPS", {})                            # a fresh process
     monkeypatch.setattr(f.im, "_load_jsonl", lambda p: (_ for _ in ()).throw(AssertionError))
     assert f.logged_expiries("NIFTY", day) == ["2026-10-20"]       # from expiries.json
+
+
+def test_day_oi_text_counts_each_day_from_its_own_close():
+    nd = pd.DataFrame(dict(
+        K=[25800.0] * 5,
+        day=["2026-12-10", "2026-12-10", "2026-12-11", "2026-12-11", "2026-12-11"],
+        eod=[False, False, True, False, False],
+        dC=[1000.0, 2000.0, 999999.0, 16800.0, -800.0],
+        dP=[-500.0, 0.0, 999999.0, -11700.0, np.nan],
+        c_oi=[11000.0, 13000.0, np.nan, 116800.0, np.nan],     # yesterday 10k, then 100k
+        p_oi=[9500.0, np.nan, np.nan, 188300.0, 188300.0]))    # yesterday 10k, then 200k
+    t = f.day_oi_text(nd)
+    assert t.iloc[0] == "Thu 10 Dec · calls +1.0k (+10%) · puts −500 (−5%) · net +1.5k (calls heavier)"
+    assert t.iloc[1] == "Thu 10 Dec · calls +3.0k (+30%) · puts −500 (−5%) · net +3.5k (calls heavier)"
+    assert t.iloc[2] == "—"                                    # the night link
+    # 11 Dec starts afresh; the night link adds nothing; a block with no call reading
+    # still gets the day's base; NaN step counts zero
+    assert t.iloc[3] == "calls +16.8k (+17%) · puts −11.7k (−6%) · net +28.5k (calls heavier)"
+    assert t.iloc[4] == "calls +16.0k (+16%) · puts −11.7k (−6%) · net +27.7k (calls heavier)"
+
+
+def test_day_oi_text_single_day_new_strike_and_no_oi():
+    nd = pd.DataFrame(dict(K=[100.0, 100.0, 200.0], eod=[False] * 3,
+                           dC=[500.0, 0.0, 300.0], dP=[0.0, 0.0, 0.0],
+                           c_oi=[500.0, 500.0, 900.0], p_oi=[50.0, 50.0, np.nan]))
+    t = f.day_oi_text(nd)
+    assert t.iloc[0] == "calls +500 · puts +0 (+0%) · net +500 (calls heavier)"   # listed today: no %
+    assert t.iloc[1] == "calls +500 · puts +0 (+0%) · net +500 (calls heavier)"
+    assert t.iloc[2] == "calls +300 (+50%) · puts +0 · net +300 (calls heavier)"  # strikes kept apart
+    nd2 = nd.drop(columns=["c_oi", "p_oi"])
+    assert f.day_oi_text(nd2).iloc[2] == "calls +300 · puts +0 · net +300 (calls heavier)"
+    assert f.day_oi_text(nd.iloc[:0]).empty
+
+
+def test_close_label_names_the_previous_session(monkeypatch):
+    monkeypatch.setattr(f, "prev_session", lambda code, d: dt.date(2026, 12, 4))
+    assert f.close_label("NIFTY", dt.date(2026, 12, 7)) == "Fri 04 Dec close (15:30)"
+    monkeypatch.setattr(f, "prev_session", lambda code, d: None)       # archive unreadable
+    assert f.close_label("NIFTY", dt.date(2026, 12, 7)) == "Fri 04 Dec close (15:30)"
+    assert f.close_label("NIFTY", dt.date(2026, 12, 8)) == "Mon 07 Dec close (15:30)"
+
+
+# ── futures: Pick a cycle + the 'OI ± today' row (user, 11 Dec 2026) ─────────────────────
+def _fut_multi(d, near_base, near_end, far_base, far_end, e1=FE, e2=FE2, n=12):
+    rows = []
+    for i in range(n):
+        t = pd.Timestamp(f"{d} 09:16") + pd.Timedelta(minutes=30 * i)
+        a = near_base + (near_end - near_base) * i / (n - 1)
+        b = far_base + (far_end - far_base) * i / (n - 1)
+        rows.append({"t": t.strftime("%Y-%m-%dT%H:%M:00"), "s": 24_950.0,
+                     "F": {e1: [25_000.0 + i, 24_990.0, a, a - near_base, 1_000.0],
+                           e2: [25_200.0 + i, 25_190.0, b, b - far_base, 100.0]}})
+    return rows
+
+
+def test_fut_cycles_split_own_month_from_before(monkeypatch):
+    days = [dt.date(2026, 11, 20), dt.date(2026, 11, 23), dt.date(2026, 11, 26),
+            dt.date(2026, 11, 27)]
+    logs = {days[0]: _fut_multi("2026-11-20", 1e5, 1e5, 2e4, 2e4, "2026-11-23", FE),
+            days[1]: _fut_multi("2026-11-23", 1e5, 9e4, 2e4, 2e4, "2026-11-23", FE),
+            days[2]: _fut_multi("2026-11-26", 1e5, 1e5, 9e3, 9e3, FE, FE2),
+            days[3]: _fut_multi("2026-11-27", 1e5, 1e5, 9e3, 9e3, FE, FE2)}
+    monkeypatch.setattr(f, "logged_days", lambda code: sorted(days, reverse=True))
+    monkeypatch.setattr(f, "_fut_day_rows",
+                        lambda code, d, rows, day: f.fut_clean(logs[d], d))
+    cyc = {c["e"]: c for c in f.fut_cycles("NIFTY", days[-1])}
+    assert list(cyc) == [FE2, FE, "2026-11-23"]                     # newest first
+    nov, dec, jan = cyc["2026-11-23"], cyc[FE], cyc[FE2]
+    assert nov["sessions"] == days[:2] and nov["start"] == 0 and nov["partial"]
+    # December: 20 / 23 Nov as the next month ('before'), its own month from 26 Nov
+    assert dec["sessions"] == days and dec["start"] == 2 and dec["prev"] == days[1]
+    assert jan["upcoming"] and jan["start"] == len(jan["sessions"]) == 2
+    lab = f.cycle_label(dec, days[-1])
+    assert "monthly · running · 2 sessions 26 Nov–27 Nov (+2 before)" in lab
+    assert "upcoming" in f.cycle_label(jan, days[-1])
+
+
+def test_fut_day_text_dot_pct_day_and_since():
+    g = pd.DataFrame(dict(d_level=[1_000.0, -500.0, 0.0, np.nan],
+                          oi=[101_000.0, 99_500.0, 50_000.0, 1.0],
+                          day=["2026-12-10", "2026-12-11", "2026-12-11", "2026-12-11"]))
+    t = f.fut_day_text(g)                                      # no states: no dot
+    assert t.iloc[0] == "Thu 10 Dec · +1,000 (+1.0%)"           # an earlier session: dated
+    assert t.iloc[1] == "−500 (−0.5%)" and t.iloc[2] == "+0 (+0.0%)"
+    assert t.iloc[3] == "—"
+    # Today frame: level only, no day; the close it counts from at the end
+    t = f.fut_day_text(pd.DataFrame(dict(level=[5_706.0], oi=[183_000.0])),
+                       "Thu 10 Dec close (15:30)")
+    assert t.iloc[0] == "+5,706 (+3.2%) · since Thu 10 Dec close (15:30)"
+    assert f.fut_day_text(pd.DataFrame(dict(level=[1.0]))).iloc[0] == "+1"   # no OI: no %
+    assert f.fut_day_text(pd.DataFrame(columns=["level"])).empty
+
+
+def test_fut_day_text_dot_is_the_days_position_not_the_sign():
+    # short build-up 900 then short covering 100: OI up, bearish so far (🔴); a hole counts
+    # nothing; the next day starts afresh
+    g = pd.DataFrame(dict(d_level=[900.0, 800.0, 850.0, 50.0],
+                          d_oi=[900.0, -100.0, 50.0, 50.0], lean=[-1, 1, 0, 1],
+                          kind=["Short build-up", "Short covering", f.FUT_HOLE_KIND,
+                                "Long build-up"],
+                          oi=[90_900.0, 90_800.0, 90_850.0, 90_900.0],
+                          day=["2026-12-11"] * 3 + ["2026-12-14"]))
+    t = f.fut_day_text(g)
+    assert t.iloc[0] == "Fri 11 Dec · 🔴 +900 (+1.0%) · bearish"
+    assert t.iloc[1] == "Fri 11 Dec · 🔴 +800 (+0.9%) · bearish"
+    assert t.iloc[2].startswith("Fri 11 Dec · 🔴 +850")
+    assert t.iloc[3] == "🟢 +50 (+0.1%) · bullish"
+    mixed = g.assign(d_oi=[100.0, -95.0, 0.0, 0.0], lean=[-1, 1, 0, 0])
+    assert "⚪" in f.fut_day_text(mixed).iloc[1] and "mixed" in f.fut_day_text(mixed).iloc[1]
+
+
+def test_fut_tip_cols_compact_lines():
+    g = pd.DataFrame(dict(state=["Short build-up", "Quiet"], effect=["price down", "—"],
+                          level=[785.0, 800.0], d_oi=[274.0, 15.0], px=[26_030.4, 26_031.0],
+                          d_px=[-11.6, np.nan]))
+    c = f.fut_tip_cols(g, "candle", "Fri 11 Dec close (15:30)", (-4219.0, "Wed 25 Nov close",
+                                                                 "cycle start"))
+    assert c["t_eff"].tolist() == ["Short build-up · price down", "Quiet"]
+    assert c["t_lvl"].iloc[0] == "−3,434 since Wed 25 Nov close (cycle start) · +274 this candle"
+    assert c["t_px"].tolist() == ["26,030.4 · −11.6 in candle", "26,031.0"]
+    c2 = f.fut_tip_cols(g, "block", "X close")
+    assert c2["t_lvl"].iloc[0] == "+785 since X close · +274 this block"
+    g3 = pd.DataFrame(dict(state=["Quiet"] * 3, level=[883.0, 50.0, 60.0], d_oi=[1.0] * 3,
+                           d_level=[883.0, 50.0, 60.0], oi=[181_438.0, 187_742.0, np.nan],
+                           day=["2026-12-14", "2026-12-10", "2026-12-10"]))
+    c3 = f.fut_tip_cols(g3, "candle", "Fri 11 Dec close (15:30)",
+                        day_close={"2026-12-14": "Fri 11 Dec close (15:30)",
+                                   "2026-12-10": "Wed 09 Dec close (15:30)"})
+    assert c3["t_oi"].tolist() == [
+        "181,438 contracts open · +883 today", "187,742 contracts open · +50 today", "—"]
+    titles = [t.to_dict()["title"] for t in f.fut_tip("candle", True)]
+    assert "total OI at candle end" in titles
+    assert len(titles) == 12 and "candle O·H·L·C" not in titles
+    assert "index, same span" in titles and "contract listed (OI from 0)" in titles
+    assert {"1st third", "2nd third", "last third"} <= set(titles)
+    th = f.fut_tip("candle", True, "Nifty 50", ["1st third (Fri 23 Oct – Sun 08 Nov)", "b", "c"])
+    assert th[7].to_dict()["title"] == "1st third (Fri 23 Oct – Sun 08 Nov)"
+    assert len(f.fut_tip("block", False)) == 12
+    assert f.fut_tip("block", False, "Nifty 50")[3].to_dict()["title"] == "Nifty 50, same span"
+
+
+def test_fut_pick_a_cycle_draws_one_contract(monkeypatch):
+    s1 = _sess("2026-12-03", 100_000.0, 103_000.0)
+    s2 = _sess("2026-12-04", 101_500.0, 102_500.0)
+    monkeypatch.setattr(f, "close_label", lambda code, d: f"X{d:%d} close (15:30)")
+    monkeypatch.setattr(f, "fut_track", lambda code, day: {})
+    for style in f.FUT_STYLES:
+        st = _Stub()
+        f._fut_window_chart(st, "NIFTY", dt.date(2026, 12, 4), s2, 5, None, style, f.DRV_PICK,
+                            sess=[(dt.date(2026, 12, 3), s1), (dt.date(2026, 12, 4), s2)],
+                            only=FE)
+        spec = json.dumps(st.specs, ensure_ascii=False)
+        unit = "candle" if style == "Candles" else "block"
+        assert len(st.specs) == 2 and "EOD" in spec
+        assert f"OI ± today, up to this {unit}" in spec and "since X03 close (15:30) ·" in spec
+        assert "2 sessions of the 29 Dec 2026 contract joined" in st.all
+        assert "live OI change since X03 close (15:30)" in st.all
+    # one session is enough when picked
+    st = _Stub()
+    f._fut_window_chart(st, "NIFTY", dt.date(2026, 12, 4), s2, 5, None, "Line", f.DRV_PICK,
+                        sess=[(dt.date(2026, 12, 4), s2)], only=FE)
+    assert len(st.specs) == 2 and "1 session of the 29 Dec 2026 contract shown" in st.all
+
+
+def test_fut_cycle_box_defaults_to_the_running_contract(monkeypatch):
+    s1 = _sess("2026-12-03", 100_000.0, 103_000.0)
+    s2 = _sess("2026-12-04", 101_500.0, 102_500.0)
+    cyc = [dict(e=FE2, sessions=[dt.date(2026, 12, 3)], start=1, prev=dt.date(2026, 12, 29),
+                upcoming=True, partial=False, monthly=True),
+           dict(e=FE, sessions=[dt.date(2026, 12, 3), dt.date(2026, 12, 4)], start=0,
+                prev=dt.date(2026, 11, 23), upcoming=False, partial=False, monthly=True)]
+    monkeypatch.setattr(f, "fut_cycles", lambda code, day, rows=None: cyc)
+    monkeypatch.setattr(f, "trading_days", lambda code, a, b: [dt.date(2026, 12, 2),
+                                                              dt.date(2026, 12, 3),
+                                                              dt.date(2026, 12, 4)])
+    monkeypatch.setattr(f, "_fut_day_rows", lambda code, d, rows, day:
+                        s1 if d == dt.date(2026, 12, 3) else s2)
+    picked = {}
+    monkeypatch.setattr(f, "_pick", lambda st, w, kind, key, label, opts, default, **k:
+                        picked.setdefault(label, default) if label == "Contract (expiry)"
+                        else f.BLK_AUTO)
+    seen = {}
+    monkeypatch.setattr(f, "_fut_window_chart", lambda *a, **k: seen.update(k))
+    st = _Stub()
+    f._fut_cycle(st, "NIFTY", dt.date(2026, 12, 4), s2, 5, None, "Line")
+    assert picked["Contract (expiry)"] == FE and seen["only"] == FE      # the nearest, not Jan
+    assert [d for d, _ in seen["sess"]] == [dt.date(2026, 12, 3), dt.date(2026, 12, 4)]
+    assert "Wed 02 Dec" in st.all                                 # a missed session named
+    # a remembered contract from another index falls back
+    monkeypatch.setattr(f, "_pick", lambda *a, **k: "2025-01-01")
+    f._fut_cycle(_Stub(), "NIFTY", dt.date(2026, 12, 4), s2, 5, None, "Line")
+    assert seen["only"] == FE
+    # the upcoming contract says so
+    monkeypatch.setattr(f, "_pick", lambda *a, **k: FE2)
+    st = _Stub()
+    f._fut_cycle(st, "NIFTY", dt.date(2026, 12, 4), s2, 5, None, "Line")
+    assert seen["only"] == FE2 and "Upcoming contract" in st.all
+
+
+# ── joined views back to back, one chart per strike (user, 12 Dec 2026) ──────────────────
+def test_syn_slot_puts_sessions_back_to_back():
+    # whole blocks of a session, nothing more: the next day's first block opens where this
+    # day's last block sits, so the night is a vertical jump
+    assert [f.syn_slot(m) for m in (5, 15, 30, 60)] == [375, 375, 390, 420]
+    for m in (5, 15, 30, 60):
+        last = f._syn(pd.Timestamp("2026-12-10 09:15") + pd.Timedelta(minutes=(f.syn_slot(m) // m - 1) * m),
+                      0, dt.date(2026, 12, 10), f.syn_slot(m))
+        nxt0 = f._syn(pd.Timestamp("2026-12-11 09:15"), 1, dt.date(2026, 12, 11), f.syn_slot(m)) \
+            - pd.Timedelta(minutes=m)
+        assert last == nxt0, m
+    b = f.day_bounds(3, 30)
+    assert b == [f.SYN0 + pd.Timedelta(minutes=375), f.SYN0 + pd.Timedelta(minutes=765)]
+    assert f.day_bounds(1, 30) == [] and f._day_rules([], None, None) is None
+
+
+def test_joined_strike_panels_one_chart_each_with_day_rules(monkeypatch):
+    _opt_frames(monkeypatch)
+    monkeypatch.setattr(f, "_pick", lambda st, w, kind, key, label, opts, default, **k:
+                        f.BLK_AUTO if label == "Time block" else "Candles")
+    monkeypatch.setattr(f, "opt_sessions", lambda code, day, e, w: [D1, D2])
+    latest = {"e": EXP.isoformat(), "t": f"{D2}T10:00:00"}
+    st = _Stub()
+    ks = [25000.0, 25100.0, 25200.0]
+    f._driver_window(st, "NIFTY", latest, f.frame(_session(20)), ks, 25100.0, 15, None, "",
+                     {}, "2 sessions")
+    assert len(st.specs) == 3                                   # one chart per strike
+    for sp in st.specs:
+        assert "facet" not in sp and sp["title"]["text"].split(" ")[0] in ("25,000", "25,100",
+                                                                          "25,200")
+        txt = json.dumps(sp)
+        assert '"tb"' in txt                                    # the day boundary rule
+        assert "ixday" not in txt                               # the index line is one line
+        assert "!datum.eod" in txt                              # night rows not hover bands
+    rows = [r for sp in st.specs for d in sp.get("datasets", {}).values() for r in d]
+    night = [r for r in rows if r.get("eod")]
+    assert night and all(r["t0"] <= r["t"] for r in night)
+
+
+def test_wall_box_pins_the_strike_grid_only_when_on():
+    import contextlib as _cl
+
+    class _W:
+        def __init__(self, on):
+            self.on, self.md, self.keys = on, [], []
+
+        def container(self, key=None):
+            self.keys.append(key)
+            return _cl.nullcontext()
+
+        def toggle(self, label, key=None, help=None):
+            self.keys.append(key)
+            return self.on
+
+        def markdown(self, s, unsafe_allow_html=False):
+            self.md.append(s)
+
+    w = _W(True)
+    box, on = f._wall_box(w, "drv_Candles_This cycle")
+    assert on and len(w.md) == 1
+    assert "position:fixed" in w.md[0]
+    assert " " not in w.keys[0] and w.keys[0].endswith("_box")
+    assert f".st-key-{w.keys[0]} " in w.md[0]
+    off = _W(False)
+    assert f._wall_box(off, "drv_Line")[1] is False and off.md == []
+    assert f._wall_box(object(), "drv_Line")[1] is False      # stub without widgets
+
+
+def test_drop_legends_clears_field_legends_only():
+    spec = {"layer": [
+        {"encoding": {"color": {"field": "effect", "legend": {"orient": "bottom"}},
+                      "strokeDash": {"condition": {"test": "x", "value": [4, 4]},
+                                     "value": [1, 0]}}},
+        {"layer": [{"encoding": {"fill": {"field": "effect"}, "x": {"field": "t"}}}]}],
+        "datasets": {"ds0": b"..."}}
+    f._drop_legends(spec)
+    assert spec["layer"][0]["encoding"]["color"]["legend"] is None
+    assert "legend" not in spec["layer"][0]["encoding"]["strokeDash"]
+    assert spec["layer"][1]["layer"][0]["encoding"]["fill"]["legend"] is None
+    assert "legend" not in spec["layer"][1]["layer"][0]["encoding"]["x"]
+
+
+def test_fut_wall_view_puts_both_panels_in_the_pinned_box(monkeypatch):
+    s1 = _sess("2026-12-03", 100_000.0, 103_000.0)
+    s2 = _sess("2026-12-04", 101_500.0, 102_500.0)
+    monkeypatch.setattr(f, "close_label", lambda code, d: f"X{d:%d} close (15:30)")
+    monkeypatch.setattr(f, "fut_track", lambda code, day: {})
+    seen = {}
+
+    class _Box(_Stub):
+        pass
+
+    def _wall(st, key, label="", more=""):
+        seen["key"], seen["label"] = key, label
+        return _Box(), True
+    monkeypatch.setattr(f, "_wall_box", _wall)
+    st = _Stub()
+    f._fut_window_chart(st, "NIFTY", dt.date(2026, 12, 4), s2, 5, None, "Candles", f.DRV_PICK,
+                        sess=[(dt.date(2026, 12, 3), s1), (dt.date(2026, 12, 4), s2)], only=FE)
+    assert seen["key"].startswith("futw_NIFTY_Candles") and "contracts" in seen["label"]
+    spec = json.dumps(st.specs)
+    assert f'"height": {f.FUT_WALL_OI}' in spec and f'"height": {f.FUT_WALL_PX}' in spec
+
+
+def test_syn_axis_short_names_and_greedy_on_a_long_window():
+    d0 = dt.date(2026, 11, 26)
+    many = [(d0 + dt.timedelta(days=i), []) for i in range(21)]
+    ax = f._syn_axis(many, 60).to_dict()
+    assert ax["labelOverlap"] == "greedy" and "26 Nov" in ax["labelExpr"]
+    assert "Thu 26 Nov" not in ax["labelExpr"]
+    few = f._syn_axis(many[:3], 30).to_dict()
+    assert few["labelOverlap"] is False and "Thu 26 Nov" in few["labelExpr"]
+
+
+def test_day_oi_text_net_says_which_side_added_more_without_a_dot():
+    nd = pd.DataFrame(dict(K=[100.0, 100.0, 100.0], eod=[False] * 3,
+                           dC=[1300.0, 0.0, 57000.0], dP=[58300.0, 0.0, 0.0]))
+    t = f.day_oi_text(nd)
+    assert t.iloc[0] == "calls +1.3k · puts +58.3k · net −57.0k (puts heavier)"
+    assert t.iloc[2] == "calls +58.3k · puts +58.3k · net +0 (even)"
+
+
+def test_add_cycle_level_counts_from_the_cycle_start(monkeypatch):
+    d1, d2, d3 = dt.date(2026, 12, 9), dt.date(2026, 12, 10), dt.date(2026, 12, 11)
+    frames = {d1: "f1", d2: "f2", d3: "f3"}
+    # official 'yesterday' calls − puts per session: 8 Dec close 1,000; 10 Dec close −4,000
+    ends = {"f1": {100.0: dict(base=1000.0)},
+            "f2": {100.0: dict(base=-2000.0), 200.0: dict(base=50.0)},
+            "f3": {100.0: dict(base=-4000.0), 200.0: dict(base=0.0), 300.0: dict(base=7.0)}}
+    monkeypatch.setattr(f, "opt_sessions", lambda code, day, e, w: [d1, d2, d3])
+    monkeypatch.setattr(f, "_opt_day_frame", lambda code, d, e, tdf, day: frames[d])
+    monkeypatch.setattr(f, "_net_ends", lambda df, ks: {k: v for k, v in ends[df].items()
+                                                        if k in ks})
+    monkeypatch.setattr(f, "close_label", lambda code, d: f"X{d:%d} close")
+    nd = pd.DataFrame(dict(K=[100.0, 200.0, 300.0], level=[-500.0, 10.0, 3.0],
+                           step=[1.0, 1.0, 1.0]))
+    out = f.add_cycle_level(nd, "NIFTY", d3, "2026-12-15", [100.0, 200.0, 300.0], "f3")
+    assert out["cyc_level"].iloc[0] == -500.0 + (-4000.0 - 1000.0)
+    assert out["cyc_since"].iloc[0] == "X09 close"
+    assert out["cyc_level"].iloc[1] == 10.0 + (0.0 - 50.0)     # from its own first session
+    assert out["cyc_since"].iloc[1] == "X10 close"
+    assert pd.isna(out["cyc_level"].iloc[2])                   # new today: since yesterday
+    tip = f.driver_tip_text(out, False, "X10 close (15:30)")
+    assert tip["t_net"].iloc[0] == "−5.5k since X09 close (cycle start) · +1 this block"
+    assert tip["t_net"].iloc[2] == "+3 since X10 close (15:30) · +1 this block"
+    # an upcoming cycle (today not in it) keeps 'since yesterday'
+    monkeypatch.setattr(f, "opt_sessions", lambda code, day, e, w: [])
+    assert f.add_cycle_level(nd, "NIFTY", d3, "2026-12-22", [100.0], "f3")["cyc_level"].isna().all()
+    # the cycle's first session: same close, labelled as the start
+    monkeypatch.setattr(f, "opt_sessions", lambda code, day, e, w: [d3])
+    one = f.add_cycle_level(nd, "NIFTY", d3, "2026-12-15", [100.0, 200.0, 300.0], "f3")
+    assert one["cyc_level"].iloc[0] == -500.0 and one["cyc_since"].iloc[0] == "X11 close"
+
+
+def test_day_oi_text_net_dot_follows_the_position_not_the_sign():
+    # put writing (bullish) heavier than call writing (bearish): net negative but 🟢
+    nd = pd.DataFrame(dict(K=[100.0] * 3, eod=[False] * 3,
+                           dC=[1000.0, 300.0, 0.0], dP=[50000.0, 8000.0, 0.0],
+                           bull=[49000.0, 7700.0, 0.0], moved=[51000.0, 8300.0, 0.0]))
+    t = f.day_oi_text(nd)
+    assert t.iloc[0] == "calls +1.0k · puts +50.0k · net 🟢 −49.0k (puts heavier · bullish)"
+    assert t.iloc[2].endswith("net 🟢 −56.7k (puts heavier · bullish)")   # running total
+    # call writing heavier: net positive but 🔴; a near-even tally: ⚪ mixed
+    nd2 = nd.assign(dC=[50000.0, 0.0, 0.0], dP=[1000.0, 0.0, 0.0],
+                    bull=[-49000.0, 0.0, 0.0], moved=[51000.0, 0.0, 0.0])
+    assert f.day_oi_text(nd2).iloc[0].endswith("net 🔴 +49.0k (calls heavier · bearish)")
+    nd3 = nd2.assign(bull=[-3000.0, 0.0, 0.0])
+    assert f.day_oi_text(nd3).iloc[0].endswith("net ⚪ +49.0k (calls heavier · mixed)")
+
+
+def test_fut_spot_market_and_listing_lines():
+    rows = {"2026-12-14": [dict(t="2026-12-14T09:16:00", s=25_900.0),
+                           dict(t="2026-12-14T09:19:30", s=25_910.0),
+                           dict(t="2026-12-14T09:21:00", s=None),
+                           dict(t="2026-12-14T09:31:00", s=25_950.0)]}
+    g = pd.DataFrame(dict(block=pd.to_datetime(["2026-12-14 09:15", "2026-12-14 09:20",
+                                                "2026-12-14 09:30", "2026-12-14 09:40"])))
+    sp = f.fut_spot(g, rows, 5, dt.date(2026, 12, 14))
+    assert sp.iloc[0] == 25_910.0 and pd.isna(sp.iloc[1])     # no index reading in 09:20
+    assert sp.iloc[2] == 25_950.0 and pd.isna(sp.iloc[3])
+    c = f.fut_market_cols(g, sp, "Nifty 50", 25_819.25, "Wed 25 Nov close (15:30)",
+                          dt.date(2026, 9, 30), 22_716.2)
+    assert c["t_mkt"].iloc[0] == "+90.8 pts (+0.35%) since Wed 25 Nov close (15:30) · 25,910.0 at end"
+    assert c["t_mkt"].iloc[1] == "—"
+    assert c["t_lst"].iloc[0] == "Wed 30 Sep 2026 (OI started at 0) · Nifty 50 +3,193.8 pts (+14.06%) since"
+    assert c["t_lst"].iloc[1] == "Wed 30 Sep 2026 (OI started at 0)"
+    none = f.fut_market_cols(g, sp, "Nifty 50", None, "x", None, None)
+    assert none["t_mkt"].iloc[0] == "25,910.0 at end" and none["t_lst"].iloc[0] == "—"
+    assert f._ix_move(25_000.0, 25_100.0) == "−100.0 pts (−0.40%)"
+
+
+def test_fut_thirds_split_the_life_and_name_it():
+    d = [dt.date(2026, 11, 2) + dt.timedelta(days=i) for i in range(8)]
+    life = dict(dates=d, oi=[650.0 * x for x in (10, 20, 30, 30, 20, 25, 40, 50)],
+                px=[100.0, 101, 102, 101, 99, 98, 100, 103], base_px=100.0,
+                prev_e=dt.date(2026, 11, 5))
+    t3 = f.fut_thirds(life, 60.0, 104.0, 650.0)          # 9 sessions with the candle's own
+    assert t3[0] == ("Mon 02 Nov – Wed 04 Nov", "3 sessions · OI +30 · +2.0 pts (+2.00%) · "
+                     "🟢 long build-up · roll (05 Nov expiry)")   # roll = 5 sessions to 05 Nov
+    assert t3[1][0] == "Thu 05 Nov – Sat 07 Nov"
+    assert t3[1][1].startswith("3 sessions · OI −5 · −4.0 pts (−3.92%) · 🔴 long unwinding")
+    assert t3[2] == ("Sun 08 Nov – now", "3 sessions · OI +35 · +6.0 pts (+6.12%) · "
+                     "🟢 long build-up")
+    # a later expiry not yet passed: no roll; under 3 sessions: one run each
+    one = dict(life, dates=d[:1], oi=[6500.0], px=[100.0], prev_e=dt.date(2026, 12, 29))
+    t2 = f.fut_thirds(one, 12.0, 100.1, 650.0)
+    assert t2[0] == ("Mon 02 Nov", "1 session · OI +10 · +0.0 pts (+0.00%) · ⚪ OI added, "
+                     "index flat")
+    assert t2[1][0] == "today" and t2[2] == ("", "—")
+    g = pd.DataFrame(dict(t_r1=["A", "Mon 02 Nov – Wed 04 Nov"], t_r2=["", "x"], t_r3=["", ""]))
+    assert f.third_titles(g) == ["1st third (Mon 02 Nov – Wed 04 Nov)", "2nd third (x)",
+                                 "last third"]
+
+
+def test_fut_thirds_window_opens_a_month_before_the_cycle():
+    d = [dt.date(2026, 10, 20) + dt.timedelta(days=i) for i in range(10)]   # 20..29 Oct
+    life = dict(dates=d, oi=[650.0 * x for x in range(10, 20)], px=[100.0 + i for i in range(10)],
+                base_px=99.0, prev_e=dt.date(2026, 11, 23))
+    assert f.fut_window_start(life) == dt.date(2026, 10, 23)
+    t3 = f.fut_thirds(life, 21.0, 110.0, 650.0, start=f.fut_window_start(life))
+    # 23..29 Oct archived + the candle = 8 sessions: 3 / 3 / 2, counted from the 22 Oct close
+    assert t3[0][0] == "Fri 23 Oct – Sun 25 Oct" and t3[0][1].startswith("3 sessions · OI +3 · +3.0 pts")
+    assert t3[2][0] == "Thu 29 Oct – now" and t3[2][1].startswith("2 sessions · OI +3 · ")
+    assert f.fut_window_start(dict(dates=d, prev_e=None)) == d[0]   # no earlier contract
+
+
+def test_price_note_puts_the_level_on_the_marked_panels(monkeypatch):
+    monkeypatch.setattr(f, "prev_close", lambda code, d: 25_931.50)
+    latest = {"o": 26_017.20, "u": 25_861.95, "t": "2026-12-15T10:00:00", "e": "2026-12-15"}
+    ks = [25_800.0, 25_900.0, 26_000.0]
+    _, tags = f.price_note("NIFTY", latest, ks, pd.Timestamp("2026-12-15 10:01"))
+    assert tags[25_900.0] == " ◀ now 25,861.95"
+    assert tags[f.NOW_D] == pytest.approx(-69.55)              # from YESTERDAY's close
+    assert tags[f.OPEN_TAG] == " open 26,017.20" and f.OPEN_D not in tags   # no gap figure
+    assert f._star_segs(25_900.0, 26_000.0, tags) == [
+        ("25,900", None), (" ◀ now 25,861.95", None), (" (−69.55)", f.DN_TXT)]
+    assert f._star_segs(26_000.0, 26_000.0, tags) == [("26,000", None),
+                                                      (" ★ open 26,017.20", None)]
+    assert f._title_layers(f._star_segs(26_000.0, 26_000.0, tags)) is None  # plain title
+    assert f._star_tag(25_900.0, 25_900.0, tags) == (" ★ open 26,017.20"
+                                                     " ◀ now 25,861.95 (−69.55)")
+    assert f._star_tag(25_800.0, 26_000.0, tags) == ""
+    assert f._title_layers([("25,800", None)]) is None         # plain: the Vega title
+    hl = f._title_layers(f._star_segs(25_900.0, 26_000.0, tags)).to_dict()
+    w, c = hl["layer"]
+    assert w["mark"]["align"] == "right" and c["mark"]["align"] == "left"
+    assert c["mark"]["fontSize"] > w["mark"]["fontSize"]          # the change a bit bigger
+    assert c["encoding"]["x"]["value"] == {"expr": "width / 2 + datum.off + 5"}
+    vals = hl["datasets"][next(iter(hl["datasets"]))]
+    assert vals[0]["m"] == "25,900 ◀ now 25,861.95" and vals[0]["dl"] == "(−69.55)"
+
+
+def test_stable_spec_data_hash_changes_with_the_values_not_the_spec():
+    """Streamlit's browser swaps a dataset only when counts/bytes/column names change: a
+    same-length new value ('(−26.15)' → '(−31.40)') must still change the column names, while
+    the spec text stays the same (15 Dec 2026)."""
+    import altair as alt
+    import pyarrow as pa
+    def spec(v):
+        ch = alt.Chart(pd.DataFrame([dict(dl=v, off=30.5)])).mark_text().encode(text="dl:N")
+        s = f.stable_spec(ch)
+        cols = pa.ipc.open_stream(s.pop("datasets")["ds0"]).read_all().column_names
+        return json.dumps(s, sort_keys=True), cols
+    a, ca = spec("(−26.15)")
+    b, cb = spec("(−31.40)")
+    c, cc = spec("(−26.15)")
+    assert a == b                                       # same spec text → hover survives
+    assert ca != cb and ca == cc                        # names follow the values
+    assert ca[:2] == ["dl", "off"]

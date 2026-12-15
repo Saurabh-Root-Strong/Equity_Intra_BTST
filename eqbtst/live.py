@@ -267,7 +267,18 @@ def _calls_roll() -> None:
     first call of a process -- adopt the file's numbers if they are today's."""
     today = dt.date.today().isoformat()
     if _CALLS.get("date") == today:
+        # Another process / module copy may be the one spending (Streamlit's R leaves the
+        # capture thread in the OLD copy of this module): re-read the file every few seconds
+        # and adopt a higher count, or the page's meter froze at '0 used' all day
+        # (11 Dec 2026: 22 calls on disk, meter 0).
+        if time.time() - _FLUSH.get("read", 0.0) >= 5.0:
+            _FLUSH["read"] = time.time()
+            disk = _read_calls_file()
+            if disk.get("date") == today and int(disk.get("calls") or 0) > int(
+                    _CALLS.get("calls") or 0):
+                _CALLS.update(disk)
         return
+    _FLUSH["read"] = time.time()
     disk = _read_calls_file()
     _CALLS.clear()
     _CALLS.update(disk if disk.get("date") == today else _fresh_calls(today))
