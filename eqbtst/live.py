@@ -1949,6 +1949,107 @@ _MTF_FETCH_DAYS = 60           # calendar days of 15m history behind every resam
 _MTF_CACHE: dict = {}          # (sym, date, bucket5) -> {tf: structure}
 _SCAN_BARS: dict = {}          # sym -> the adjusted 15m frame mtf_structure last judged it on
 _DAILY_HIST: dict = {}         # date -> {sym: daily OHLC frame}  (one archive read per day)
+_DIVS: dict = {}               # date -> {sym: [(ex_date, dividend per share)]}; or (ts, {}) on failure
+
+
+def _dividends() -> dict:
+    """{symbol: [(ex_date Timestamp, dividend per share), ...]} for ex-dates in the last ~15
+    months and the coming week, from DCM's corp_actions (NSE's own list). One read per day.
+
+    WHY: adjust_corporate_actions only re-bases gaps >25% (splits, bonuses, demergers). A
+    DIVIDEND is a 1-5% step down on the ex-date, which is exactly the size of the >=2.5% floor
+    break the BREAK & RETEST rule acts on. Measured since Jul 2024: 39 ex-dates of >=2.5% in
+    this universe (HINDPETRO 4.9%, VEDL 4.4%, IOC 4.0%, COALINDIA, ONGC, and every big PSU
+    bank) — the PSU names that crowd the Positional list. Unadjusted, a name sitting on its
+    floor goes ex-dividend, "breaks" it by the payout, and is served SHORT as a retest.
+    A failed read (archive locked by the DCM app/sync) returns {} and is retried in 5 min —
+    the board then runs unadjusted, as it always did."""
+    today = dt.date.today()
+    hit = _DIVS.get(today)
+    if hit is not None:
+        return hit
+    fail = _DIVS.get("fail")
+    if fail and time.time() - fail < 300:
+        return {}
+    try:
+        con = data._connect()
+        try:
+            df = con.execute(
+                "SELECT symbol, ex_date, SUM(dividend) AS dv FROM corp_actions "
+                "WHERE kind = 'DIVIDEND' AND dividend > 0 AND ex_date >= ? AND ex_date <= ? "
+                "GROUP BY 1, 2",
+                [today - dt.timedelta(days=460), today + dt.timedelta(days=7)]).df()
+        finally:
+            con.close()
+    except Exception:
+        _DIVS["fail"] = time.time()
+        return {}
+    out: dict = {}
+    for s, ex, dv in df.itertuples(index=False):
+        out.setdefault(s, []).append((pd.Timestamp(ex), float(dv)))
+    _DIVS.clear()
+    _DIVS[today] = out
+    return out
+
+
+# Calendar days a horizon is held, keyed by its higher frame: a results date inside it means the
+# results gap, not the break-and-retest, decides the outcome. Today counts (results in session
+# or after the close hit an intraday or overnight hold the same way).
+_HOLD_DAYS_BY_HTF = {"1h": 0, "4h": 3, "1D": 7, "1W": 28}
+_EVT: dict = {}                # {"at": time, "df": events frame read from the cache file}
+
+
+def _results_in_hold(sym, htf: str):
+    """Earliest results/board-meeting date for `sym` in [today, today + hold], or None.
+    Reads events' CACHE FILE only (no network: this runs on every 5-second refresh); the live
+    snapshot's own guard keeps that file fresh. Missing/unreadable file -> None (no flag)."""
+    h = _HOLD_DAYS_BY_HTF.get(htf)
+    if h is None or not sym:
+        return None
+    try:
+        if _EVT.get("at") is None or time.time() - _EVT["at"] > 600:
+            from . import events as _ev
+            df = pd.read_csv(_ev.CACHE) if _ev.CACHE.exists() else pd.DataFrame()
+            if not df.empty:
+                df["date"] = pd.to_datetime(df["date"]).dt.date
+            _EVT.update(at=time.time(), df=df)
+        df = _EVT["df"]
+        if df.empty:
+            return None
+        lo = dt.date.today()
+        m = df[(df["symbol"] == sym) & (df["date"] >= lo) & (df["date"] <= lo + dt.timedelta(days=h))]
+        return m["date"].min() if not m.empty else None
+    except Exception:
+        return None
+
+
+def _div_adjust(frame: pd.DataFrame, sym: str) -> pd.DataFrame:
+    """Back-adjust OHLC for cash dividends whose ex-date falls INSIDE this frame: every bar
+    before the ex-date is scaled by (1 - dividend / that bar series' last close before the
+    ex-date). Same convention as a split adjustment, so a payout no longer reads as a break.
+    A frame with no ex-date inside it is returned unchanged (the same object)."""
+    evs = _dividends().get(sym)
+    if not evs or frame is None or frame.empty or "ts" not in frame.columns:
+        return frame
+    ts = pd.to_datetime(frame["ts"])
+    if getattr(ts.dt, "tz", None) is not None:
+        ts = ts.dt.tz_localize(None)
+    f = None
+    for ex, dv in sorted(evs):
+        before = ts < ex
+        if not before.any() or before.all():         # ex-date outside this frame
+            continue
+        src = f if f is not None else frame
+        last = float(src.loc[before[before].index[-1], "close"])
+        if not (last > 0) or not (0 < dv < 0.5 * last):
+            continue
+        k = 1.0 - dv / last
+        if f is None:
+            f = frame.copy()
+        for c in ("open", "high", "low", "close"):
+            if c in f.columns:
+                f.loc[before, c] = f.loc[before, c] * k
+    return frame if f is None else f
 
 
 def _daily_hist() -> dict:
@@ -2343,6 +2444,11 @@ def mtf_structure(sym: str) -> dict:
         # not broken anything yet, so the forming bar is dropped while the session runs.
         if frame is not None and len(frame) >= 5:
             _cf = frame.iloc[:-1] if (forming and _live_bar) else frame
+            # A dividend ex-date inside the frame is a 1-5% step that is not a break.
+            try:
+                _cf = _div_adjust(_cf, sym)
+            except Exception:
+                pass
             out[f"brk{tf}"] = _mtf_brk.htf_breaks(_cf["high"], _cf["low"], _cf["close"])
         # TOUCH-COUNTED S/R on this frame — computed here because this is the one place the
         # candles exist. Carrying the result means switching horizon later costs no fetch.
@@ -2552,7 +2658,14 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
     # useless: on any failure of that render-time call the stale default survived while the
     # header still advertised the horizon's settings — a silently mismatched column. Absent
     # beats wrong, and _cols() drops a missing column cleanly.
-    q = _fetch_quotes([fy_symbol(s) for s in uni.index])
+    _fy_uni = [fy_symbol(s) for s in uni.index]
+    q = _fetch_quotes(_fy_uni)
+    # Count THIS scan's gap from its own result. _QUOTE_GAP is one module global that every
+    # _fetch_quotes call overwrites -- the Nifty call on the next line, the 5-second live price
+    # loop and the index strip all run while this scan spends minutes on candles. Measured
+    # 16 Dec 2026: banner said "1 names MISSING" while all 265 of 265 had quoted; the 1 was
+    # some other call's one-symbol gap.
+    _quote_gap = sum(1 for s in _fy_uni if s not in q)
     _nf = _fetch_quotes([config.NIFTY_FYERS]).get(config.NIFTY_FYERS, {})
     idx_ret = _chp(_nf)
     if date is None and _nf.get("lp"):
@@ -2677,7 +2790,7 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
            # names that never even reached PHASE 1 because their /quotes chunk failed. These
            # are invisible everywhere else -- no row is built, so n_scanned already excludes
            # them and the board would look complete at a smaller size.
-           "n_quote_gap": int(_QUOTE_GAP[0]),
+           "n_quote_gap": int(_quote_gap),
            # names dropped as halted (zero day range) — a few are real halts; the guard above
            # keeps them all when it is the feed (first minute after the open)
            "n_zero_range": int(_dropped_zero), "feed_flat": _feed_flat}
@@ -3126,13 +3239,23 @@ def add_setup(board: pd.DataFrame, ltf: str, htf: str,
                              f"{htf} bar closes back inside by more than {_mtf_mod.BRK_FAIL_PCT:g}%.")
                 dirs[-1] = _dir = _rd
                 sides.append("LONG" if _rd == "UP" else "SHORT")
-                edges.append(_rtxt)
+                _ed = _results_in_hold(r.get("symbol"), htf)
+                edges.append(_rtxt + (f" · ⚠ RESULTS {_ed:%d %b} inside this hold — that gap "
+                                      f"decides the trade, not the chart" if _ed else ""))
                 ranks.append(_mtf_mod.TAG_RANK.get(_mtf_mod.BRK_TAG, 0))
                 locs.append(round(s["loc"], 2) if s.get("loc") is not None else np.nan)
                 continue
-            if _dir in _ruled and sd != "—":
+            if _dir in _ruled and sd != "—" and s["tag"] not in _mtf_mod.BRK_KEEP_TAGS:
                 sides.append("—")
                 edges.append(f"🔁 {_rtxt}" if _rtxt else "no higher-frame break")
+                ranks.append(_mtf_mod.TAG_RANK.get(s["tag"], 9))
+                locs.append(round(s["loc"], 2) if s.get("loc") is not None else np.nan)
+                continue
+            # BRK_KEEP_TAGS keep their side (user, 16 Dec); carry the rule's read on the note
+            # so "4h ceiling still unbroken, -1.3%" (JUBLFOOD) is on the row, not hidden.
+            if _dir in _ruled and sd != "—" and _rtxt and not (_gate and why):
+                sides.append(sd)
+                edges.append(f"🔁 {_rtxt}")
                 ranks.append(_mtf_mod.TAG_RANK.get(s["tag"], 9))
                 locs.append(round(s["loc"], 2) if s.get("loc") is not None else np.nan)
                 continue

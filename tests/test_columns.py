@@ -124,7 +124,7 @@ def test_entered_lands_before_ltp_in_the_universe_table():
     """Reproduces the real insertion against the real light_cols shape. Anchoring on `ltp`
     and re-reading its index per insert walks the anchor right as each insert shifts it,
     landing `at`/`since%` AFTER ltp -- which is the bug this pins."""
-    fno_cols = ["Fut Near", "Fut Next", "Opt Near", "Opt Next"]
+    fno_cols = ["Fut 1–2d", "Fut expiries", "Opt Near", "Opt Next"]
     light_cols = (["symbol", "sector", "sector tilt", "ltp", "day%"]
                   + ["setup", "deliv trend"] + fno_cols + ["carry"]
                   + ["loc", "at_wall", "sup", "sup_t", "res", "res_t", "headroom",

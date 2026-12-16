@@ -879,6 +879,26 @@ def _tf_scan(tf: str):
     return live.tf_scan(tf)
 
 
+_SLOT0 = 9 * 60 + 20            # first hourly auto re-scan, 09:20
+_SLOT_LAST = 15 * 60 + 20       # last one, 15:20 (the market closes at 15:30)
+
+
+def _hour_slot(t: dt.datetime | None = None) -> int:
+    """Which hourly re-scan slot a time falls in: -1 before 09:20, 0 for 09:20-10:19, 1 for
+    10:20-11:19 ... 6 from 15:20. A scan taken in a slot satisfies that slot."""
+    t = t or dt.datetime.now()
+    m = t.hour * 60 + t.minute
+    if m < _SLOT0:
+        return -1
+    return (min(m, _SLOT_LAST) - _SLOT0) // 60
+
+
+def _next_slot_txt(t: dt.datetime | None = None) -> str:
+    t = t or dt.datetime.now()
+    nxt = _SLOT0 + 60 * (_hour_slot(t) + 1)
+    return f"{nxt // 60:02d}:{nxt % 60:02d}" if nxt <= _SLOT_LAST else "tomorrow 09:20"
+
+
 @st.cache_data(show_spinner=False, max_entries=1)
 def _uni_scan(nonce: int, offhours: bool = False):
     # max_entries=1 CAPS MEMORY. There is deliberately no TTL (the nonce is the only trigger),
@@ -1253,12 +1273,11 @@ DELIV_HELP_SHORT = ("DELIVERY % — share of volume taken for delivery, not squa
 # F&O positioning columns. Tooltips live in fno.py beside the code that builds the labels,
 # so a label change and its explanation cannot drift apart (they have, twice, in this file).
 # Built from fno.COLS so the config can never drift out of step with the column list -- the
-# two have already disagreed once (the block vanished under a filter). Each expiry shows the
-# 1-DAY read then its CYCLE read, which is DCM's own ordering: backdrop beside today's move.
-# Futures carry the CYCLE read, options the 1-DAY read -- so the tooltips differ by
-# instrument, not by column name. See the block above fno.COLS for why.
-_FNO_HELP = {"Fut Near": fno.HELP_FUT_CYC, "Fut Next": fno.HELP_FUT_CYC,
-             "Opt Near": fno.HELP_OPT,     "Opt Next": fno.HELP_OPT}
+# two have already disagreed once (the block vanished under a filter). Futures = DCM's trend
+# stance table (next 1-2 days word + near/next/far stance, 16 Dec 2026); options = the 1-DAY
+# read per expiry. See the block above fno.COLS.
+_FNO_HELP = {"Fut 1–2d": fno.HELP_FUT_LEAN, "Fut expiries": fno.HELP_FUT_EXP,
+             "Opt Near": fno.HELP_OPT,       "Opt Next": fno.HELP_OPT}
 # `carry` rides with the F&O block: same instrument (the futures), same status
 # (CONTEXT, wired to no decision). It is a separate module because it is a SPREAD read
 # -- futures against cash -- not a positioning label. See arb.py for the measurement.
@@ -1287,7 +1306,7 @@ ARB_DN_AGE = st.column_config.NumberColumn(
 
 FNO_COLS = {
     c: st.column_config.TextColumn(
-        c, width="small" if c.startswith("Fut") else "medium", help=_FNO_HELP[c])
+        c, width="medium", help=_FNO_HELP[c])
     for c in fno.COLS
 }
 
@@ -2081,7 +2100,10 @@ if tf == "Intraday":
     #    • Structure scan = the WHOLE liquid universe with its 6-TF structure, narrowed ONLY by
     #      the HTF/LTF structure filter. No day-move / close-strength pre-screen (Stage-1 gone).
     _, vcol = st.columns([2, 1])
-    view = vcol.radio("View", ["Live snapshot", "🔬 Structure scan"], index=0, horizontal=True,
+    # Opens on STRUCTURE SCAN (user, 16 Dec 2026): the horizon dropdown + LONG/SHORT tabs are
+    # where the user trades; Live snapshot is one click away. Session state keeps a choice
+    # made in this tab across reruns.
+    view = vcol.radio("View", ["Live snapshot", "🔬 Structure scan"], index=1, horizontal=True,
                       key="intraday_view",
                       help=(
                           "TWO LANES.\n\n"
@@ -2139,14 +2161,19 @@ if tf == "Intraday":
             "today's forming bar (can repaint); 1D/1W are from the EOD archive (leak-free).")
         st.session_state.setdefault("uni_nonce", 0)
         rsc1, rsc2 = st.columns([3, 1])
+        # User, 15 Dec 2026: "rescan after every 1 hr till 3:30 when market opens, from 9:20".
+        # The break-and-retest side is read off CLOSED higher-frame bars pinned at scan time, so a
+        # break that FAILS (a bar closing back inside) only leaves the tab on the next scan.
+        # 09:20 skips the first-minute feed (no day range yet); every :20 after lands 5 minutes
+        # past an hourly close (10:15, 11:15 ...), and 13:20 / 15:20 follow the 4h closes.
         auto_struct = rsc1.toggle(
-            "Auto-refresh structure on each 15-min bar close", value=False, key="auto_struct",
-            help="OFF (default): structure is a MANUAL snapshot — hit ↻ to re-pull; filtering stays "
-                 "instant. ON: re-scans ONCE right after each :00/:15/:30/:45 close (the finest "
-                 "frame). Structure only CHANGES on a bar close, so this keeps it fresh live with "
-                 "the minimum scans (~4/hour) and never re-scans mid-bar (which would repeat the "
-                 "same result for ~270 wasted fetches). Prices/verdict already tick every 5s "
-                 "regardless.")
+            "Auto re-scan every hour (09:20 → 15:20)", value=True, key="auto_struct_hourly",
+            help="ON (default): the whole universe is re-scanned at 09:20, 10:20, 11:20, 12:20, "
+                 "13:20, 14:20 and 15:20 while the market is open — 7 scans a day, each just "
+                 "after an hourly bar has closed, so a break that failed drops off the LONG/SHORT "
+                 "tabs within the hour. Prices and the retest distance still tick every 5s "
+                 "between scans. The page must stay open for this to run. OFF: structure stays a "
+                 "manual snapshot — ↻ re-scan universe to refresh.")
         if rsc2.button("↻ re-scan universe",
                        help="Force a fresh full-universe pull (~270 concurrent /history calls, "
                             "~30s). The scan is otherwise PINNED — moving a filter never re-scans, "
@@ -2236,41 +2263,18 @@ if tf == "Intraday":
         _sa = sc.get("scanned_at")
         _age = (dt.datetime.now() - _sa).total_seconds() if _sa else 0
 
-        # ── AUTO-REFRESH ON THE TRIGGER FRAME'S BAR CLOSE (opt-in) ───────────────────────
-        # Structure changes only when a BAR closes, and the bar that matters is your TRIGGER
-        # (Lower TF) — the frame you time the entry on. So re-scan on THAT frame's close, not
-        # blindly every 15 min: Intraday (15m) at :00/:15/:30/:45; BTST (1h) at :15 past each
-        # hour; Swing (4h) at 13:15 and the 15:30 close; Positional (1D) not at all intraday
-        # (its daily bar only closes at 15:30, and it is archive-based -- it does not even see
-        # today until the nightly sync). This matches how a chartist works -- wait for YOUR
-        # candle to finish -- and stops the slower horizons from re-pulling the whole universe
-        # four times an hour for a bar that has not moved. All bar closes fall on the 15-min
-        # grid, so a bucket keyed to the trigger frame's period catches its close exactly.
-        _LTF_MIN = {"15m": 15, "1h": 60, "2h": 120, "4h": 240, "1D": 1440, "1W": 10080}
-        # The preset / lower-TF widgets are defined FURTHER DOWN the script, so read the
-        # trigger frame from persisted session_state (their keys survive from the prior run;
-        # first run falls back to the widget defaults: btst -> 1h). Never reference the
-        # not-yet-executed widget vars here.
-        _pp = mtf.PRESETS.get(st.session_state.get("mtf_preset", "btst"))
-        _cl = st.session_state.get("mtf_ltf", "1h")
-        _trig = _pp["ltf"] if _pp else (_cl if _cl in _LTF_MIN else "15m")
-
-        def _bar_bucket(tf, t=None):
-            t = t or dt.datetime.now()
-            m = _LTF_MIN.get(tf, 15)
-            if m >= 1440:                                  # daily+ -> one bucket per day (no intraday re-scan)
-                return f"{t:%Y-%m-%d}"
-            elapsed = (t.hour * 60 + t.minute) - (9 * 60 + 15)   # minutes since the 09:15 open
-            return f"{t:%Y-%m-%d}:{max(0, elapsed) // m}"
-
-        st.session_state["scanned_bucket"] = _bar_bucket(_trig, _sa) if _sa else _bar_bucket(_trig)
+        # ── AUTO RE-SCAN EVERY HOUR, 09:20 -> 15:20 (on by default) ──────────────────────
+        # Slots come from _hour_slot: a scan taken inside a slot satisfies it, so opening the
+        # board at 10:40 scans once and the next automatic pull is 11:20.
+        st.session_state["scanned_bucket"] = (_hour_slot(_sa) if _sa else _hour_slot())
         if auto_struct:
             @st.fragment(run_every="20s")
             def _auto_rescan():
                 if not live.market_open():
                     return
-                if _bar_bucket(_trig) != st.session_state.get("scanned_bucket"):
-                    st.session_state["scanned_bucket"] = _bar_bucket(_trig)
+                _now = _hour_slot()
+                if _now >= 0 and _now != st.session_state.get("scanned_bucket"):
+                    st.session_state["scanned_bucket"] = _now
                     st.session_state["uni_nonce"] += 1     # force a fresh pull on the next run
                     live._UNISCAN_CACHE.clear()
                     st.rerun()
@@ -2335,7 +2339,7 @@ if tf == "Intraday":
         st.caption(f"scanned **{sc['n_scanned']}** liquid names · Nifty "
                    + (f"{_ir:+.2f}%" if _ir is not None else "—") + " · regime "
                    f"{'RISK-ON' if sc['risk_on'] else 'RISK-OFF'}"
-                   + ("  ·  🔄 auto-refresh ON (next 15-min close)" if auto_struct else ""))
+                   + (f"  ·  🔄 auto re-scan ON (next {_next_slot_txt()})" if auto_struct else ""))
         if _ir is None:
             st.warning("The Nifty quote failed in this scan, so relative strength vs Nifty "
                        "could not be worked out for it. Press **↻ re-scan universe**.")
@@ -3481,7 +3485,10 @@ if tf == "Intraday":
                         _rs = " and ".join(w for d_, w in (("UP", "LONG"), ("DOWN", "SHORT"))
                                            if d_ in _ruled)
                         st.caption(
-                            f"🔁 **{_rs} on this horizon = BREAK & RETEST only:** the {_P['htf']} "
+                            f"🔁 **{_rs} on this horizon = BREAK & RETEST, plus "
+                            f"{', '.join(sorted(mtf.BRK_KEEP_TAGS))}** (those keep their side; "
+                            f"the row's note still says whether the {_P['htf']} level is broken). "
+                            f"BREAK & RETEST: the {_P['htf']} "
                             f"must have CLOSED ≥{mtf.BRK_CLEAR_PCT:g}% through its 20-bar box "
                             f"(last {mtf.BRK_RECENT} bars, not closed back inside) and price must "
                             f"be back at the broken level (−{mtf.BRK_FAIL_PCT:g}%..+"
@@ -3513,7 +3520,9 @@ if tf == "Intraday":
                                 f"expiry and rollover.\n\n"
                                 f"**2. Economically — the part that matters more:** measured over "
                                 f"43,042 down-structure days, a short held to this horizon earns "
-                                f"**{_edge:+.1f}bps BEFORE costs.** The downtrend is real but it is an "
+                                f"**{_edge:+.1f}bps BEFORE costs**"
+                                f"{' (that is the 5-day figure; over 20 days even a RANDOM short loses ~1.2%, because this universe drifts up ~+122bps a month)' if preset == 'positional' else ''}"
+                                f". The downtrend is real but it is an "
                                 f"INTRADAY move (−4.4bps in-session); overnight the same names gap "
                                 f"**+10.8bps AGAINST a short**, and only 32.5% of nights gap down at "
                                 f"all. The overnight gap that IS the long edge here is a nightly toll "

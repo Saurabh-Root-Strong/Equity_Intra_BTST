@@ -102,3 +102,55 @@ def test_positional_and_intraday_ruled():
 def test_board_without_the_read_keeps_the_tag_side():
     out = live.add_setup(_row("1D", "4h", None, 99.2), ltf="4h", htf="1D")
     assert out["side"].iloc[0] == "SHORT"
+
+
+def test_a_dividend_drop_is_not_a_floor_break(monkeypatch):
+    """A 3.5% payout on a name sitting on its floor (ONGC/COALINDIA/PSU banks) used to read as
+    a >=2.5% breakdown and serve a SHORT 'retest'. Back-adjusted, it is no break at all."""
+    closes = _flat_then([95.2, 95.4])                           # ex-date = first of the two
+    ts = pd.date_range("2026-10-01", periods=len(closes), freq="B")
+    h, l, c = _bars(closes)
+    fr = pd.DataFrame({"ts": ts, "open": c, "high": h, "low": l, "close": c})
+    ex = ts[len(closes) - 2]
+    monkeypatch.setattr(live, "_dividends", lambda: {"XYZ": [(ex, 3.45)]})
+    raw = mtf.htf_breaks(fr["high"], fr["low"], fr["close"])
+    assert "dn" in raw and mtf.break_retest(raw, 96.5, "1D")[0] == "DOWN"   # the old fake
+    adj = live._div_adjust(fr, "XYZ")
+    b = mtf.htf_breaks(adj["high"], adj["low"], adj["close"])
+    assert "dn" not in b, "a dividend must not read as a floor break"
+    assert adj["close"].iloc[-1] == fr["close"].iloc[-1]          # ex-date bars untouched
+    assert live._div_adjust(fr, "OTHER") is fr                     # no payout -> same object
+    # an ex-date outside the frame changes nothing
+    monkeypatch.setattr(live, "_dividends", lambda: {"XYZ": [(ts[0] - pd.Timedelta(days=30), 3.45)]})
+    assert live._div_adjust(fr, "XYZ") is fr
+
+
+def test_results_inside_the_hold_are_flagged_on_the_row(monkeypatch):
+    import datetime as dt
+    ev = pd.DataFrame({"symbol": ["X"], "date": [dt.date.today() + dt.timedelta(days=2)]})
+    monkeypatch.setattr(live, "_EVT", {"at": 1e18, "df": ev})       # never stale in the test
+    brk = mtf.htf_breaks(*_bars(_flat_then([95.9])))
+    out = live.add_setup(_row("1D", "4h", brk, 98.0, hs="RANGE", ls="RANGE"), ltf="4h", htf="1D")
+    assert out["side"].iloc[0] == "SHORT" and "RESULTS" in out["edge"].iloc[0]   # 2d < 7d hold
+    out = live.add_setup(_row("1h", "15m", brk, 98.0, hs="RANGE", ls="RANGE"), ltf="15m", htf="1h")
+    assert "RESULTS" not in out["edge"].iloc[0]                                  # intraday: today only
+
+
+def test_range_breaks_and_pullback_keep_their_side_with_the_rule_note():
+    """User, 16 Dec 2026: RANGE-TOP BREAK, RANGE-FLOOR BREAK and PULLBACK vs HTF also go on
+    the LONG / SHORT tabs. They keep their tag's side; the row still says the HTF level is
+    unbroken. Other tags with nothing broken (continuation, extended) still wait."""
+    flat = mtf.htf_breaks(*_bars(_flat_then([100.0])))
+    cases = [("RANGE", "BREAKOUT_UP", 118.0, "RANGE-TOP BREAK", "LONG"),
+             ("RANGE", "BREAKOUT_DOWN", 100.0, "RANGE-FLOOR BREAK", "SHORT"),
+             ("TREND_UP", "TREND_DOWN", 110.0, "PULLBACK vs HTF", "LONG")]
+    for htf, ltf in (("4h", "1h"), ("1D", "4h"), ("1h", "15m")):
+        for hs, ls, ltp, tag, side in cases:
+            out = live.add_setup(_row(htf, ltf, flat, ltp, hs=hs, ls=ls), ltf=ltf, htf=htf)
+            assert out["setup"].iloc[0] == tag, (htf, tag, out["setup"].iloc[0])
+            assert out["side"].iloc[0] == side, (htf, tag)
+            assert f"no {htf} break" in out["edge"].iloc[0]
+    assert mtf.BRK_TAG not in mtf.BRK_KEEP_TAGS
+    assert "WITH-TREND CONTINUATION" not in mtf.BRK_KEEP_TAGS
+    out = live.add_setup(_row("4h", "1h", flat, 100.5, hs="TREND_UP", ls="TREND_UP"), ltf="1h", htf="4h")
+    assert out["side"].iloc[0] == "—"                       # EXTENDED, nothing broken: waits

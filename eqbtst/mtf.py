@@ -453,6 +453,18 @@ BRK_RULE = {"1D": {"UP", "DOWN"},       # Swing: the side IS the break-and-retes
             "4h": {"UP", "DOWN"},       # BTST: both (user's rule; ~neutral overnight, above)
             "1h": {"UP", "DOWN"}}       # Intraday: both (neutral-to-better, above)
 BRK_TAG = "BREAK & RETEST"
+# Tags that keep their LONG/SHORT side BESIDE the break-and-retest rule (user, 16 Dec 2026:
+# "Range floor break and range top break and pull back vs HTF is also work nicely"). A row
+# with one of these keeps its tag-based side; the rule's read (no HTF break yet / break
+# running, with the level) still rides on the row's note so an unbroken ceiling is visible.
+# Measured, per entry vs the same-date universe (LONG_EVIDENCE / SHORT_EVIDENCE):
+#   RANGE-TOP BREAK  long:  overnight +25.5 (9 of 9 yrs, best BTST long) · intraday -12.4 ·
+#                          5d -7.3 · 20d +24.4; Positional still gated by edge_zone.
+#   RANGE-FLOOR BREAK short: intraday -41.3 (bounces) · overnight +13.4 · 5d +14.0 · 20d +89.6
+#                          excess, but every multi-day short loses in absolute terms.
+#   PULLBACK vs HTF: 20d side excess LONG +1.01% · SHORT +0.50% (= the short LOST).
+# Each row's verdict column carries its horizon's number, so the trader sees the price.
+BRK_KEEP_TAGS = {"RANGE-TOP BREAK", "RANGE-FLOOR BREAK", "PULLBACK vs HTF"}
 
 
 def htf_breaks(high, low, close) -> dict:
@@ -738,7 +750,10 @@ LONG_EVIDENCE = {
 _INTRADAY_BASE = -10.2
 _LONG_HOLD = {"intraday": "intraday", "btst": "overnight", "swing": "5d", "positional": "20d"}
 _LONG_YRS = {"RANGE-TOP BREAK": "9 of 9", "WITH-TREND CONTINUATION": "5 of 9",
-             "COIL AT THE EXTREME": "3 of 9", "BREAK & RETEST": "3 of 3 Swing / 7 of 9 Positional"}
+             "COIL AT THE EXTREME": "3 of 9"}
+# BREAK & RETEST was measured per horizon, so its year count is per horizon too -- quoting the
+# Swing/Positional count on a BTST row claimed a track record that hold never had.
+_LONG_YRS_BY_PRESET = {"BREAK & RETEST": {"swing": "3 of 3", "positional": "7 of 9"}}
 
 
 def long_rank(tag: str, preset: str = "btst") -> int:
@@ -758,15 +773,18 @@ def long_verdict(tag: str, preset: str = "btst") -> str:
     ex = LONG_EVIDENCE[hold].get(tag)
     if ex is None:
         return "— not measured for this hold"
-    pct, yrs = ex / 100.0, _LONG_YRS.get(tag, "")
+    pct = ex / 100.0
+    yrs = _LONG_YRS_BY_PRESET.get(tag, {}).get(preset) if tag in _LONG_YRS_BY_PRESET \
+        else _LONG_YRS.get(tag, "")
+    yrs_txt = f" · worked {yrs} years" if yrs else ""
     if hold == "intraday":
         absol = (ex + _INTRADAY_BASE) / 100.0
         return f"⛔ Gap is already gone — the day gives it back ({absol:+.2f}% on the day)"
     if ex >= 25:
-        return f"✅ BEST for this hold — {pct:+.2f}% vs buying any stock · worked {yrs} years"
+        return f"✅ BEST for this hold — {pct:+.2f}% vs buying any stock{yrs_txt}"
     if ex <= 0:
         return f"⛔ LOSES money if you hold this long ({pct:+.2f}% vs buying any stock)"
-    return f"⚠️ Weak here — only {pct:+.2f}% vs buying any stock · worked {yrs} years"
+    return f"⚠️ Weak here — only {pct:+.2f}% vs buying any stock{yrs_txt}"
 
 
 def short_rank(tag: str, preset: str = "btst") -> int:

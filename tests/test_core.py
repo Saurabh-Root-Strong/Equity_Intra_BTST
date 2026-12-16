@@ -891,6 +891,9 @@ def test_failed_quote_chunk_is_counted_not_swallowed():
     assert "for attempt in" in src, "a dropped chunk must be retried once"
     scan = inspect.getsource(_l.universe_mtf_scan)
     assert "n_quote_gap" in scan, "the scan must report the gap to the UI"
+    # 16 Dec 2026: the shared global was overwritten by other threads' one-symbol calls and
+    # the banner cried "1 MISSING" on a 265-of-265 scan. The scan counts its own result.
+    assert "_QUOTE_GAP[0]" not in scan, "the scan must count ITS gap, not read the shared global"
     dash = io.open("eqbtst/dashboard.py", encoding="utf-8").read()
     assert "n_quote_gap" in dash, "the UI must SAY when names are missing entirely"
 
@@ -1388,43 +1391,25 @@ def test_big_gap_ticks_live_like_headroom():
     assert round(abs(bpx - 100.0) / atr, 2) == 4.0 and round(abs(bpx - 104.0) / atr, 2) == 2.0
 
 
-def test_auto_refresh_cadence_is_trigger_frame_aware():
-    """Auto-refresh must re-scan on the TRIGGER (Lower TF) frame's bar close, not blindly every
-    15 min. Intraday(15m) fires 4x/hr; BTST(1h) once/hr at :15; Swing(4h) at 13:15 & the close;
-    Positional(1D) never intraday. Replicates the _bar_bucket math in dashboard._auto_rescan and
-    guards that the source still resolves the trigger from persisted session_state (the widgets
-    are defined later in the script, so referencing them directly would NameError)."""
+def test_auto_rescan_runs_every_hour_from_0920_to_1520():
+    """User, 15 Dec 2026: re-scan every hour from 09:20 until the close. Seven slots: 09:20,
+    10:20 ... 15:20; nothing before 09:20 (first-minute feed has no day range); a scan taken
+    inside a slot satisfies it; on by default."""
     import datetime as dt, inspect
     from eqbtst import dashboard as _d
+
+    def at(hm):
+        return dt.datetime.strptime("2026-12-15 " + hm, "%Y-%m-%d %H:%M")
+    assert _d._hour_slot(at("09:16")) == -1
+    assert [_d._hour_slot(at(h)) for h in ("09:20", "10:19", "10:20", "13:20", "15:20", "15:29")] \
+        == [0, 0, 1, 4, 6, 6]
+    slots = {_d._hour_slot(at(f"{h:02d}:{m:02d}")) for h in range(9, 16) for m in range(60)
+             if (9, 15) <= (h, m) <= (15, 30)}
+    assert slots - {-1} == set(range(7))                            # exactly 7 scans a day
+    assert _d._next_slot_txt(at("10:40")) == "11:20"
+    assert _d._next_slot_txt(at("15:25")) == "tomorrow 09:20"
     src = inspect.getsource(_d)
-    assert 'st.session_state.get("mtf_preset"' in src, "trigger must come from persisted preset key"
-    assert 'st.session_state.get("mtf_ltf"' in src, "custom trigger must come from persisted ltf key"
-
-    _LTF_MIN = {"15m": 15, "1h": 60, "2h": 120, "4h": 240, "1D": 1440}
-
-    def bucket(tf, t):
-        m = _LTF_MIN[tf]
-        if m >= 1440:
-            return f"{t:%Y-%m-%d}"
-        e = (t.hour * 60 + t.minute) - (9 * 60 + 15)
-        return f"{t:%Y-%m-%d}:{max(0, e) // m}"
-
-    def rescans(tf):
-        seen, n = set(), 0
-        for hm in ("09:16", "10:15", "11:15", "13:15", "14:15", "15:15"):
-            t = dt.datetime.strptime("2026-07-27 " + hm, "%Y-%m-%d %H:%M")
-            b = bucket(tf, t)
-            if b not in seen:
-                n += 1
-                seen.add(b)
-        return n
-
-    # over those 6 checkpoints: 15m rolls every time (6), 1h every hour (6 here all on :15),
-    # 4h only at 09:16 & 13:15 (2), 1D once for the whole day (1)
-    assert rescans("15m") == 6
-    assert rescans("1h") == 6
-    assert rescans("4h") == 2
-    assert rescans("1D") == 1
+    assert 'key="auto_struct_hourly"' in src and "value=True" in src.split('key="auto_struct_hourly"')[0][-200:]
 
 
 def test_headroom_is_direction_aware_by_side():
@@ -1595,3 +1580,10 @@ def test_positional_coil_up_off_the_edge_is_a_long():
     assert live.add_setup(near, ltf="1D", htf="1W")["side"].iloc[0] == "—"
     sw = pd.DataFrame([{**row, "s1D": "TREND_UP", "ltp": 470.0}])
     assert live.add_setup(sw, ltf="4h", htf="1D")["side"].iloc[0] == "—"
+
+
+def test_intraday_page_opens_on_structure_scan():
+    """User, 16 Dec 2026: the page must open on Structure scan, not Live snapshot."""
+    src = io.open("eqbtst/dashboard.py", encoding="utf-8").read()
+    m = re.search(r'vcol\.radio\("View", \["Live snapshot", "🔬 Structure scan"\], index=(\d)', src)
+    assert m and m.group(1) == "1"

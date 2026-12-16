@@ -5,6 +5,7 @@ the archive lock, the as-of discipline, and graceful degradation.
 """
 from __future__ import annotations
 
+import datetime as dt
 import os
 
 import pandas as pd
@@ -214,3 +215,38 @@ def test_column_config_is_derived_from_COLS_not_hand_listed():
     assert re.search(r"_FNO_HELP\s*=\s*\{", src)
     for c in fno.COLS:
         assert f'"{c}"' in src, f"{c} has no entry in the help map"
+
+
+def test_futures_columns_come_from_the_dcm_stance_table():
+    """User, 16 Dec 2026: Fut Near / Fut Next replaced by DCM Futures Analysis' trend-stance
+    table: 'Fut 1–2d' (its next 1-2 days row) and 'Fut expiries' (near, next, far stance,
+    comma-separated, a dash holding the place of a month with no reading)."""
+    assert fno.COLS[:2] == ["Fut 1–2d", "Fut expiries"] == fno.FUT_COLS
+    assert "Fut Near" not in fno.COLS and "Fut Next" not in fno.COLS
+    if not config.DCM_DUCKDB.exists():
+        pytest.skip("archive not reachable")
+    from eqbtst import data
+    try:
+        last = data.last_trading_date()
+    except Exception as e:                                   # noqa: BLE001
+        pytest.skip(f"archive unavailable: {e}")
+    pos, meta = fno.positioning(last)
+    if meta["date_used"] is None or meta.get("fut_reason"):
+        pytest.skip(f"futures stance unavailable: {meta.get('fut_reason') or meta['reason']}")
+    words = {"▲ LONG", "▼ SHORT", "■ FLAT", "—"}
+    exp = pos["Fut expiries"][pos["Fut expiries"] != "—"]
+    assert len(exp) > 100
+    for cell in exp:
+        parts = cell.split(", ")
+        assert len(parts) == 3 and set(parts) <= words, cell
+    lean = pos["Fut 1–2d"]
+    ok = lean.str.startswith(("▲ up · ", "▼ down · ")) | lean.isin(["■ no clear side", "—"])
+    assert ok.all(), lean[~ok].head()
+
+
+def test_futures_view_degrades_to_a_reason_not_a_raise(monkeypatch):
+    def boom(_):
+        raise OSError("locked")
+    monkeypatch.setattr(fno, "_stance_panel", boom)
+    out, why = fno._futures_view(dt.date(2026, 12, 15))
+    assert out.empty and list(out.columns) == fno.FUT_COLS and "OSError" in why
