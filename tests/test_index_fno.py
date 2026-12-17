@@ -845,6 +845,7 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
     from streamlit.testing.v1 import AppTest
     now = dt.datetime(2026, 11, 6, 9, 50)
     monkeypatch.setattr(f, "_now", lambda: now)
+    monkeypatch.setattr(f, "_lazy", f._lazy)      # the app below swaps it: put it back after
     monkeypatch.setattr(f, "ensure_poller", lambda: None)
     monkeypatch.setattr(f, "_claim", lambda: False)
     monkeypatch.setattr(f, "_lot", lambda *a: (65, "test"))
@@ -864,6 +865,11 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
     def app():
         import streamlit as st
         from eqbtst import index_fno
+        # the held dropdowns open only on a click, which AppTest cannot replay: '_open_all'
+        # stands in for it, so their widgets below are still exercised
+        real = index_fno.__dict__.setdefault("_lazy_real", index_fno._lazy)
+        index_fno._lazy = ((lambda st_, label, key: (st_.expander(label, expanded=True), True))
+                           if st.session_state.get("_open_all") else real)
         index_fno.render_page(st)
 
     at = AppTest.from_function(app, default_timeout=60).run()
@@ -875,8 +881,23 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
     # its own key, following the top one; picking there moves the whole page
     boxes = {b.key: b for b in at.selectbox if b.key and b.key.startswith("if_exp_NIFTY")}
     top = next(k for k in boxes if not k.endswith("_twin") and "_twin_" not in k)
-    assert top + "_twin" in boxes and top + "_twin_alerts" in boxes
+    # the grids' own twin is drawn only once their dropdown is opened (held, user 16 Dec
+    # 2026: a closed box builds nothing); the one above the 📊 ranking is always there
+    assert top + "_twin_alerts" in boxes and top + "_twin" not in boxes
+    held = {e.label for e in at.expander}
+    assert {"🟩🟥 CALLS / PUTS grids — who moved each strike, block by block",
+            "📊 INDEX — points moved in each block, and the level",
+            "📈 Calls vs puts in the ladder's strikes through the session",
+            "📉 Strike by strike — calls vs puts through the session",
+            "🟦 Where positions were opened and closed — by block (heatmap)"} <= held
+    # closed = nothing inside was built: none of their charts' captions is on the page
+    assert not any("Each cell = contracts opened" in c.value for c in at.caption)
     assert boxes[top + "_twin_alerts"].value == boxes[top].value
+    at.session_state["_open_all"] = True
+    at.run()
+    assert not at.exception, at.exception
+    assert any("Each cell = contracts opened" in c.value for c in at.caption)   # built now
+    assert top + "_twin" in {b.key for b in at.selectbox}                        # grids' twin
     pick = dt.date(2026, 11, 17)
     at.selectbox(key=top + "_twin_alerts").set_value(pick).run()
     at.run()
@@ -2046,7 +2067,7 @@ def test_strike_panel_hover_shows_the_full_details_over_the_candles(monkeypatch,
     # + the day's OI ± per side (user, 11 Dec 2026)
     assert {"CALLS", "PUTS", "who? (can't tell unless ✓)",
             f"OI ± today, up to this {unit}"} <= set(titles) and len(titles) <= 8
-    assert ("candle O·H·L·C" in titles) == (style == "Candles")
+    assert "candle O·H·L·C" not in titles             # user 15 Dec: the candle shows it
     # hover bands, keyed on the block time as a number, edges per strike panel; no voronoi
     sel = [p for p in spec.get("params", []) + [q for ly in layers for q in ly.get("params", [])]
            if p.get("select", {}).get("on") == "pointermove"]
@@ -4213,13 +4234,13 @@ def test_day_oi_text_counts_each_day_from_its_own_close():
         c_oi=[11000.0, 13000.0, np.nan, 116800.0, np.nan],     # yesterday 10k, then 100k
         p_oi=[9500.0, np.nan, np.nan, 188300.0, 188300.0]))    # yesterday 10k, then 200k
     t = f.day_oi_text(nd)
-    assert t.iloc[0] == "Thu 10 Dec · calls +1.0k (+10%) · puts −500 (−5%) · net +1.5k (calls heavier)"
-    assert t.iloc[1] == "Thu 10 Dec · calls +3.0k (+30%) · puts −500 (−5%) · net +3.5k (calls heavier)"
+    assert t.iloc[0] == "Thu 10 Dec · net +1.5k (calls heavier) · calls +1.0k (+10%) · puts −500 (−5%)"
+    assert t.iloc[1] == "Thu 10 Dec · net +3.5k (calls heavier) · calls +3.0k (+30%) · puts −500 (−5%)"
     assert t.iloc[2] == "—"                                    # the night link
     # 11 Dec starts afresh; the night link adds nothing; a block with no call reading
     # still gets the day's base; NaN step counts zero
-    assert t.iloc[3] == "calls +16.8k (+17%) · puts −11.7k (−6%) · net +28.5k (calls heavier)"
-    assert t.iloc[4] == "calls +16.0k (+16%) · puts −11.7k (−6%) · net +27.7k (calls heavier)"
+    assert t.iloc[3] == "net +28.5k (calls heavier) · calls +16.8k (+17%) · puts −11.7k (−6%)"
+    assert t.iloc[4] == "net +27.7k (calls heavier) · calls +16.0k (+16%) · puts −11.7k (−6%)"
 
 
 def test_day_oi_text_single_day_new_strike_and_no_oi():
@@ -4227,11 +4248,11 @@ def test_day_oi_text_single_day_new_strike_and_no_oi():
                            dC=[500.0, 0.0, 300.0], dP=[0.0, 0.0, 0.0],
                            c_oi=[500.0, 500.0, 900.0], p_oi=[50.0, 50.0, np.nan]))
     t = f.day_oi_text(nd)
-    assert t.iloc[0] == "calls +500 · puts +0 (+0%) · net +500 (calls heavier)"   # listed today: no %
-    assert t.iloc[1] == "calls +500 · puts +0 (+0%) · net +500 (calls heavier)"
-    assert t.iloc[2] == "calls +300 (+50%) · puts +0 · net +300 (calls heavier)"  # strikes kept apart
+    assert t.iloc[0] == "net +500 (calls heavier) · calls +500 · puts +0 (+0%)"   # listed today: no %
+    assert t.iloc[1] == "net +500 (calls heavier) · calls +500 · puts +0 (+0%)"
+    assert t.iloc[2] == "net +300 (calls heavier) · calls +300 (+50%) · puts +0"  # strikes kept apart
     nd2 = nd.drop(columns=["c_oi", "p_oi"])
-    assert f.day_oi_text(nd2).iloc[2] == "calls +300 · puts +0 · net +300 (calls heavier)"
+    assert f.day_oi_text(nd2).iloc[2] == "net +300 (calls heavier) · calls +300 · puts +0"
     assert f.day_oi_text(nd.iloc[:0]).empty
 
 
@@ -4439,33 +4460,37 @@ def test_joined_strike_panels_one_chart_each_with_day_rules(monkeypatch):
     assert night and all(r["t0"] <= r["t"] for r in night)
 
 
-def test_wall_box_pins_the_strike_grid_only_when_on():
+def test_wall_box_is_a_browser_only_button_no_rerun():
+    """Wall view opens in the browser (16 Dec 2026): a button + CSS on a <body> class, no
+    Streamlit widget (a widget's rerun queued behind the page's full redraw)."""
     import contextlib as _cl
 
     class _W:
-        def __init__(self, on):
-            self.on, self.md, self.keys = on, [], []
+        def __init__(self):
+            self.got, self.keys = [], []
 
         def container(self, key=None):
             self.keys.append(key)
             return _cl.nullcontext()
 
-        def toggle(self, label, key=None, help=None):
-            self.keys.append(key)
-            return self.on
+        def html(self, body, unsafe_allow_javascript=False):
+            self.got.append((body, unsafe_allow_javascript))
 
-        def markdown(self, s, unsafe_allow_html=False):
-            self.md.append(s)
-
-    w = _W(True)
+    w = _W()
     box, on = f._wall_box(w, "drv_Candles_This cycle")
-    assert on and len(w.md) == 1
-    assert "position:fixed" in w.md[0]
+    assert on is False and len(w.got) == 1
+    body, js = w.got[0]
+    assert js and "<script>" in body and "sessionStorage" in body and "Escape" in body
     assert " " not in w.keys[0] and w.keys[0].endswith("_box")
-    assert f".st-key-{w.keys[0]} " in w.md[0]
-    off = _W(False)
-    assert f._wall_box(off, "drv_Line")[1] is False and off.md == []
+    assert f"body.ifw-drv_Candles_This_cycle .st-key-{w.keys[0]} " in body
+    assert "position:fixed" in body and 'class="ifw-btn ifw-for-ifw-drv_Candles_This_cycle"' in body
+    assert not hasattr(w, "toggle")
     assert f._wall_box(object(), "drv_Line")[1] is False      # stub without widgets
+    k2 = _W()
+    f._wall_box(k2, "pcr_Line", legend=[("up <a>", "#22b864"), ("gap", "#6b7280", True)])
+    key = k2.got[0][0]
+    assert "up &lt;a&gt;" in key and "border-top-color:#22b864;" in key
+    assert key.count("border-top-style:dashed") == 1 and 'class="ifw-bar"' in key
 
 
 def test_drop_legends_clears_field_legends_only():
@@ -4490,18 +4515,20 @@ def test_fut_wall_view_puts_both_panels_in_the_pinned_box(monkeypatch):
     seen = {}
 
     class _Box(_Stub):
-        pass
+        def columns(self, n, **k):
+            seen["cols"] = n
+            return super().columns(n, **k)
 
-    def _wall(st, key, label="", more=""):
+    def _wall(st, key, label=""):
         seen["key"], seen["label"] = key, label
-        return _Box(), True
+        seen["box"] = _Box()
+        return seen["box"], False
     monkeypatch.setattr(f, "_wall_box", _wall)
     st = _Stub()
     f._fut_window_chart(st, "NIFTY", dt.date(2026, 12, 4), s2, 5, None, "Candles", f.DRV_PICK,
                         sess=[(dt.date(2026, 12, 3), s1), (dt.date(2026, 12, 4), s2)], only=FE)
     assert seen["key"].startswith("futw_NIFTY_Candles") and "contracts" in seen["label"]
-    spec = json.dumps(st.specs)
-    assert f'"height": {f.FUT_WALL_OI}' in spec and f'"height": {f.FUT_WALL_PX}' in spec
+    assert seen["cols"] == 1 and st.specs                     # the contract columns in the box
 
 
 def test_syn_axis_short_names_and_greedy_on_a_long_window():
@@ -4518,8 +4545,8 @@ def test_day_oi_text_net_says_which_side_added_more_without_a_dot():
     nd = pd.DataFrame(dict(K=[100.0, 100.0, 100.0], eod=[False] * 3,
                            dC=[1300.0, 0.0, 57000.0], dP=[58300.0, 0.0, 0.0]))
     t = f.day_oi_text(nd)
-    assert t.iloc[0] == "calls +1.3k · puts +58.3k · net −57.0k (puts heavier)"
-    assert t.iloc[2] == "calls +58.3k · puts +58.3k · net +0 (even)"
+    assert t.iloc[0] == "net −57.0k (puts heavier) · calls +1.3k · puts +58.3k"
+    assert t.iloc[2] == "net +0 (even) · calls +58.3k · puts +58.3k"
 
 
 def test_add_cycle_level_counts_from_the_cycle_start(monkeypatch):
@@ -4560,14 +4587,14 @@ def test_day_oi_text_net_dot_follows_the_position_not_the_sign():
                            dC=[1000.0, 300.0, 0.0], dP=[50000.0, 8000.0, 0.0],
                            bull=[49000.0, 7700.0, 0.0], moved=[51000.0, 8300.0, 0.0]))
     t = f.day_oi_text(nd)
-    assert t.iloc[0] == "calls +1.0k · puts +50.0k · net 🟢 −49.0k (puts heavier · bullish)"
-    assert t.iloc[2].endswith("net 🟢 −56.7k (puts heavier · bullish)")   # running total
+    assert t.iloc[0] == "net 🟢 −49.0k (puts heavier · bullish) · calls +1.0k · puts +50.0k"
+    assert t.iloc[2].startswith("net 🟢 −56.7k (puts heavier · bullish)")   # running total
     # call writing heavier: net positive but 🔴; a near-even tally: ⚪ mixed
     nd2 = nd.assign(dC=[50000.0, 0.0, 0.0], dP=[1000.0, 0.0, 0.0],
                     bull=[-49000.0, 0.0, 0.0], moved=[51000.0, 0.0, 0.0])
-    assert f.day_oi_text(nd2).iloc[0].endswith("net 🔴 +49.0k (calls heavier · bearish)")
+    assert f.day_oi_text(nd2).iloc[0].startswith("net 🔴 +49.0k (calls heavier · bearish)")
     nd3 = nd2.assign(bull=[-3000.0, 0.0, 0.0])
-    assert f.day_oi_text(nd3).iloc[0].endswith("net ⚪ +49.0k (calls heavier · mixed)")
+    assert f.day_oi_text(nd3).iloc[0].startswith("net ⚪ +49.0k (calls heavier · mixed)")
 
 
 def test_fut_spot_market_and_listing_lines():
@@ -4669,3 +4696,161 @@ def test_stable_spec_data_hash_changes_with_the_values_not_the_spec():
     assert a == b                                       # same spec text → hover survives
     assert ca != cb and ca == cc                        # names follow the values
     assert ca[:2] == ["dl", "off"]
+
+
+def test_total_oi_text_is_the_last_tooltip_row_in_contracts():
+    """User, 16 Dec 2026: the chart is the CHANGE in OI; the total goes in the tooltip, last,
+    net first, then calls and puts. Dot = the sign: puts heavier bullish, calls bearish."""
+    nd = pd.DataFrame(dict(K=[100.0] * 6, eod=[False, True, False, False, False, False],
+                           c_oi=[44100.0, np.nan, 950.0, np.nan, 50000.0, 10500.0],
+                           p_oi=[70700.0, np.nan, np.nan, np.nan, 20000.0, 10000.0]))
+    t = f.total_oi_text(nd)
+    assert t[0] == "net 🟢 −26.6k (puts heavier · bullish) · calls 44.1k · puts 70.7k"
+    assert t[1] == "—"                                                      # a night link
+    assert t[2] == "net +950 (calls only) · calls 950 · puts —"
+    assert t[3] == "—"                                                      # no reading
+    assert t[4] == "net 🔴 +30.0k (calls heavier · bearish) · calls 50.0k · puts 20.0k"
+    assert t[5] == "net ⚪ +500 (calls heavier · mixed) · calls 10.5k · puts 10.0k"
+
+
+# ── PCR based chart type (user, 16 Dec 2026) ─────────────────────────────────────────────
+def _pcr_reads():
+    """Two sessions, two strikes, 15-min blocks. Strike 100: yesterday 1,000 calls / 1,200
+    puts (PCR 1.20); strike 200: puts only 40 contracts (under PCR_MIN_OI) on day 1."""
+    rows = []
+    for day, c100, p100, c_b, p_b in (("2026-12-14", [1100, 1000, 1000], [1300, 1500, 1400],
+                                       1000, 1200),
+                                      ("2026-12-15", [900, 950], [1500, 1520], 1050, 1470)):
+        for i, (cv, pv) in enumerate(zip(c100, p100)):
+            t = pd.Timestamp(f"{day} 09:{16 + i * 5:02d}")
+            rows += [dict(t=t, K=100.0, side="CE", oi=float(cv), doi=float(cv - c_b)),
+                     dict(t=t, K=100.0, side="PE", oi=float(pv), doi=float(pv - p_b)),
+                     dict(t=t, K=200.0, side="CE", oi=500.0, doi=0.0),
+                     dict(t=t, K=200.0, side="PE", oi=40.0 if day < "2026-12-15" else 600.0,
+                          doi=0.0)]
+    return pd.DataFrame(rows)
+
+
+def _pcr_skeleton():
+    """nd-shaped block rows: one 15-min block a session (09:15) per strike, a night link."""
+    rows = []
+    for K in (100.0, 200.0):
+        rows += [dict(K=K, block=pd.Timestamp("2026-12-14 09:15"), t=pd.Timestamp("2026-12-14 09:30"),
+                      t0=pd.Timestamp("2026-12-14 09:15"), eod=False, day="2026-12-14"),
+                 dict(K=K, block=pd.NaT, t=pd.Timestamp("2026-12-14 09:30"),
+                      t0=pd.Timestamp("2026-12-14 09:30"), eod=True, day="2026-12-15"),
+                 dict(K=K, block=pd.Timestamp("2026-12-15 09:15"), t=pd.Timestamp("2026-12-14 09:45"),
+                      t0=pd.Timestamp("2026-12-14 09:30"), eod=False, day="2026-12-15")]
+    return pd.DataFrame(rows)
+
+
+def test_pcr_frame_opens_at_yesterdays_official_pcr_and_links_the_night():
+    fr, wk = f.pcr_frame(_pcr_skeleton(), _pcr_reads(), 15)
+    a = fr[fr["K"] == 100.0].reset_index(drop=True)
+    assert list(a["eod"]) == [False, True, False]               # night link between sessions
+    assert a["y0"][0] == pytest.approx(1.2)                      # 1,200 / 1,000 yesterday
+    assert a["level"][0] == pytest.approx(1400 / 1000)           # last reading of the block
+    assert a["y0"][1] == pytest.approx(1.4)                      # last live …
+    assert a["level"][1] == pytest.approx(1470 / 1050)           # … to the official base
+    assert a["y0"][2] == pytest.approx(1.4) and a["level"][2] == pytest.approx(1520 / 950)
+    w = wk[wk["K"] == 100.0].sort_values("block")
+    assert w["n_hi"].iloc[0] == pytest.approx(1.5) and w["n_lo"].iloc[0] == pytest.approx(1300 / 1100)
+    assert int(w["n_read"].iloc[0]) == 3
+    # a side under PCR_MIN_OI: blank on day 1, drawn on day 2 (opens at its official 600/500)
+    b = fr[fr["K"] == 200.0].reset_index(drop=True)
+    assert np.isnan(b["level"][0]) and b["level"][2] == pytest.approx(1.2)
+    # the ladder: sums over the strikes at readings that hold both (day 1: 200's puts count)
+    z = fr[fr["K"] == f.PCR_ALL].reset_index(drop=True)
+    assert z["level"][0] == pytest.approx((1400 + 40) / (1000 + 500))
+    assert z["level"][2] == pytest.approx((1520 + 600) / (950 + 500))
+    eff = f.pcr_effect(fr, 15)
+    assert eff[(fr["K"] == 100.0) & fr["eod"]].iloc[0] == f.DRV_EOD
+    assert eff[(fr["K"] == 100.0) & ~fr["eod"]].tolist() == [f.PCR_UP, f.PCR_UP]
+
+
+def test_pcr_word_uses_the_total_oi_rule():
+    assert f.pcr_word(1.31) == "🟢 1.31 (puts heavier · bullish)"
+    assert f.pcr_word(0.70) == "🔴 0.70 (calls heavier · bearish)"
+    assert f.pcr_word(1.10) == "⚪ 1.10 (puts heavier · mixed)"
+    assert f.pcr_word(0.90) == "⚪ 0.90 (calls heavier · mixed)"
+    assert f.pcr_word(np.nan) == "—"
+    assert np.isnan(f.pcr_of([50.0], [1000.0])[0]) and f.pcr_of([500.0], [1000.0])[0] == 0.5
+
+
+@pytest.mark.parametrize("style", ["Candles", "Line"])
+def test_pcr_chart_type_draws_a_panel_a_strike_and_the_ladder(monkeypatch, style):
+    monkeypatch.setattr(f, "_pick", lambda st, w, k, key, label, *a, **kw:
+                        "PCR based" if label == "Chart type" else style)
+    st = _Stub()
+    nd = _pcr_skeleton()
+    for c in ("level", "step", "dC", "dP", "lean", "bull", "moved"):
+        nd[c] = 0.0
+    nd["side"], nd["code"], nd["state"], nd["c_state"], nd["p_state"] = "", "", None, None, None
+    nd["span"], nd["hm"] = "s", "h"
+    win = dict(xs=None, x_axis=None, window="2 sessions", since="Fri 11 Dec close", ix=None,
+               bounds=[])
+    import altair as alt
+    win["xs"] = alt.Scale(domain=[alt.DateTime(year=2026, month=12, date=14, hours=9),
+                                  alt.DateTime(year=2026, month=12, date=14, hours=10)])
+    win["x_axis"] = alt.Axis(format="%H:%M")
+    f._driver_panels(st, nd, [100.0, 200.0], 100.0, 15, [], "15 min", set(), None, "", {},
+                     _pcr_reads(), None, win=win)
+    assert "PCR (put OI ÷ call OI)" in st.all and "calls − puts OI change" not in st.all
+    assert len(st.specs) == 3                                 # All 2 strikes, 100, 200
+    titles = [s_["title"]["text"] for s_ in st.specs]
+    assert titles[0] == "All 2 strikes"
+    catch = [ly for ly in st.specs[1]["layer"] if _is_catch(ly)]
+    tips = [x.get("title") for x in catch[0]["encoding"]["tooltip"]]
+    unit = "candle" if style == "Candles" else "block"
+    # the OI chart's rows, in its order, PCR in place of 'calls − puts' (user, 16 Dec 2026)
+    assert tips == [unit, "effect", f"total OI PCR ({unit} end)",
+                    f"PCR ± today (till this {unit})",
+                    "who? (can't tell unless ✓)", f"total OI ({unit} end)"]
+    rows = st.specs[0]["datasets"][st.specs[0]["data"]["name"]]
+    z = [r for r in rows if not r["eod"] and r["day"] == "2026-12-15"][0]
+    # the ladder's day: calls 1,450 vs base 1,550; puts 2,120 vs base 2,070
+    assert z["t_day"] == "net −150 · calls −100 (−6%) · puts +50 (+2%)"
+    assert z["t_who"].startswith("sum of the strikes")
+    night = [r for r in st.specs[1]["datasets"][st.specs[1]["data"]["name"]] if r["eod"]][0]
+    assert night["t_calls"].endswith("overnight") and "official close" in night["t_pcr"]
+
+
+def test_show_panel_template_matches_a_full_build():
+    """Wall view speed (16 Dec 2026): panels after the first of a shape copy its spec and swap
+    their data (and a ★ panel's title row) — the result must equal a full Altair build."""
+    import altair as alt
+
+    class St:
+        def __init__(self):
+            self.got = []
+
+        def vega_lite_chart(self, spec, **kw):
+            self.got.append(spec)
+
+    inner = alt.layer(alt.Chart().mark_line().encode(x="t:Q", y="v:Q"),
+                      alt.Chart().mark_point().encode(x="t:Q", y="v:Q", tooltip=["v:Q"]))
+
+    def frame(k):
+        return pd.DataFrame({"t": [1.0, 2.0, 3.0], "v": [k, k + 1.0, k - 2.0]})
+
+    def make(sub, title, row=None):
+        body = inner
+        if row is not None:
+            body = alt.layer(inner, alt.Chart(row).mark_text().encode(text="m:N"))
+        return body.properties(data=sub, height=200, title=alt.TitleParams(title))
+
+    st, cache = St(), {}
+    for k in (10.0, 20.0, 30.0):
+        sub = frame(k)
+        f._show_panel(st, cache, "plain", lambda sub=sub, k=k: make(sub, f"{k:g}"), sub,
+                      f"{k:g}", no_legend=True)
+        want = f.stable_spec(make(sub, f"{k:g}"))
+        f._drop_legends(want)
+        assert st.got[-1] == want
+    for k in (40.0, 50.0):                                   # title-row panels: own shape
+        sub, row = frame(k), pd.DataFrame([{"m": f"★ {k:g}"}])
+        hl = alt.Chart(row).mark_text()
+        f._show_panel(st, cache, "hl", lambda sub=sub, row=row: make(sub, " ", row), sub,
+                      " ", extra=f._layer_frames(hl))
+        assert st.got[-1] == f.stable_spec(make(sub, " ", row))
+    assert set(cache) == {"plain", "hl"}
