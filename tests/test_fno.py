@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -112,11 +113,12 @@ def test_fno_block_is_in_BOTH_column_lists_at_the_same_place():
     src = io.open(Path(__file__).resolve().parent.parent / "eqbtst" / "dashboard.py",
                   encoding="utf-8").read()
 
-    # both lists must anchor the F&O block immediately after `deliv trend`
-    pat = r'"deliv trend"\]\s*\+\s*fno\.COLS'
+    # both lists must keep `deliv trend` immediately AFTER the F&O block (user, 16 Dec 2026:
+    # delivery comes after Opt Next)
+    pat = r'fno\.COLS\s*\+\s*\["deliv trend"\]'
     hits = re.findall(pat, src)
     assert len(hits) >= 2, (
-        f"expected the F&O block anchored after 'deliv trend' in BOTH the pre-filter and the "
+        f"expected 'deliv trend' right after the F&O block in BOTH the pre-filter and the "
         f"enriched column lists, found {len(hits)}"
     )
     # and the enriched frame must actually carry them, or the columns render empty
@@ -134,7 +136,7 @@ def test_no_side_path_also_carries_the_fno_block():
     from pathlib import Path
     src = io.open(Path(__file__).resolve().parent.parent / "eqbtst" / "dashboard.py",
                   encoding="utf-8").read()
-    assert re.search(r'\["deliv trend"\]\s*\+\s*fno\.COLS', src), \
+    assert re.search(r'fno\.COLS\s*\+\s*\["deliv trend"\]', src), \
         "the no-preset column list dropped the F&O block"
 
 
@@ -212,17 +214,15 @@ def test_column_config_is_derived_from_COLS_not_hand_listed():
                   encoding="utf-8").read()
     assert re.search(r"for c in fno\.COLS", src), "FNO_COLS is no longer derived from fno.COLS"
     # and every column must have a tooltip mapped, or it renders bare
-    assert re.search(r"_FNO_HELP\s*=\s*\{", src)
-    for c in fno.COLS:
-        assert f'"{c}"' in src, f"{c} has no entry in the help map"
+    assert re.search(r"_FNO_HELP\s*=\s*fno\.HELP\b", src)
+    assert set(fno.HELP) == set(fno.COLS), "every F&O column needs a tooltip in fno.HELP"
 
 
 def test_futures_columns_come_from_the_dcm_stance_table():
     """User, 16 Dec 2026: Fut Near / Fut Next replaced by DCM Futures Analysis' trend-stance
-    table: 'Fut 1–2d' (its next 1-2 days row) and 'Fut expiries' (near, next, far stance,
-    comma-separated, a dash holding the place of a month with no reading)."""
-    assert fno.COLS[:2] == ["Fut 1–2d", "Fut expiries"] == fno.FUT_COLS
-    assert "Fut Near" not in fno.COLS and "Fut Next" not in fno.COLS
+    table. User, 17 Dec 2026: far dropped, its slot = the near month's pressure %."""
+    # ONE column per instrument, `1–2d ┃ near, next ┃ number`
+    assert fno.COLS == ["Fut (1–2d ┃ near · next ┃ pressure)", "Opt (1–2d ┃ near · next ┃ net)"]
     if not config.DCM_DUCKDB.exists():
         pytest.skip("archive not reachable")
     from eqbtst import data
@@ -233,15 +233,20 @@ def test_futures_columns_come_from_the_dcm_stance_table():
     pos, meta = fno.positioning(last)
     if meta["date_used"] is None or meta.get("fut_reason"):
         pytest.skip(f"futures stance unavailable: {meta.get('fut_reason') or meta['reason']}")
-    words = {"▲ LONG", "▼ SHORT", "■ FLAT", "—"}
-    exp = pos["Fut expiries"][pos["Fut expiries"] != "—"]
-    assert len(exp) > 100
-    for cell in exp:
-        parts = cell.split(", ")
-        assert len(parts) == 3 and set(parts) <= words, cell
-    lean = pos["Fut 1–2d"]
-    ok = lean.str.startswith(("▲ up · ", "▼ down · ")) | lean.isin(["■ no clear side", "—"])
-    assert ok.all(), lean[~ok].head()
+    words = {"🟢 LONG", "🔴 SHORT", "⚪ FLAT", "—"}
+    cells = pos[fno.FUT][pos[fno.FUT] != "—"]
+    assert len(cells) > 100
+    for cell in cells:
+        lean, exp, press = cell.split(fno.SEP)
+        assert lean in {"🟢 up", "🔴 down", "⚪ Unclear", "—"}, cell   # the word only
+        parts = exp.split(", ")
+        assert len(parts) == 2 and set(parts) <= words, cell
+        # pressure only beside a LONG/SHORT near month (DCM leaves FLAT blank)
+        if parts[0] in ("🟢 LONG", "🔴 SHORT"):
+            assert press == "—" or (press.endswith("%") and 0 <= int(press[:-1]) <= 100), cell
+        else:
+            assert press == "—", cell
+    assert (cells.str.split(fno.SEP).str[2] != "—").sum() > 50, "pressure missing everywhere"
 
 
 def test_futures_view_degrades_to_a_reason_not_a_raise(monkeypatch):
@@ -250,3 +255,154 @@ def test_futures_view_degrades_to_a_reason_not_a_raise(monkeypatch):
     monkeypatch.setattr(fno, "_stance_panel", boom)
     out, why = fno._futures_view(dt.date(2026, 12, 15))
     assert out.empty and list(out.columns) == fno.FUT_COLS and "OSError" in why
+
+
+def test_options_cells_from_the_dcm_expiry_table():
+    """User, 16 Dec 2026: Opt 1–2d + Opt expiries, coloured 🟢 / 🔴. 17 Dec: far dropped,
+    near contract's net share (DCM 'Helping − pushing') in its place."""
+    from eqbtst import fno_opt
+    df = pd.DataFrame([
+        {"symbol": "AAA", "near": "bearish", "next": "bearish", "far": "quiet",
+         "bull5": 1724.0 + 230 + 5, "bear5": 4595.0 + 659, "err": "", "lean": "bearish",
+         "near_flow": -0.4249, "next_flow": -0.3, "far_flow": np.nan},
+        {"symbol": "BBB", "near": "bullish", "next": "no data", "far": None,
+         "bull5": 300.0, "bear5": 100.0, "err": "", "lean": "quiet",
+         "near_flow": 0.5, "next_flow": np.nan, "far_flow": np.nan},
+        {"symbol": "CCC", "near": None, "next": None, "far": None,
+         "bull5": np.nan, "bear5": np.nan, "err": "IOException", "lean": "no data",
+         "near_flow": np.nan, "next_flow": np.nan, "far_flow": np.nan},
+        {"symbol": "DDD", "near": "quiet", "next": "quiet", "far": "quiet",
+         "bull5": 3.0, "bear5": 1.0, "err": "", "lean": "quiet",
+         "near_flow": 0.5, "next_flow": np.nan, "far_flow": np.nan},
+    ])
+    c = fno_opt.cells(df)
+    assert c.loc["AAA", fno_opt.COL_EXP] == "🔴 BEARISH, 🔴 BEARISH"      # far dropped
+    assert c.loc["AAA", fno_opt.COL_NET] == "−42%"
+    assert c.loc["AAA", fno_opt.COL_LEAN] == "🔴 down"
+    assert c.loc["BBB", fno_opt.COL_EXP] == "🟢 BULLISH, —"
+    assert c.loc["BBB", fno_opt.COL_NET] == "+50%"
+    assert c.loc["BBB", fno_opt.COL_LEAN] == "· quiet"
+    assert c.loc["DDD", fno_opt.COL_NET] == "—"          # quiet: a share off 4 trades is not shown
+    assert list(c.loc["CCC"]) == ["—", "—", "—"]                         # unreadable, not a guess
+    # a v2 file (no *_flow) still renders its words while v3 builds; the number waits
+    v2 = fno_opt.cells(df.drop(columns=["near_flow", "next_flow", "far_flow"]))
+    assert v2.loc["AAA", fno_opt.COL_EXP] == "🔴 BEARISH, 🔴 BEARISH"
+    assert v2.loc["AAA", fno_opt.COL_NET] == "…"
+
+
+def test_options_never_build_in_the_render_path(monkeypatch, tmp_path):
+    """The build is 8-24 s a stock: frame() must return at once with a status, never block."""
+    import time as _t
+    from eqbtst import fno_opt
+    monkeypatch.setattr(fno_opt, "AUTO_BUILD", True)
+    monkeypatch.setattr(fno_opt, "_DIR", tmp_path)
+    monkeypatch.setattr(fno_opt, "_MEM", {})
+    monkeypatch.setattr(fno_opt, "_STATE", {"day": None, "done": 0, "total": 0,
+                                            "running": False, "error": ""})
+    started = []
+    monkeypatch.setattr(fno_opt, "_build", lambda d, s: (_t.sleep(0.5), started.append(d)))
+    t0 = _t.time()
+    df, status = fno_opt.frame(dt.date(2026, 12, 15), ["AAA", "BBB"])
+    assert df is None and "building 0/2" in status and _t.time() - t0 < 0.3
+
+
+def test_a_failed_read_is_not_cached(monkeypatch):
+    """16 Dec 2026: a DCM process held the DuckDB lock for minutes; lru_cache kept that failure
+    and every table showed '—' in all four F&O columns until ↻ refresh. A failure must retry."""
+    calls = []
+
+    def flaky(day):
+        calls.append(day)
+        if len(calls) == 1:
+            return fno._EMPTY.copy(), {"date_used": None, "stale_days": None, "n": 0,
+                                       "reason": "locked"}
+        return fno._EMPTY.copy(), {"date_used": day, "stale_days": 0, "n": 0, "reason": "",
+                                   "fut_reason": ""}
+    monkeypatch.setattr(fno, "_breakdown_read", flaky)
+    monkeypatch.setattr(fno, "_BD", {})
+    d = dt.date(2026, 12, 15)
+    assert fno._breakdown(d)[1]["reason"] == "locked"
+    monkeypatch.setattr(fno, "_RETRY_S", 0)                       # retry window elapsed
+    assert fno._breakdown(d)[1]["reason"] == ""
+    fno._breakdown(d)
+    assert len(calls) == 2, "a success must be cached"
+
+
+def test_merge_joins_parts_into_one_column_per_instrument():
+    from eqbtst import fno_opt
+    parts = pd.DataFrame({"Fut 1–2d": ["🔴 down", "—", "—"],
+                          fno.FUT_EXP: ["🔴 SHORT, 🔴 SHORT", "⚪ FLAT, 🟢 LONG", "—"],
+                          fno.FUT_PRESS: ["72%", "—", "—"],
+                          fno_opt.COL_LEAN: ["⏳ building", "⚪ Unclear", "—"],
+                          fno_opt.COL_EXP: ["—", "⚪ BALANCED, · quiet", "—"],
+                          fno_opt.COL_NET: ["—", "+8%", "—"]},
+                         index=["A", "B", "C"])
+    out = fno._merge(parts)
+    assert list(out.columns) == fno.COLS
+    assert out.loc["A", fno.FUT] == "🔴 down ┃ 🔴 SHORT, 🔴 SHORT ┃ 72%"
+    assert out.loc["B", fno.FUT] == "— ┃ ⚪ FLAT, 🟢 LONG ┃ —"       # placeholders keep the order
+    assert out.loc["A", fno.OPT] == "⏳ building ┃ — ┃ —"
+    assert out.loc["B", fno.OPT] == "⚪ Unclear ┃ ⚪ BALANCED, · quiet ┃ +8%"
+    assert list(out.loc["C"]) == ["—", "—"]                        # nothing at all: one dash
+    assert set(fno.HELP) == set(fno.COLS)
+
+
+
+def test_options_lean_is_dcms_own_book_read(monkeypatch):
+    """17 Dec 2026: 'Opt 1–2d' must equal DCM's 1–2 day row word. 2,000 contracts but under 1% of
+    the book changing hands a session is QUIET on DCM; the old private copy (500-contract floor
+    only) called it BULLISH."""
+    from eqbtst import fno_opt
+    from src.analytics import options_stance as os_
+    tb = pd.DataFrame({"slot": ["near", "next", "far"], "stance": ["quiet", "quiet", "no data"],
+                       "bull5": [1500.0, 100.0, np.nan], "bear5": [300.0, 100.0, np.nan],
+                       "n_flow": [5, 5, 5], "active": [0.004, 0.004, np.nan]})
+    monkeypatch.setattr(os_, "contract_table", lambda d, s, i: tb)
+    r = fno_opt._read_one(dt.date(2026, 12, 16), "XYZ")
+    assert r["lean"] == os_.book_read(tb)["word"] == "quiet"
+    assert r["bull5"] == 1600.0 and r["near"] == "quiet"
+
+
+def test_options_build_guard_survives_a_module_reload(monkeypatch, tmp_path):
+    """A live build thread from an earlier copy of the module blocks a second build."""
+    import threading
+    from eqbtst import fno_opt
+    monkeypatch.setattr(fno_opt, "AUTO_BUILD", True)
+    monkeypatch.setattr(fno_opt, "_DIR", tmp_path)
+    monkeypatch.setattr(fno_opt, "_STATE", {"day": None, "done": 0, "total": 0, "running": False, "error": ""})
+    monkeypatch.setattr(fno_opt, "_MEM", {})
+    stop = threading.Event()
+    t = threading.Thread(target=stop.wait, name="opt-stance-20261215", daemon=True)
+    t.start()
+    started = []
+    monkeypatch.setattr(fno_opt, "_build", lambda *a: started.append(a))
+    try:
+        df, why = fno_opt.frame(dt.date(2026, 12, 16), ["AAA"])
+        assert df is None and "earlier build" in why and not started
+    finally:
+        stop.set()
+        t.join()
+
+
+def test_old_rule_files_are_not_reused(tmp_path, monkeypatch):
+    from eqbtst import fno_opt
+    monkeypatch.setattr(fno_opt, "_DIR", tmp_path)
+    pd.DataFrame({"symbol": ["AAA"], "lean": ["bullish"]}).to_parquet(tmp_path / "opt_20261216.parquet")
+    assert fno_opt._file(dt.date(2026, 12, 16)).name == "opt_v3_20261216.parquet"
+    assert not fno_opt._file(dt.date(2026, 12, 16)).exists()
+    assert fno_opt._fallback(dt.date(2026, 12, 16)) is None           # v1 is never a fallback
+
+
+def test_v2_words_stay_on_screen_while_v3_builds(tmp_path, monkeypatch):
+    """17 Dec 2026: the v3 rebuild (adds the net share) takes ~10 min; the v2 file of the same
+    day keeps the words on the board meanwhile, with the build status beside them."""
+    from eqbtst import fno_opt
+    monkeypatch.setattr(fno_opt, "_DIR", tmp_path)
+    monkeypatch.setattr(fno_opt, "_MEM", {})
+    monkeypatch.setattr(fno_opt, "AUTO_BUILD", False)
+    monkeypatch.setattr(fno_opt, "_STATE", {"day": None, "done": 0, "total": 0, "running": False, "error": ""})
+    pd.DataFrame({"symbol": ["AAA"], "near": ["bearish"], "next": ["bearish"], "far": ["quiet"],
+                  "err": [""], "lean": ["bearish"]}).to_parquet(tmp_path / "opt_v2_20261216.parquet")
+    df, status = fno_opt.frame(dt.date(2026, 12, 16), ["AAA"])
+    assert df is not None and status                                   # words + a status
+    assert fno_opt.cells(df).loc["AAA", fno_opt.COL_NET] == "…"

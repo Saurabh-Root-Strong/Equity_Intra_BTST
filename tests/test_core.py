@@ -1585,5 +1585,6 @@ def test_positional_coil_up_off_the_edge_is_a_long():
 def test_intraday_page_opens_on_structure_scan():
     """User, 16 Dec 2026: the page must open on Structure scan, not Live snapshot."""
     src = io.open("eqbtst/dashboard.py", encoding="utf-8").read()
-    m = re.search(r'vcol\.radio\("View", \["Live snapshot", "🔬 Structure scan"\], index=(\d)', src)
-    assert m and m.group(1) == "1"
+    m = re.search(r'vcol\.radio\("View", \["Live snapshot", "🔬 Structure scan"\],\s*'
+                  r'index=1 if st\.runtime\.exists\(\) else 0', src)
+    assert m, "the live page must open on Structure scan (index 1)"

@@ -484,9 +484,12 @@ def test_sr_columns_lead_the_row_when_the_filter_decides_the_list():
     # SCAN THE WHOLE FUNCTION, never a fixed byte count — a comment added inside it would
     # otherwise push the assertion out of the window and fail a test about unchanged code.
     body = dash[i:dash.index("long_cols = _day_by_setup(", i)]
-    assert "if _conf_f:" in body and '"sr_conf", "conf_gap"' in body
-    # hoisted to just after `symbol`, i.e. BEFORE the setup relocation runs
-    assert body.index('_sr = [c for c in ("sr_conf", "conf_gap")') < body.index('if "setup" in cols:')
+    # User, 16 Dec 2026 re-specified it: `conf gap` still leads (right after symbol), but
+    # `S/R aligned` moves to the LAST column of the row.
+    assert "if _conf_f:" in body and '_sr = [c for c in ("conf_gap",)' in body
+    assert body.index('_sr = [c for c in ("conf_gap",)') < body.index('if "setup" in cols:')
+    assert body.index('if "setup" in cols:') < body.index(
+        'cols = [c for c in cols if c != "sr_conf"] + ["sr_conf"]')
 
 
 def test_column_lists_cannot_render_a_duplicate_column():

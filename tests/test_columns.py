@@ -124,9 +124,10 @@ def test_entered_lands_before_ltp_in_the_universe_table():
     """Reproduces the real insertion against the real light_cols shape. Anchoring on `ltp`
     and re-reading its index per insert walks the anchor right as each insert shifts it,
     landing `at`/`since%` AFTER ltp -- which is the bug this pins."""
-    fno_cols = ["Fut 1–2d", "Fut expiries", "Opt Near", "Opt Next"]
+    from eqbtst import fno
+    fno_cols = list(fno.COLS)
     light_cols = (["symbol", "sector", "sector tilt", "ltp", "day%"]
-                  + ["setup", "deliv trend"] + fno_cols + ["carry"]
+                  + ["setup"] + fno_cols + ["deliv trend"] + ["carry"]
                   + ["loc", "at_wall", "sup", "sup_t", "res", "res_t", "headroom",
                      "big_wall", "big_gap"]
                   + ["wtd_deliv7", "deliv_vs_100d", "turn₹L", "side"])
@@ -302,3 +303,67 @@ def test_short_entry_times_degrade_without_raising():
         _live.fetch_intraday = orig
     assert _live.add_short_entry_times(pd.DataFrame(), "4h", "1h").empty
     assert list(_live.add_short_entry_times(pd.DataFrame({"x": [1]}), "4h", "1h").columns) == ["x"]
+
+
+def test_sr_on_order_conf_gap_first_sr_aligned_last_delivery_after_options():
+    """User, 16 Dec 2026, S/R toggle ON: symbol, conf gap, setup ... sector tilt, the F&O
+    block (Fut 1-2d .. Opt Next), THEN deliv trend; `S/R aligned` is the very last column.
+    Pinned on the source of both lists (pre-filter light_cols and the filtered _day_by_setup)."""
+    import io
+    import re
+    src = io.open("eqbtst/dashboard.py", encoding="utf-8").read()
+    assert 'light_cols = (["symbol"] + (["conf_gap"] if _conf_f else [])' in src
+    assert 'light_cols = [c for c in light_cols if c != "sr_conf"] + ["sr_conf"]' in src
+    assert 'cols = [c for c in cols if c != "sr_conf"] + ["sr_conf"]' in src
+    assert len(re.findall(r'fno\.COLS \+ \["deliv trend"\]', src)) >= 3
+    assert not re.search(r'"deliv trend"\]\s*\+\s*fno\.COLS', src)
+
+
+def test_dn_age_and_setup_sit_after_delivery_trend():
+    """User, 16 Dec 2026 (SHORT tab screenshot): `dn age` and `setup` move to right after
+    `deliv trend`, which follows the F&O block."""
+    import io
+    src = io.open("eqbtst/dashboard.py", encoding="utf-8").read()
+    i = src.index("def _after_delivery")
+    ns = {}
+    exec(src[i:src.index("def _cols(df, cols):", i)], ns)
+    f = ns["_after_delivery"]
+    from eqbtst import fno
+    c = (["symbol", "sector", "sector tilt", "entered", "at", "since%", "dn_age", "ltp", "day%",
+          "setup"] + fno.COLS + ["deliv trend", "carry", "loc"])
+    out = f(c)                                       # neither flag: entered stays up front
+    j = out.index("deliv trend")
+    assert out[j + 1:j + 3] == ["dn_age", "setup"], out
+    assert out.index("entered") < out.index("ltp")
+    # Structure rules (S/R OFF), user 16 Dec 2026: entered / at / since% next to delivery too
+    t = f(c, timing=True)
+    k = t.index("deliv trend")
+    assert t[k + 1:k + 6] == ["entered", "at", "since%", "dn_age", "setup"], t
+    assert out.index("day%") < out.index(fno.COLS[0]) < j
+    assert sorted(out) == sorted(c)                                  # nothing lost or added
+    assert f(["symbol", "setup"]) == ["symbol", "setup"]               # no anchor: unchanged
+    assert "_c = _after_delivery(_c, timing=not _conf_f, sr=_conf_f)" in src
+    # and the filtered / S/R tables (user, 16 Dec 2026: "when S/R is on, setup after delivery")
+    body = src[src.index("def _day_by_setup"):src.index("long_cols = _day_by_setup(")]
+    assert body.index("cols = _after_delivery(cols, timing=not _conf_f, sr=_conf_f)") \
+        < body.index('+ ["sr_conf"]')
+
+
+def test_sr_on_conf_gap_and_arrival_clock_sit_after_delivery():
+    """User, 17 Dec 2026 (S/R toggle ON screenshot): `conf gap` and `at level since` (with its
+    `at (arrival)` / `since arrival%` / `bars`) move from the front to right after `deliv trend`."""
+    import io
+    src = io.open("eqbtst/dashboard.py", encoding="utf-8").read()
+    i = src.index("def _after_delivery")
+    ns = {}
+    exec(src[i:src.index("def _cols(df, cols):", i)], ns)
+    f = ns["_after_delivery"]
+    from eqbtst import fno
+    c = (["symbol", "conf_gap", "entered", "at", "since%", "at_bars", "sector", "sector tilt",
+          "ltp", "day%", "dn_age", "setup"] + fno.COLS + ["deliv trend", "carry", "loc", "sr_conf"])
+    out = f(c, sr=True)
+    k = out.index("deliv trend")
+    assert out[k + 1:k + 8] == ["conf_gap", "entered", "at", "since%", "at_bars",
+                                "dn_age", "setup"], out
+    assert out[:2] == ["symbol", "sector"] and out[-1] == "sr_conf"
+    assert sorted(out) == sorted(c)

@@ -22,3 +22,13 @@ def _isolated_fyers_counter(tmp_path, monkeypatch):
     yield
     live._CALLS.clear()
     live._PENDING.update({"calls": 0, "by_kind": {}})
+
+
+@pytest.fixture(autouse=True)
+def _no_options_build(monkeypatch):
+    """fno.positioning() starts the background options build (8-24 s a stock, ~218 stocks)
+    for a date with no saved file. Its worker threads are not daemons, so one test touching
+    the real archive kept pytest alive for the whole build. Tests opt in explicitly."""
+    from eqbtst import fno_opt
+    monkeypatch.setattr(fno_opt, "AUTO_BUILD", False)
+    yield

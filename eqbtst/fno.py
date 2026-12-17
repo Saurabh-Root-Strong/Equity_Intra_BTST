@@ -98,6 +98,8 @@ from __future__ import annotations
 
 import datetime as dt
 import functools
+import threading
+import time
 import os
 import sys
 
@@ -133,15 +135,31 @@ from eqbtst import config
 #                    price x open-interest word of the whole book (all months together).
 #   "Fut expiries" = its near, next, far rows' trend stance, comma-separated in that order.
 # See _futures_view() for the reads and HELP_FUT_* for what was measured about them.
-COLS = ["Fut 1–2d", "Fut expiries", "Opt Near", "Opt Next"]
-FUT_COLS = ["Fut 1–2d", "Fut expiries"]
-_SRC = {"Opt Near": "near_opt_label",   "Opt Next": "next_opt_label"}
+# OPTIONS COLUMNS REPLACED the same day: Opt Near / Opt Next -> "Opt 1–2d" + "Opt expiries",
+# from DCM Options Analysis' "Expiry by expiry" table (eqbtst/fno_opt.py, background-built).
+# Headers carry the order (near · next · far); cells are colour-coded 🟢 long / 🔴 short.
+from eqbtst import fno_opt as _opt                          # noqa: E402
+
+# The reads are computed as separate PARTS and shown as TWO columns (user, 16 Dec 2026:
+# "one column instead of two, it adjusts"): `1–2d ┃ near, next ┃ number` per instrument.
+# User, 17 Dec 2026: the FAR month is dropped (thin, its closes lag) and its slot carries a
+# NUMBER for the near month instead -- futures: DCM's "Pressure behind it" (measured chance the
+# near month's LONG/SHORT stance is still the same 10 sessions on); options: DCM's "Helping −
+# pushing" net share behind the near contract's stance (DCM has no survival model for options).
+FUT_EXP = "Fut expiries (near · next)"
+FUT_PRESS = "Fut pressure (near)"
+FUT_COLS = ["Fut 1–2d", FUT_EXP, FUT_PRESS]                 # internal parts
+_PARTS = FUT_COLS + _opt.COLS
+SEP = " ┃ "
+FUT = "Fut (1–2d ┃ near · next ┃ pressure)"
+OPT = "Opt (1–2d ┃ near · next ┃ net)"
+COLS = [FUT, OPT]
 
 # NSE serves ~1 year of date-addressable UDiFF F&O bhavcopy and DCM retains a rolling window;
 # before this there is simply nothing to read, which is a different answer from "no F&O".
 _RETENTION_HINT = "F&O bhavcopy retention — the archive does not go back this far"
 
-_EMPTY = pd.DataFrame(columns=COLS)
+_EMPTY = pd.DataFrame(columns=_PARTS)
 
 
 def _dcm():
@@ -173,9 +191,9 @@ def _fno_dates() -> list:
         return []
 
 
-_STANCE_WORD = {"long": "▲ LONG", "short": "▼ SHORT", "flat": "■ FLAT"}
-_LEAN_SIDE = {"long build-up": "▲ up", "short covering": "▲ up",
-              "short build-up": "▼ down", "long unwinding": "▼ down"}
+_STANCE_WORD = {"long": "🟢 LONG", "short": "🔴 SHORT", "flat": "⚪ FLAT"}
+_LEAN_SIDE = {"long build-up": "🟢 up", "short covering": "🟢 up",
+              "short build-up": "🔴 down", "long unwinding": "🔴 down"}
 _LOOKBACK_DAYS = 60     # calendar days of the panel read: the 5-session word needs ~11 sessions
 
 
@@ -188,6 +206,14 @@ def _stance_panel(used: dt.date) -> pd.DataFrame:
     (~25 s) exactly as its own page would, and its in-memory copy is dropped afterwards.
     Measured 16 Dec 2026: the 5-session word read from a 15-session slice equals the full-panel
     read on 224 of 224 symbols."""
+    f = _panel_file()
+    cut = pd.Timestamp(used) - pd.Timedelta(days=_LOOKBACK_DAYS)
+    return pd.read_parquet(f, filters=[("trade_date", ">=", cut)])
+
+
+def _panel_file():
+    """Path of DCM's stance-panel cache for the newest F&O file; DCM builds it (~25 s) exactly as
+    its own page would when it is missing, and its 170 MB in-memory copy is dropped after."""
     os.environ.setdefault("CLOUD_MODE", "true")            # read-only: see the module docstring
     if _dcm() is None:                                     # puts DCM on sys.path
         raise RuntimeError("DCM not importable")
@@ -195,28 +221,53 @@ def _stance_panel(used: dt.date) -> pd.DataFrame:
     latest = fs.latest_session()
     if latest is None:
         raise RuntimeError("no futures in the F&O archive")
-    cut = pd.Timestamp(used) - pd.Timedelta(days=_LOOKBACK_DAYS)
     f = fs._cache_dir() / f"panel_{fs.file_stamp(latest)}.parquet"
-    if f.exists():
+    if not f.exists():
         try:
-            return pd.read_parquet(f, filters=[("trade_date", ">=", cut)])
-        except Exception:                                   # noqa: BLE001 -- rebuild below
-            pass
-    try:
-        p = fs.get_panel(latest)
-        return p[p["trade_date"] >= cut].copy()
-    finally:
-        fs._MEM.clear()                                    # do not keep 170 MB in this process
+            fs.get_panel(latest)                           # writes the file
+        finally:
+            fs._MEM.clear()                                # do not keep 170 MB in this process
+    if not f.exists():
+        raise RuntimeError("DCM stance panel not built")
+    return f
+
+
+def _near_pressure(p: pd.DataFrame, day: pd.Timestamp) -> pd.Series:
+    """DCM's "Pressure behind it" for each stock's NEAR month on `day` (0..1), by DCM's own code.
+
+    The model is DCM's pressure_model(): a logistic fit on every all-months reading whose
+    10-session outcome was known by `day` (never later), read from the 'all' rows of the same
+    panel file. Scored on the near month's three trailing features, exactly as fs.board() does
+    per slot -- verified 17 Dec 2026: 18/18 symbols identical to board()'s near row. A FLAT or
+    unreadable stance has no pressure (DCM leaves it blank too): missing from the result."""
+    import numpy as np
+    from src.analytics import futures_stance as fs
+    a = pd.read_parquet(_panel_file(), columns=["symbol", "slot", "trade_date", "stance", "z", "oi_dir"],
+                        filters=[("slot", "==", "all")])
+    b, _n = fs.pressure_model(a, day.date())
+    if b is None:
+        return pd.Series(dtype=float)
+    near = p[p["slot"] == "near"]
+    if near.empty:
+        return pd.Series(dtype=float)
+    f = fs.pressure_frame(near)
+    f = f[f["trade_date"] == day].set_index("symbol")
+    X = f[["lhead", "slope", "oi_back"]].astype(float)
+    ok = f["stance"].isin(["long", "short"]) & np.isfinite(X).all(axis=1)
+    if not ok.any():
+        return pd.Series(dtype=float)
+    x = np.column_stack([np.ones(int(ok.sum())), X[ok].to_numpy()])
+    return pd.Series(1.0 / (1.0 + np.exp(-np.clip(x @ b, -30, 30))), index=f.index[ok].astype(str))
 
 
 def _futures_view(used: dt.date) -> tuple:
     """(frame indexed by symbol with FUT_COLS, reason). Never raises.
 
-    Fut expiries: near, next, far trend stance ("■ FLAT, ▲ LONG, ▲ LONG"). A month with no
+    Fut expiries: near, next, far trend stance ("⚪ FLAT, 🟢 LONG, 🟢 LONG"). A month with no
     reading (a far month that has not traded, warm-up) is "—" in its place, never skipped, so
     the position in the list always means the same month.
     Fut 1–2d: the whole book's last 5 sessions, price x open interest against its usual path
-    for that point of the roll cycle — "▲ up · short covering". "■ no clear side" inside the
+    for that point of the roll cycle — "🟢 up · short covering". "⚪ Unclear" inside the
     dead zones; "—" when the month is too new to have a usual path."""
     empty = pd.DataFrame(columns=FUT_COLS)
     try:
@@ -234,18 +285,25 @@ def _futures_view(used: dt.date) -> tuple:
         cells = []
         for sym in st_.index:
             words = [_STANCE_WORD.get(st_.at[sym, s] if s in st_.columns else None, "—")
-                     for s in ("near", "next", "far")]
+                     for s in ("near", "next")]
             cells.append(", ".join(words))
-        out = pd.DataFrame({"Fut expiries": cells}, index=st_.index.astype(str))
+        out = pd.DataFrame({FUT_EXP: cells}, index=st_.index.astype(str))
+        # the pressure part may fail on its own (model too thin early in the archive): the
+        # stance words above are still right, so it degrades to "—" instead of blanking them
+        try:
+            pr = _near_pressure(p, day)
+            out[FUT_PRESS] = [f"{pr[s]:.0%}" if s in pr.index else "—" for s in out.index]
+        except Exception:                                    # noqa: BLE001
+            out[FUT_PRESS] = "—"
         lf = fs.lean_frame(p)
         lf = lf[lf["trade_date"] == day].set_index("symbol")
         lean = {}
         for sym, r in lf.iterrows():
             q5 = r["q5"]
             if q5 == "quiet":
-                lean[sym] = "■ no clear side"
+                lean[sym] = "⚪ Unclear"
             elif q5 in _LEAN_SIDE:
-                lean[sym] = f"{_LEAN_SIDE[q5]} · {q5}" + (" · expiry inside" if r.get("settle5") else "")
+                lean[sym] = _LEAN_SIDE[q5]           # the word only (user: "just down")
             else:
                 lean[sym] = "—"
         out["Fut 1–2d"] = pd.Series(lean).reindex(out.index).fillna("—")
@@ -254,8 +312,31 @@ def _futures_view(used: dt.date) -> tuple:
         return empty, f"futures stance read failed: {type(exc).__name__}"
 
 
-@functools.lru_cache(maxsize=8)
+# A FAILED READ IS NOT CACHED. This was functools.lru_cache, which kept a failure exactly like
+# an answer: on 16 Dec 2026 a DCM process held the DuckDB lock for a few minutes, one board
+# rerun in that window cached "no F&O" (or a futures-less frame), and every table showed "—" in
+# all four F&O columns until ↻ refresh -- while a fresh process read all 218 names fine.
+# Success is kept (EOD data, one file a day); a failure is retried after _RETRY_S.
+_RETRY_S = 60
+_BD: dict = {}                 # day -> (result, stored_at, ok)
+_BD_LOCK = threading.Lock()
+
+
 def _breakdown(day: dt.date) -> tuple:
+    with _BD_LOCK:
+        hit = _BD.get(day)
+    if hit and (hit[2] or time.time() - hit[1] < _RETRY_S):
+        return hit[0]
+    res = _breakdown_read(day)
+    ok = not res[1].get("reason") and not res[1].get("fut_reason")
+    with _BD_LOCK:
+        if len(_BD) >= 8:
+            _BD.clear()
+        _BD[day] = (res, time.time(), ok)
+    return res
+
+
+def _breakdown_read(day: dt.date) -> tuple:
     fn = _dcm()
     if fn is None:
         return _EMPTY.copy(), {"date_used": None, "stale_days": None, "n": 0,
@@ -279,16 +360,15 @@ def _breakdown(day: dt.date) -> tuple:
     if df is None or df.empty:
         return _EMPTY.copy(), {"date_used": used, "stale_days": (day - used).days, "n": 0,
                                "reason": "F&O engine returned nothing for that date"}
-    out = pd.DataFrame({k: df[v] for k, v in _SRC.items() if v in df.columns})
-    out.index = df["symbol"].astype(str)
+    out = pd.DataFrame(index=df["symbol"].astype(str))      # the F&O stock list of `used`
     # Futures from DCM's stance table, SAME session as the options (`used`): never a newer one
     fut, fut_why = _futures_view(used)
     out = out.join(fut, how="outer") if not fut.empty else out
-    for c in COLS:                                           # keep the shape stable
+    for c in FUT_COLS:                                       # keep the shape stable
         if c not in out.columns:
             out[c] = "—"
     out = out.fillna("—")
-    return out[COLS], {"date_used": used, "stale_days": (day - used).days,
+    return out[FUT_COLS], {"date_used": used, "stale_days": (day - used).days,
                        "n": int(len(out)), "reason": "", "fut_reason": fut_why}
 
 
@@ -304,9 +384,58 @@ def positioning(as_of) -> tuple:
         if not isinstance(day, dt.date):
             raise TypeError("as-of did not resolve to a date")
     except Exception:                                        # noqa: BLE001
-        return _EMPTY.copy(), {"date_used": None, "stale_days": None, "n": 0,
-                               "reason": "bad as-of"}
-    return _breakdown(day)
+        return _merge(_EMPTY.copy()), {"date_used": None, "stale_days": None, "n": 0,
+                                       "reason": "bad as-of"}
+    base, meta = _breakdown(day)
+    parts, meta = _with_options(base, meta)
+    return _merge(parts), meta
+
+
+def _join(lean, exp, num="—") -> str:
+    """`lean ┃ near, next ┃ number`; one "—" when the stock has no reading at all. The number
+    keeps its slot even when blank, so position always means the same thing."""
+    lean, exp, num = (v if isinstance(v, str) and v else "—" for v in (lean, exp, num))
+    if lean == "—" and exp == "—" and num == "—":
+        return "—"
+    return f"{lean}{SEP}{exp}{SEP}{num}"
+
+
+def _merge(parts: pd.DataFrame) -> pd.DataFrame:
+    """Six parts -> the two board columns: `🔴 down ┃ 🔴 SHORT, 🔴 SHORT ┃ 72%`."""
+    out = pd.DataFrame(index=parts.index)
+    out[FUT] = [_join(a, b, c) for a, b, c in
+                zip(parts["Fut 1–2d"], parts[FUT_EXP], parts[FUT_PRESS])]
+    out[OPT] = [_join(a, b, c) for a, b, c in
+                zip(parts[_opt.COL_LEAN], parts[_opt.COL_EXP], parts[_opt.COL_NET])]
+    return out[COLS]
+
+
+def _with_options(base: pd.DataFrame, meta: dict) -> tuple:
+    """Add the options columns. NOT cached with the rest: they come from a background build
+    that finishes minutes after the first render, and must appear without a restart."""
+    out = base.copy()
+    for c in _opt.COLS:
+        out[c] = "—"
+    meta = dict(meta)
+    used = meta.get("date_used")
+    # the F&O STOCK list of that session (the options engine's own list), never the futures
+    # cells: a futures read that failed must not hide options that are already built
+    syms = list(out.index)
+    if used is None or not syms:
+        return out[_PARTS], meta
+    try:
+        df, status = _opt.frame(used, syms)
+    except Exception as exc:                                 # noqa: BLE001
+        df, status = None, f"options read failed: {type(exc).__name__}"
+    meta["opt_status"] = status
+    if df is not None and len(df):
+        cells = _opt.cells(df)
+        for c in _opt.COLS:
+            out[c] = out.index.map(cells[c]).fillna("—")
+    elif status:
+        if "building" in status or "waiting" in status:
+            out[_opt.COL_LEAN] = "⏳ building"
+    return out[_PARTS], meta
 
 
 def annotate(df: pd.DataFrame, as_of) -> pd.DataFrame:
@@ -337,6 +466,8 @@ def stale_note(meta: dict) -> str:
     base = f"F&O positioning as of the **{d:%d %b}** close ({meta.get('n', 0)} names)"
     if meta.get("fut_reason"):
         base += f" · ⚠ futures columns blank — {meta['fut_reason']}"
+    if meta.get("opt_status"):
+        base += f" · ⏳ {meta['opt_status']}"
     if s <= 0:
         return base + " — same session as the board."
     return (base + f" — **{s} day(s) behind** the board's as-of date. The bhavcopy publishes "
@@ -344,18 +475,19 @@ def stale_note(meta: dict) -> str:
 
 
 def clear_cache() -> None:
-    _breakdown.cache_clear()
+    with _BD_LOCK:
+        _BD.clear()
+    _opt.reset_error()
 
 
 HELP_FUT_LEAN = (
     "**FUTURES · NEXT 1–2 DAYS** — DCM Futures Analysis, row *next 1–2 days · read on the last "
     "5 sessions*, for the whole futures book (all months together).\n\n"
-    "**▲ up** = long build-up (price ↑, open interest ↑) or short covering (price ↑, OI ↓) · "
-    "**▼ down** = short build-up (price ↓, OI ↑) or long unwinding (price ↓, OI ↓) · "
-    "**■ no clear side** = inside the dead zone (price under 0.2%, OI under 3% off its usual "
+    "**🟢 up** = long build-up (price ↑, open interest ↑) or short covering (price ↑, OI ↓) · "
+    "**🔴 down** = short build-up (price ↓, OI ↑) or long unwinding (price ↓, OI ↓) · "
+    "**⚪ Unclear** = inside the dead zone (price under 0.2%, OI under 3% off its usual "
     "path). The OI change is measured **against its usual path at that point of the roll "
-    "cycle**, so the monthly roll does not read as a build. *expiry inside* = a settlement fell in "
-    "those 5 sessions, part of the OI change is the roll.\n\n"
+    "cycle**, so the monthly roll does not read as a build.\n\n"
     "**Measured on NSE (Aug 2022–Dec 2026, 204k stock-days): this word does NOT call the next "
     "1–2 sessions** — following it was right 47–51% of the time, no pattern with |t| ≥ 2. "
     "Description of the last week's positions, not a forecast.\n\n"
@@ -365,34 +497,35 @@ HELP_FUT_LEAN = (
 
 HELP_FUT_EXP = (
     "**FUTURES · EXPIRIES** — DCM Futures Analysis, *Month by month — trend stance*: the "
-    "**near, next, far** month's stance, comma-separated in that order.\n\n"
-    "`■ FLAT, ▲ LONG, ▲ LONG` = near FLAT · next LONG · far LONG.\n\n"
+    "**near, next** month's stance, in that order (far dropped: thin, its closes lag).\n\n"
+    "`⚪ FLAT, 🟢 LONG` = near FLAT · next LONG.\n\n"
     "Stance = the month's 21-session price move scored against its own year of 21-session "
-    "moves: ▲ LONG / ▼ SHORT beyond the dead zone (|z| 0.25), ■ FLAT inside it. A position "
-    "showing **—** = that month has no reading (a far month with no trades, or warm-up).\n\n"
+    "moves: 🟢 LONG / 🔴 SHORT beyond the dead zone (|z| 0.25), ⚪ FLAT inside it. A position "
+    "showing **—** = that month has no reading (warm-up).\n\n"
     "**Measured on NSE 2022–2026: the trend stance earned nothing** (pooled −1.0%/yr, t −0.4). "
-    "The far month trades thinly, so its closes lag — read near first.\n\n"
-    "**CONTEXT ONLY — nothing in the engine reads it.** **—** = no stock futures."
+    "**CONTEXT ONLY — nothing in the engine reads it.**"
 )
 
-HELP_OPT = (
-    "**OPTIONS positioning** for that expiry — open interest against PREMIUM on each leg, then "
-    "combined. From the NSE F&O bhavcopy (EOD, via Daily_Cash_Market).\n\n"
-    "Per leg: **Buying** = OI ↑ premium ↑ (demand) · **Writing** = OI ↑ premium ↓ (supply) · "
-    "**SC** = OI ↓ premium ↑ (writers buying back) · **LE** = OI ↓ premium ↓ (buyers giving up).\n\n"
-    "Puts read **inverted** against calls — writing or closing a put is bullish, buying one is "
-    "bearish. Combined:\n"
-    "🔥 **Bull C.Buy+P.Wrt** — both legs bullish\n"
-    "❄️ **Bear C.Wrt+P.Buy** — both legs bearish\n"
-    "📊 **Range C+P.Wrt** — both legs WRITTEN: short volatility, the book expects a range\n"
-    "⚡ **Vol Bet C+P.Buy** — both bought: someone is paying for a move, direction unstated\n"
-    "Single-sided reads show the informative leg, coloured by its true sentiment.\n\n"
-    "**PCR** (put OI ÷ call OI) is appended as context, NOT the call. High PCR is conventionally "
-    "read as bullish, but it is also just where the open interest happens to sit.\n\n"
-    "⚠ **EOD, not live** — see the date in the caption above the table.\n\n"
-    "⚠ Unlike the futures column, the options read has **no post-roll guard**: in the days around "
-    "a monthly expiry the near-month legs are being closed and rolled, so the label reflects "
-    "housekeeping rather than a view.\n\n"
-    "⚠ **CONTEXT ONLY — nothing in the engine reads it.** "
-    "**—** = the name has no F&O."
+# DCM futures_stance.PRESS_WORDS / PRESS_STUDY (walk-forward, 156,860 rows, AUC 0.69).
+HELP_FUT_PRESS = (
+    "**PRESSURE (near month)** — DCM's *Pressure behind it*: the measured chance the near "
+    "month's 🟢 LONG / 🔴 SHORT stance is **still the same 10 sessions from now**.\n\n"
+    "| shown | DCM word | held 10 sessions | sessions left (median) |\n"
+    "|---|---|---|---|\n"
+    "| 80%+ | firm | 85% | 17 |\n"
+    "| 65–79% | holding | 69% | 11 |\n"
+    "| 50–64% | fading | 56% | 7 |\n"
+    "| under 50% | near the flip | 41% | 4 |\n\n"
+    "**How long, not how far:** a firm stance did NOT move more. **—** = near month FLAT "
+    "or no reading (no stance, no pressure)."
 )
+
+
+# One tooltip per column, keyed by the column's own name: the board's column config is built
+# from this, so a renamed column cannot render without its explanation.
+_FMT = ("**Read it as `1–2d ┃ near, next ┃ number`** — first: the last 5 sessions' read; "
+        "middle: near and next monthly contract; last: a number for the NEAR month. 🟢 long / "
+        "up · 🔴 short / down · ⚪ flat / Unclear · **—** = no reading.\n\n---\n\n")
+_SEP = "\n\n---\n\n"
+HELP = {FUT: _FMT + HELP_FUT_PRESS + _SEP + HELP_FUT_LEAN + _SEP + HELP_FUT_EXP,
+        OPT: _FMT + _opt.HELP_NET + _SEP + _opt.HELP_LEAN + _SEP + _opt.HELP_EXP}

@@ -49,6 +49,23 @@ div[role="tooltip"] p{margin-bottom:.4rem;}
 </style>""", unsafe_allow_html=True)
 
 
+def _after_delivery(cols: list, timing: bool = False, sr: bool = False) -> list:
+    """Right after `deliv trend` (user, 16 Dec 2026): `entered`, `at`, `since%` (when
+    `timing` -- Structure rules, S/R toggle OFF), then `dn_age`, then `setup`.
+    With `sr` (S/R toggle ON, user 17 Dec 2026): `conf_gap`, then the arrival clock --
+    `entered` ('at level since'), `at`, `since%`, `at_bars` -- lead that block instead.
+    A list without `deliv trend` is returned unchanged; columns not in it are not added."""
+    lead = (("conf_gap", "entered", "at", "since%", "at_bars") if sr
+            else ("entered", "at", "since%") if timing else ())
+    want = lead + ("dn_age", "setup")
+    shift = [c for c in want if c in cols]
+    if "deliv trend" not in cols or not shift:
+        return list(cols)
+    rest = [c for c in cols if c not in shift]
+    i = rest.index("deliv trend") + 1
+    return rest[:i] + shift + rest[i:]
+
+
 def _cols(df, cols):
     """Only the columns that actually exist, each ONCE — tolerates a stale cache / older board
     that predates a new column (e.g. 'entered'), so a missing column never crashes.
@@ -1276,8 +1293,7 @@ DELIV_HELP_SHORT = ("DELIVERY % — share of volume taken for delivery, not squa
 # two have already disagreed once (the block vanished under a filter). Futures = DCM's trend
 # stance table (next 1-2 days word + near/next/far stance, 16 Dec 2026); options = the 1-DAY
 # read per expiry. See the block above fno.COLS.
-_FNO_HELP = {"Fut 1–2d": fno.HELP_FUT_LEAN, "Fut expiries": fno.HELP_FUT_EXP,
-             "Opt Near": fno.HELP_OPT,       "Opt Next": fno.HELP_OPT}
+_FNO_HELP = fno.HELP
 # `carry` rides with the F&O block: same instrument (the futures), same status
 # (CONTEXT, wired to no decision). It is a separate module because it is a SPREAD read
 # -- futures against cash -- not a positioning label. See arb.py for the measurement.
@@ -1306,7 +1322,7 @@ ARB_DN_AGE = st.column_config.NumberColumn(
 
 FNO_COLS = {
     c: st.column_config.TextColumn(
-        c, width="medium", help=_FNO_HELP[c])
+        c, width="large", help=_FNO_HELP[c])
     for c in fno.COLS
 }
 
@@ -2102,8 +2118,11 @@ if tf == "Intraday":
     _, vcol = st.columns([2, 1])
     # Opens on STRUCTURE SCAN (user, 16 Dec 2026): the horizon dropdown + LONG/SHORT tabs are
     # where the user trades; Live snapshot is one click away. Session state keeps a choice
-    # made in this tab across reruns.
-    view = vcol.radio("View", ["Live snapshot", "🔬 Structure scan"], index=1, horizontal=True,
+    # made in this tab across reruns. Only inside a real Streamlit run (same guard as the
+    # pollers above): a test import of this module has no runtime, st.stop() does not stop
+    # there, and the structure lane would fire a 265-name network scan from a unit test.
+    view = vcol.radio("View", ["Live snapshot", "🔬 Structure scan"],
+                      index=1 if st.runtime.exists() else 0, horizontal=True,
                       key="intraday_view",
                       help=(
                           "TWO LANES.\n\n"
@@ -3253,14 +3272,19 @@ if tf == "Intraday":
         # split, and the no-preset table has no tabs) but demoted.
         # The pre-filter table gets the same treatment, so switching the toggle on does not
         # move the evidence column from one place to another between the two panels.
-        light_cols = (["symbol"] + (["sr_conf", "conf_gap"] if _conf_f else [])
+        # User, 16 Dec 2026 (S/R toggle ON): conf gap right after symbol, `S/R aligned` the
+        # LAST column, `deliv trend` AFTER the F&O block (Opt Next). Same order in the
+        # filtered lists below (_sc / _day_by_setup), so nothing jumps when you filter.
+        light_cols = (["symbol"] + (["conf_gap"] if _conf_f else [])
                       + ["sector", "sector tilt", "ltp", "day%"]
-                      + (["setup", "deliv trend"] + fno.COLS + ["carry"] +
+                      + (["setup"] + fno.COLS + ["deliv trend"] + ["carry"] +
                          ["loc", "at_wall", "sr_conf", "conf_gap", "sup", "sup_t", "res",
                           "res_t", "headroom", "big_wall", "big_gap"]
-                         if _P else ["deliv trend"] + fno.COLS + ["carry"])
+                         if _P else fno.COLS + ["deliv trend"] + ["carry"])
                       + ["wtd_deliv7", "deliv_vs_100d",
                          "s15m", "s1h", "s2h", "s4h", "s1D", "s1W", "turn₹L", "side"])
+        if _conf_f:
+            light_cols = [c for c in light_cols if c != "sr_conf"] + ["sr_conf"]
 
         # WHAT THE TAPE LOOKS LIKE RIGHT NOW — the census of setups across the whole universe,
         # with the full read for each. A tag in a cell is a label; this is what it MEANS.
@@ -3423,6 +3447,10 @@ if tf == "Intraday":
                         _anchor = next((c for c in ("deliv_vs_100d", "wtd_deliv7", "side")
                                         if c in _c), None)
                         _c.insert(_c.index(_anchor) + 1 if _anchor else 1, _e)
+                # User, 16 Dec 2026: `dn age` and `setup` move to just AFTER `deliv trend`
+                # (which itself follows the F&O block), so the row reads price -> F&O ->
+                # delivery -> dn age -> setup. Done last, after every per-tab insert above.
+                _c = _after_delivery(_c, timing=not _conf_f, sr=_conf_f)
                 df_ = arb.annotate(fno.annotate(_wt(_dw(df_, _ASOF_LIVE, _hz), _ASOF_LIVE), _ASOF_LIVE), _ASOF_LIVE)
                 st.dataframe(_fmt(df_)[_cols(df_, _c)], use_container_width=True,
                              hide_index=True,
@@ -3754,7 +3782,7 @@ if tf == "Intraday":
         # to the pre-filter list only, the four columns VANISHED the moment any filter was
         # applied (reported on "Has room"). Any column added to one list must be added to
         # both, or the board silently shows a different shape once you narrow it.
-        _sc = (["setup", "deliv trend"] + fno.COLS + ["carry"] +
+        _sc = (["setup"] + fno.COLS + ["deliv trend"] + ["carry"] +
                ["loc", "at_wall", "sr_conf", "conf_gap", "sup", "sup_t", "res",
                 "res_t", "headroom", "big_wall", "big_gap"]) if _P else []
 
@@ -3783,8 +3811,12 @@ if tf == "Intraday":
             # screen. A list built on a condition must show that condition first; otherwise
             # the eye lands on `setup` and reads a structure tag as the reason. Placed BEFORE
             # `setup` because on this board the level is the thesis and the shape is context.
+            # User, 16 Dec 2026: `conf gap` stays right after symbol, but `S/R aligned` moves
+            # to the LAST column (appended at the end of this function).
+            # User, 17 Dec 2026: `conf gap` + `at level since` now sit right after
+            # `deliv trend` -- _after_delivery(sr=True) below makes the final placement.
             if _conf_f:
-                _sr = [c for c in ("sr_conf", "conf_gap") if c in cols]
+                _sr = [c for c in ("conf_gap",) if c in cols]
                 if _sr:
                     cols = [c for c in cols if c not in _sr]
                     _at = cols.index("symbol") + 1 if "symbol" in cols else 0
@@ -3796,6 +3828,12 @@ if tf == "Intraday":
                 cols = [c for c in cols if c not in move]
                 i = cols.index("setup") + 1
                 cols = cols[:i] + move + cols[i:]
+            # User, 16 Dec 2026 (S/R toggle on): `setup` goes AFTER `deliv trend`, like the
+            # unfiltered table -- so the column sits in the same place whether a filter is on
+            # or not. ltp / day% / sector stay where the relocation above put them.
+            cols = _after_delivery(cols, timing=not _conf_f, sr=_conf_f)
+            if _conf_f and "sr_conf" in cols:
+                cols = [c for c in cols if c != "sr_conf"] + ["sr_conf"]
             return cols
 
         long_cols = _day_by_setup(["symbol", *_sc, "entered", "at", "since%", "at_bars", "time", "bar", "sector", "sec pick", "vs sec%", "sector tilt", "ltp",
