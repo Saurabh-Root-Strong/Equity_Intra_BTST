@@ -2058,6 +2058,9 @@ def test_strike_panel_hover_shows_the_full_details_over_the_candles(monkeypatch,
     # one chart per strike now (user, 12 Dec 2026), not a facet
     assert "facet" not in spec and "spec" not in spec
     layers = spec["layer"]
+    # the volume strip (user, 18 Dec 2026): under everything, the panel's layers above it
+    assert len(layers) == 2 and "v_n" in json.dumps(layers[0]) and "layer" in layers[1]
+    layers = layers[1]["layer"]
     catch = [ly for ly in layers if _is_catch(ly)]
     assert len(catch) == 1
     titles = [x.get("title") for x in catch[0]["encoding"]["tooltip"]]
@@ -2066,7 +2069,8 @@ def test_strike_panel_hover_shows_the_full_details_over_the_candles(monkeypatch,
     assert titles[:3] == [unit, "effect", "calls − puts"]
     # + the day's OI ± per side (user, 11 Dec 2026)
     assert {"CALLS", "PUTS", "who? (can't tell unless ✓)",
-            f"OI ± today, up to this {unit}"} <= set(titles) and len(titles) <= 8
+            f"OI ± today, up to this {unit}", f"volume this {unit} (bar below)"} <= set(titles)
+    assert len(titles) <= 9
     assert "candle O·H·L·C" not in titles             # user 15 Dec: the candle shows it
     # hover bands, keyed on the block time as a number, edges per strike panel; no voronoi
     sel = [p for p in spec.get("params", []) + [q for ly in layers for q in ly.get("params", [])]
@@ -4805,7 +4809,8 @@ def test_pcr_chart_type_draws_a_panel_a_strike_and_the_ladder(monkeypatch, style
     # the OI chart's rows, in its order, PCR in place of 'calls − puts' (user, 16 Dec 2026)
     assert tips == [unit, "effect", f"total OI PCR ({unit} end)",
                     f"PCR ± today (till this {unit})",
-                    "who? (can't tell unless ✓)", f"total OI ({unit} end)"]
+                    "who? (can't tell unless ✓)", f"total OI ({unit} end)",
+                    f"volume this {unit} (bar below)"]
     rows = st.specs[0]["datasets"][st.specs[0]["data"]["name"]]
     z = [r for r in rows if not r["eod"] and r["day"] == "2026-12-15"][0]
     # the ladder's day: calls 1,450 vs base 1,550; puts 2,120 vs base 2,070
@@ -4854,3 +4859,17 @@ def test_show_panel_template_matches_a_full_build():
                       " ", extra=f._layer_frames(hl))
         assert st.got[-1] == f.stable_spec(make(sub, " ", row))
     assert set(cache) == {"plain", "hl"}
+
+
+def test_block_volume_sums_both_sides_and_never_invents_a_zero():
+    """Volume strip under each panel (18 Dec 2026): calls + puts traded in the block; one
+    side missing still counts the other, both missing or a night link = no bar."""
+    nd = pd.DataFrame(dict(c_vol=[1200.0, np.nan, np.nan, 500.0],
+                           p_vol=[3400.0, 800.0, np.nan, 700.0],
+                           eod=[False, False, False, True]))
+    c = f.add_block_volume(nd)
+    assert c["v_tot"].iloc[0] == 4600.0 and c["v_tot"].iloc[1] == 800.0
+    assert pd.isna(c["v_tot"].iloc[2]) and pd.isna(c["v_tot"].iloc[3])
+    assert c["t_vol"].iloc[0] == "4.6k · calls 1.2k · puts 3.4k"
+    assert c["t_vol"].iloc[1] == "800 · calls — · puts 800" and c["t_vol"].iloc[2] == "—"
+    assert f.add_block_volume(pd.DataFrame(dict(eod=[False])))["t_vol"].iloc[0] == "—"

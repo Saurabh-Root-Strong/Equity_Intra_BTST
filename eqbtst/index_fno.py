@@ -8833,6 +8833,49 @@ DRV_Y_W, DRV_Y_W_R = 46, 52          # strike panels' left (OI) / right (index) 
 # strike panel heights, both views (user, 16 Dec 2026: 'vertically a little squeezed'; were
 # 260 / 210 with a legend under each — the legend is now one key by the Wall view button)
 DRV_H_C, DRV_H_L = 340, 280
+# VOLUME UNDER EACH STRIKE PANEL (user, 18 Dec 2026): the OI / PCR marks keep the top 80% of
+# the plot, the block's calls + puts traded volume is a bar strip in the bottom 18% — one
+# panel, one hover, the same time axis. Scaled to the panel's own biggest block (a strike
+# near the money trades 10x a far one; a shared scale would flatten the far ones).
+DRV_PLOT_SHARE, DRV_VOL_SHARE = 0.80, 0.18
+
+
+def _vfmt(v) -> str:
+    """Unsigned compact count for volume: 1,234 → 1.2k, 141,266 → 1.41L; NaN → '—'."""
+    return "—" if v is None or pd.isna(v) else _kfmt(abs(float(v))).lstrip("+")
+
+
+def add_block_volume(nd: pd.DataFrame) -> pd.DataFrame:
+    """v_tot (calls + puts contracts traded in the block, from c_vol / p_vol) and its hover
+    text t_vol. A side with no reading counts as unknown, not zero: both unknown = no bar;
+    an overnight link is not a block (no bar)."""
+    c = nd.copy()
+    cv = pd.to_numeric(c["c_vol"], errors="coerce") if "c_vol" in c else pd.Series(np.nan, index=c.index)
+    pv = pd.to_numeric(c["p_vol"], errors="coerce") if "p_vol" in c else pd.Series(np.nan, index=c.index)
+    tot = cv.fillna(0.0) + pv.fillna(0.0)
+    tot[cv.isna() & pv.isna()] = np.nan
+    if "eod" in c:
+        tot[c["eod"].astype(bool)] = np.nan
+    c["v_tot"] = tot
+    c["t_vol"] = [("—" if pd.isna(t) else f"{_vfmt(t)} · calls {_vfmt(a)} · puts {_vfmt(b)}")
+                  for t, a, b in zip(tot, cv, pv)]
+    return c
+
+
+def _vol_layer(x_lo: str, x_hi: str, xs_d, x_axis, color, tip):
+    """The volume strip: bars from 0 up to the block's volume ÷ the panel's biggest, in the
+    plot's bottom DRV_VOL_SHARE (its own hidden y scale; the spec text is the same for every
+    strike, the data does the scaling)."""
+    import altair as alt
+    vs = alt.Scale(domain=[0, 1], range=[{"expr": "height"},
+                                         {"expr": f"height * {1 - DRV_VOL_SHARE:g}"}])
+    return (alt.Chart().transform_filter("isValid(datum.v_tot) && datum.v_tot > 0")
+            .transform_joinaggregate(v_max="max(v_tot)")
+            .transform_calculate(v_n="datum.v_tot / datum.v_max")
+            .mark_bar(opacity=0.5)
+            .encode(x=alt.X(f"{x_lo}:T", title=None, axis=x_axis, scale=xs_d), x2=f"{x_hi}:T",
+                    y=alt.Y("v_n:Q", title=None, scale=vs, axis=None), y2=alt.datum(0),
+                    color=color, tooltip=tip))
 
 # WALL VIEW (user, 12 Dec 2026: "full screen opens one chart — open at least four and
 # scroll to the rest"). Streamlit's full screen enlarges ONE element and has no full-screen
@@ -9118,20 +9161,25 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
     # the total itself was nowhere). Contracts at the block's end; a night link has none.
     nd["t_tot"] = total_oi_text(nd)
     tip.append(alt.Tooltip("t_tot:N", title=f"total OI ({unit} end)"))
-    ysc = alt.Scale(zero=False, nice=True, padding=22)      # headroom for the labels
+    nd = add_block_volume(nd)
+    tip.append(alt.Tooltip("t_vol:N", title=f"volume this {unit} (bar below)"))
+    # headroom for the labels; the top DRV_PLOT_SHARE of the plot (volume strip below)
+    ysc = alt.Scale(zero=False, nice=True, padding=22,
+                    range=[{"expr": f"height * {DRV_PLOT_SHARE:g}"}, 0])
     y_ax_l = alt.Axis(format="~s", labelFontSize=10)
     y = alt.Y("level:Q", title=None, scale=ysc, axis=y_ax_l)
     seg = alt.Chart().mark_rule(strokeWidth=3, strokeCap="round").encode(
         x=alt.X("t0:T", title=None, axis=x_axis, scale=xs_d), x2="t:T",
         y=alt.Y("y0:Q", title=None, scale=ysc), y2="level:Q",
         tooltip=tip,
-        color=alt.Color("effect:N", title=None,
-                        scale=alt.Scale(domain=["helps the index UP", "pushes the index DOWN",
-                                                "small move", "no clear effect",
-                                                "gap in the log"] + ([DRV_EOD] if win else []),
-                                        range=["#22b864", "#e04848", "#8a93a3", "#8a93a3",
-                                               "#4a505a"] + ([FUT_EOD_COLOR] if win else [])),
-                        legend=alt.Legend(orient="bottom")),
+        color=(seg_col := alt.Color(
+            "effect:N", title=None,
+            scale=alt.Scale(domain=["helps the index UP", "pushes the index DOWN",
+                                    "small move", "no clear effect",
+                                    "gap in the log"] + ([DRV_EOD] if win else []),
+                            range=["#22b864", "#e04848", "#8a93a3", "#8a93a3",
+                                   "#4a505a"] + ([FUT_EOD_COLOR] if win else [])),
+            legend=alt.Legend(orient="bottom"))),
         strokeDash=alt.condition("datum.effect == 'gap in the log' || datum.eod",
                                  alt.value([4, 4]), alt.value([1, 0])))
     end = (alt.Chart().transform_filter("datum.lab != ''")
@@ -9185,6 +9233,10 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
     dr = _day_rules(win.get("bounds") if win else None, xs_d, x_axis)
     inner = alt.layer(*([dr] if dr is not None else []), zero, *body_layers, end, lab_up,
                       lab_dn, *extra, *hair)
+    if nd["v_tot"].notna().any():
+        vol = (_vol_layer("xa", "xb", xs_d, x_axis, col, tip) if candles
+               else _vol_layer("t0", "t", xs_d, x_axis, seg_col, tip))
+        inner = alt.layer(vol, inner).resolve_scale(y="independent")
     if has_ix:
         # under the candles (the hover bands stay on top), its own scale on the right;
         # straight block-to-block segments (a smoothed curve invents moves between readings).
@@ -9193,7 +9245,9 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
         ix_line = (alt.Chart().transform_filter("isValid(datum.ix)")
                    .mark_line(color=IX_LINE_COLOR, strokeWidth=1.2, opacity=0.55)
                    .encode(x=x, y=alt.Y("ix:Q", title=None,
-                                        scale=alt.Scale(zero=False, nice=True, padding=10),
+                                        scale=alt.Scale(zero=False, nice=True, padding=10,
+                                                        range=[{"expr": f"height * {DRV_PLOT_SHARE:g}"},
+                                                               0]),
                                         axis=alt.Axis(orient="right", format=",.0f",
                                                       labelColor=IX_LINE_COLOR,
                                                       labelFontSize=10, tickCount=5,
@@ -9213,7 +9267,8 @@ def _driver_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, blocks: li
         ("small move / no clear effect", "#8a93a3"),
         ("gap in the log", "#6b7280" if candles else "#4a505a", True)]
         + ([(DRV_EOD, FUT_EOD_COLOR, True)] if win else [])
-        + ([(f"{ix_name} (right axis)", IX_LINE_COLOR)] if has_ix else []))
+        + ([(f"{ix_name} (right axis)", IX_LINE_COLOR)] if has_ix else [])
+        + [("volume: bars at the foot, each panel's own scale", "#8a93a3")])
     hgt = DRV_H_C if candles else DRV_H_L
     specs: dict = {}                                         # one Altair conversion a shape
     with box:
@@ -9503,8 +9558,28 @@ def pcr_oi_rows(f_: pd.DataFrame, nd: pd.DataFrame, states, candles: bool, since
             if k in m:
                 for col, v in m[k].items():
                     c.at[i, col] = v
+        # the block's traded volume, for the strip under the panel (user, 18 Dec 2026)
+        vk = [x for x in ("c_vol", "p_vol") if x in od]
+        if vk:
+            vm = dict(zip(_pcr_row_key(od), od[vk].to_dict("records")))
+            for x in vk:
+                c[x] = np.nan
+            for i, k in zip(c.index, _pcr_row_key(c)):
+                if k in vm:
+                    for col, v in vm[k].items():
+                        c.at[i, col] = v
     except Exception:                                        # noqa: BLE001 - rows are extra
         pass
+    if "c_vol" in c and (c["K"] == PCR_ALL).any():
+        # the ladder's bar = the strikes' bars summed, block by block
+        sk = pd.Series([k[1] for k in _pcr_row_key(c)], index=c.index)
+        one_k = c["K"] != PCR_ALL
+        a_ = ~one_k
+        for x in ("c_vol", "p_vol"):
+            if x in c:
+                tot = pd.to_numeric(c.loc[one_k, x], errors="coerce").groupby(
+                    sk[one_k]).sum(min_count=1)
+                c.loc[a_, x] = sk[a_].map(tot).values
     a = c["K"] == PCR_ALL
     if a.any():
         z = c[a].copy()
@@ -9607,12 +9682,15 @@ def _pcr_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, span: str, ru
     if has_ix:
         tip.append(alt.Tooltip("ix:Q", title=f"{ix_name} ({unit} end)", format=",.2f"))
     tip.append(alt.Tooltip("t_tot:N", title=f"total OI ({unit} end)"))
+    f_ = add_block_volume(f_)
+    tip.append(alt.Tooltip("t_vol:N", title=f"volume this {unit} (bar below)"))
     dom = ["PCR up · puts gaining", "PCR down · calls gaining", "small move",
            "gap in the log"] + ([DRV_EOD] if win else [])
     rng_ = ["#22b864", "#e04848", "#8a93a3", "#6b7280"] + ([FUT_EOD_COLOR] if win else [])
     col = alt.Color("effect:N", title=None, scale=alt.Scale(domain=dom, range=rng_),
                     legend=alt.Legend(orient="bottom"))
-    ysc = alt.Scale(zero=False, nice=True, padding=18)
+    ysc = alt.Scale(zero=False, nice=True, padding=18,      # the top share: volume below
+                    range=[{"expr": f"height * {DRV_PLOT_SHARE:g}"}, 0])
     y_ax = (alt.Axis(format=".2f", labelFontSize=FUT_AX_FONT, labelColor=FUT_AX_COLOR,
                      tickCount=6, grid=True, gridOpacity=FUT_GRID) if candles
             else alt.Axis(format=".2f", labelFontSize=10))
@@ -9655,12 +9733,17 @@ def _pcr_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, span: str, ru
                  .encode(x=x, y=alt.Y("ym:Q", title=None, scale=ysc), text="el:N",
                          tooltip=tip)]
     dr = _day_rules(win.get("bounds") if win else None, xs_d, x_axis)
+    vol = (None if not f_["v_tot"].notna().any() else
+           _vol_layer("xa", "xb", xs_d, x_axis, col, tip) if candles
+           else _vol_layer("t0", "t", xs_d, x_axis, col, tip))
     ix_line = None
     if has_ix:
         ix_line = (alt.Chart().transform_filter("isValid(datum.ix)")
                    .mark_line(color=IX_LINE_COLOR, strokeWidth=1.2, opacity=0.55)
                    .encode(x=x, y=alt.Y("ix:Q", title=None,
-                                        scale=alt.Scale(zero=False, nice=True, padding=10),
+                                        scale=alt.Scale(zero=False, nice=True, padding=10,
+                                                        range=[{"expr": f"height * {DRV_PLOT_SHARE:g}"},
+                                                               0]),
                                         axis=alt.Axis(orient="right", format=",.0f",
                                                       labelColor=IX_LINE_COLOR,
                                                       labelFontSize=10, tickCount=5,
@@ -9671,7 +9754,9 @@ def _pcr_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, span: str, ru
     box, _ = _wall_box(st, base_key, legend=list(zip(dom, rng_, [False, False, False, True,
                                                                    True]))
         + [("PCR 1 (dotted, where in range)", "#8a93a3", True)]
-        + ([(f"{ix_name} (right axis)", IX_LINE_COLOR)] if ix_line is not None else []))
+        + ([(f"{ix_name} (right axis)", IX_LINE_COLOR)] if ix_line is not None else [])
+        + ([("volume: bars at the foot, each panel's own scale", "#8a93a3")]
+           if vol is not None else []))
     hgt = DRV_H_C if candles else DRV_H_L
     specs: dict = {}                                         # one Altair conversion a shape
     with box:
@@ -9697,6 +9782,8 @@ def _pcr_panels(st, nd: pd.DataFrame, ks: list, center, mins: int, span: str, ru
                             .encode(y=alt.datum(1.0))] if has_one else [])
                     pcr_l = alt.layer(*([dr] if dr is not None else []), *one, *layers,
                                       *extra, *hair)
+                    if vol is not None:
+                        pcr_l = alt.layer(vol, pcr_l).resolve_scale(y="independent")
                     inner = (alt.layer(ix_line, pcr_l).resolve_scale(y="independent")
                              if ix_line is not None else pcr_l)
                     body = inner if hl is None else alt.layer(inner, hl)
