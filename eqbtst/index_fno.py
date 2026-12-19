@@ -4053,10 +4053,17 @@ def fut_blocks(rows: list, minutes: int = 15, day: dt.date | None = None) -> pd.
         # candle view's wicks
         px_hi, px_lo, oi_hi, oi_lo = (gb["ltp"].max(), gb["ltp"].min(), gb["oi"].max(),
                                       gb["oi"].min())
+        # seen inside the block (first to last reading): what a block after a HOLE gets
         bvol = gb["vol"].max() - gb["vol"].min()
+        # an ordinary block: last reading to last reading, like its OI — first-to-last
+        # dropped the trades between the previous block's last reading and this one's first
+        # (~1 minute of every block; user, 18 Dec 2026, volume strip)
+        vol_ll = last["vol"].diff()
+        vol_ll[vol_ll < 0] = np.nan                  # a feed reset is not negative volume
         # first block's volume = the whole cumulative count at its last reading
         if last.index[0] <= open_b:
             bvol.iloc[0] = last["vol"].iloc[0] if pd.notna(last["vol"].iloc[0]) else np.nan
+            vol_ll.iloc[0] = bvol.iloc[0]
         d_oi = last["oi"].diff()
         d_oi.iloc[0] = last["doi"].iloc[0]                      # vs yesterday's close
         d_px = last["ltp"].diff()
@@ -4077,8 +4084,9 @@ def fut_blocks(rows: list, minutes: int = 15, day: dt.date | None = None) -> pd.
             else:
                 oi_in, px_in, pr = d_oi[b], d_px[b], d_pr.get(b, np.nan)
                 stt = fut_block_state(px_in, oi_in, last["ltp"][b], last["oi"][b])
+            v_b = bvol.get(b, np.nan) if hole else vol_ll.get(b, np.nan)
             out.append((b, last["t"][b], e, last["ltp"][b], d_px[b], last["oi"][b], d_oi[b],
-                        bvol.get(b, np.nan), last["prem"][b], pr, stt, FUT_STATE_LEAN[stt],
+                        v_b, last["prem"][b], pr, stt, FUT_STATE_LEAN[stt],
                         e == near, bool(hole), oi_in, px_in, head["t"][b], int(n_in[b]),
                         px_hi[b], px_lo[b], head["ltp"][b], oi_hi[b], oi_lo[b]))
             prev_b = b
@@ -5226,7 +5234,7 @@ FUT_AX_FONT = 12          # axis labels: 10 was hard to read on a laptop (user, 
 FUT_AX_COLOR = "#d7dbe2"
 FUT_GRID = 0.2            # grid opacity: price levels readable across the panel
 FUT_OI_H, FUT_OI_H_C = 210, 300   # OI panel height: line / candles
-FUT_PX_H = 150            # price panel height (70 squashed a 1.5% day into a flat line)
+FUT_PX_H = 200            # price panel height (70 squashed a 1.5% day into a flat line)
 
 
 def _fut_price_panel(g: pd.DataFrame, xs, x_axis, prev_px, tip, bounds=None):
@@ -5246,11 +5254,14 @@ def _fut_price_panel(g: pd.DataFrame, xs, x_axis, prev_px, tip, bounds=None):
     show_prev = prev_px is not None and d_lo - rng * 0.5 <= prev_px <= d_hi + rng * 0.5
     if show_prev:
         d_lo, d_hi = min(d_lo, prev_px - rng * 0.05), max(d_hi, prev_px + rng * 0.05)
-    ysc = alt.Scale(domain=[d_lo, d_hi], nice=False, zero=False)
+    # the price keeps the top share; the block's traded volume is a strip below (18 Dec)
+    ysc = alt.Scale(domain=[d_lo, d_hi], nice=False, zero=False,
+                    range=[{"expr": f"height * {DRV_PLOT_SHARE:g}"}, 0])
     y_ax = alt.Axis(format=",.0f", labelFontSize=FUT_AX_FONT, labelColor=FUT_AX_COLOR,
                     tickCount=6, minExtent=FUT_Y_W, maxExtent=FUT_Y_W, grid=True,
                     gridOpacity=FUT_GRID)
     x = alt.X("t:T", title=None, axis=x_axis, scale=xs)
+    p["v_tot"] = pd.to_numeric(p["vol"], errors="coerce") if "vol" in p else np.nan
     i_hi, i_lo, i_last = p["px"].idxmax(), p["px"].idxmin(), p.index[-1]
     p["tag"] = ""
     p.loc[i_lo, "tag"] = f"low {p.loc[i_lo, 'px']:,.0f}"
@@ -5291,13 +5302,21 @@ def _fut_price_panel(g: pd.DataFrame, xs, x_axis, prev_px, tip, bounds=None):
     dr = _day_rules(bounds, xs, x_axis)
     if dr is not None:
         layers.insert(0, dr)
+    if p["v_tot"].notna().any():
+        # under the line, each block's bar in its piece's colour (the OI state)
+        inner = alt.layer(*layers)
+        vcol = alt.Color("kind:N", legend=None,
+                         scale=alt.Scale(domain=list(FUT_PATH_COLORS),
+                                         range=list(FUT_PATH_COLORS.values())))
+        return (alt.layer(_vol_layer("t0", "t", xs, x_axis, vcol, tip), inner, data=p)
+                .resolve_scale(y="independent").properties(height=FUT_PX_H))
     return alt.layer(*layers, data=p).properties(height=FUT_PX_H)
 
 
 # ── the same two panels as candles (user, 6 Dec 2026) ─────────────────────────────────────
 FUT_STYLES = ("Candles", "Line")
 FUT_CANDLE_W = 0.40       # half a candle's width, as a share of the block
-FUT_PX_H_C = 280          # candles need more height than a line to show their wicks
+FUT_PX_H_C = 330          # candles need more height than a line to show their wicks
 # Wall view (user, 13 Dec 2026): both contracts side by side over the whole window (in the
 # browser only since 16 Dec — see WALL_CSS)
 FUT_WALL_LABEL = "Wall view: fill the screen, contracts side by side"
@@ -5760,13 +5779,16 @@ def _fut_candle_panel(c: pd.DataFrame, xs, x_axis, prev_px, tip, bounds=None):
     k = c[c["cand"]].reset_index(drop=True)
     if k.empty:
         return None
+    k["v_tot"] = pd.to_numeric(k["vol"], errors="coerce") if "vol" in k else np.nan
     lo, hi = float(k["c_lo"].min()), float(k["c_hi"].max())
     rng = max(hi - lo, hi * 0.0005)
     d_lo, d_hi = lo - rng * 0.14, hi + rng * 0.22
     show_prev = prev_px is not None and d_lo - rng * 0.5 <= prev_px <= d_hi + rng * 0.5
     if show_prev:
         d_lo, d_hi = min(d_lo, prev_px - rng * 0.05), max(d_hi, prev_px + rng * 0.05)
-    ysc = alt.Scale(domain=[d_lo, d_hi], nice=False, zero=False)
+    # the price keeps the top share; the block's traded volume is a strip below (18 Dec)
+    ysc = alt.Scale(domain=[d_lo, d_hi], nice=False, zero=False,
+                    range=[{"expr": f"height * {DRV_PLOT_SHARE:g}"}, 0])
     y_ax = alt.Axis(format=",.0f", labelFontSize=FUT_AX_FONT, labelColor=FUT_AX_COLOR,
                     tickCount=6, minExtent=FUT_Y_W, maxExtent=FUT_Y_W, grid=True,
                     gridOpacity=FUT_GRID)
@@ -5813,7 +5835,12 @@ def _fut_candle_panel(c: pd.DataFrame, xs, x_axis, prev_px, tip, bounds=None):
     dr = _day_rules(bounds, xs, x_axis)
     if dr is not None:
         layers.insert(0, dr)
-    return alt.layer(*layers).properties(height=FUT_PX_H_C)
+    ch = alt.layer(*layers)
+    if k["v_tot"].notna().any():
+        # under the candles, coloured like them (green = the block closed up)
+        ch = alt.layer(_vol_layer("xa", "xb", xs, x_axis, col, tipc, data=k),
+                       ch).resolve_scale(y="independent")
+    return ch.properties(height=FUT_PX_H_C)
 
 
 def roll_share(near_chg, next_chg, floor: float) -> float | None:
@@ -6848,12 +6875,13 @@ def _fut_cycle(st, code: str, day: dt.date, today_rows: list, page_mins: int, ru
     """Futures Window = Pick a cycle: a box of every contract in the log (expired, running,
     upcoming), then which of its sessions, drawn as the joined windows — one contract, full
     width (user, 11 Dec 2026)."""
-    cyc = fut_cycles(code, day, today_rows)
+    page_day, day = day, cycle_day(code, day)
+    cyc = fut_cycles(code, day, today_rows if day == page_day else None)
     if not cyc:
         st.caption("No futures contract in this index's log yet.")
         return
     labs = {c["e"]: cycle_label(c, day) for c in cyc}
-    near = _near_expiry(today_rows or [], day) if today_rows else None
+    near = _near_expiry(today_rows or [], page_day) if today_rows else None
     run = next((c["e"] for c in cyc if c["start"] < len(c["sessions"])
                 and c["sessions"][-1] == day), None)
     e0 = near if near in labs else run if run in labs else cyc[0]["e"]
@@ -6895,6 +6923,7 @@ def _fut_cycle(st, code: str, day: dt.date, today_rows: list, page_mins: int, ru
         except Exception:                                    # noqa: BLE001 - stub / no widgets
             pass
     sess = sess or list(ss)
+    _past_page_note(st, sess[-1], page_day)
     if cy.get("upcoming"):
         st.caption(f"⏭ **Upcoming contract** — its own month starts after {cy['prev']:%d %b}; "
                    "these sessions are from while it was the next / far month (thin OI, "
@@ -6911,9 +6940,11 @@ def _fut_cycle(st, code: str, day: dt.date, today_rows: list, page_mins: int, ru
         st.caption(f"Not in the log in this range ({len(miss)} of {len(cal)} sessions): "
                    + ", ".join(f"{d:%a %d %b}" for d in miss)
                    + " — the overnight link spans them.")
-    rows = [(d, _fut_day_rows(code, d, today_rows, day)) for d in sess]
+    # past the page's session: every day from the log (the page's rows may be rewound)
+    own = today_rows if sess[-1] <= page_day else None
+    rows = [(d, _fut_day_rows(code, d, own, page_day)) for d in sess]
     rows = [(d, r) for d, r in rows if r]
-    _fut_window_chart(st, code, day, today_rows, page_mins, running_b, style, DRV_PICK,
+    _fut_window_chart(st, code, page_day, today_rows, page_mins, running_b, style, DRV_PICK,
                       blk_where=blk_where, sess=rows, only=e)
 
 
@@ -8388,6 +8419,20 @@ def expiry_cycles(code: str, day: dt.date) -> list:
     return out[::-1]
 
 
+def cycle_day(code: str, page_day: dt.date) -> dt.date:
+    """The day Pick a cycle counts up to: the newest logged session, also when the page's
+    Session box is on an older one. Cut off at the page's session, 22 Dec read 'upcoming'
+    with no session of its own while its 16-18 Dec sat in the log (user, 19 Dec 2026)."""
+    return max([page_day, *logged_days(code)])
+
+
+def _past_page_note(st, last: dt.date, page_day: dt.date) -> None:
+    """Say it when the picked sessions run past the session the rest of the page shows."""
+    if last > page_day:
+        st.caption(f"↪ These sessions run to **{last:%a %d %b}**; the rest of the page is on "
+                   f"**{page_day:%a %d %b}** (the Session box at the top).")
+
+
 def _span(ss: list) -> str:
     return f"{ss[0]:%d %b}" if len(ss) == 1 else f"{ss[0]:%d %b}–{ss[-1]:%d %b}"
 
@@ -8465,6 +8510,7 @@ def _driver_cycle(st, code: str, latest: dict, df: pd.DataFrame, ks: list, cente
         day = dt.date.fromisoformat(str(latest.get("t", ""))[:10])
     except ValueError:
         return
+    page_day, day = day, cycle_day(code, day)
     cyc = expiry_cycles(code, day)
     if not cyc:
         st.caption("No expiry cycle in this index's log yet.")
@@ -8515,6 +8561,7 @@ def _driver_cycle(st, code: str, latest: dict, df: pd.DataFrame, ks: list, cente
         except Exception:                                    # noqa: BLE001 - stub / no widgets
             pass
     sess = sess or list(ss)
+    _past_page_note(st, sess[-1], page_day)
     if cy.get("upcoming"):
         st.caption(f"⏭ **Upcoming expiry** — its own cycle starts after "
                    f"{cy['prev']:%d %b}" if cy.get("prev") else "⏭ **Upcoming expiry**")
@@ -8537,7 +8584,7 @@ def _driver_cycle(st, code: str, latest: dict, df: pd.DataFrame, ks: list, cente
     # on request. The options follow THIS cycle's listed spacing at its money.
     pg = page_gap(ks, code)
     fr = _opt_day_frame(code, sess[-1], e,
-                        df if (e == page_e and sess[-1] == day) else None, day)
+                        df if (e == page_e and sess[-1] == page_day) else None, page_day)
     listed = None
     try:
         lb = sorted(float(k) for k, v in fr.dropna(subset=["oi"]).groupby("K")["side"]
@@ -8563,10 +8610,10 @@ def _driver_cycle(st, code: str, latest: dict, df: pd.DataFrame, ks: list, cente
         gsel = CYC_GAP_PAGE
     gsel = gsel if gsel in gopts else CYC_GAP_PAGE
     step = pg if gsel == CYC_GAP_PAGE else None if gsel == "listed" else float(gsel)
-    if e == page_e and gsel == CYC_GAP_PAGE:
+    if e == page_e and gsel == CYC_GAP_PAGE and sess[-1] <= page_day:
         # the expiry on screen on the page's gap: the page's own ladder, ★ and ◀ now
         kk, cen, tg, head = ks, center, tags, px
-        if sess[-1] != day:
+        if sess[-1] != page_day:
             tg = {}                                          # '◀ now' is today's
     else:
         kk, cen, last = cycle_ladder(fr, len(ks) or 7, step)
@@ -8693,7 +8740,9 @@ def strike_window(code: str, day: dt.date, expiry: str, ks: list, mins: int, ses
         if df is None or df.empty:
             continue
         ck = (code, d, expiry, mins, tuple(ks))
-        if d < _now().date() and ck in _OPT_STATE_CACHE:
+        # the page's own readings may be rewound by the ⏱ timer: never in or from the cache
+        done = d < _now().date() and not (d == day and today_df is not None)
+        if done and ck in _OPT_STATE_CACHE:
             stt, nd, ends = _OPT_STATE_CACHE[ck]     # a finished session never changes
         else:
             stt = strike_states(df, ks, mins, "premium")
@@ -8701,7 +8750,7 @@ def strike_window(code: str, day: dt.date, expiry: str, ks: list, mins: int, ses
                 continue
             stt = add_proof(stt, df, mins, expiry == d.isoformat(), "premium")
             nd, ends = net_driver(stt), _net_ends(df, ks)
-            if d < _now().date():
+            if done:
                 if len(_OPT_STATE_CACHE) > 64:
                     _OPT_STATE_CACHE.clear()
                 _OPT_STATE_CACHE[ck] = (stt, nd, ends)
@@ -8785,7 +8834,8 @@ def _driver_window(st, code: str, latest: dict, df: pd.DataFrame, ks: list, cent
         return
     # the page's readings belong to the expiry on screen only: another cycle's sessions,
     # today's included, are read from its own log, and have no running block on this page
-    same = expiry == page_e
+    # (sessions past the page's: all from the log — the page's readings may be rewound)
+    same = expiry == page_e and sess[-1] <= day
     rb = None
     if same and running_b is not None and sess[-1] == day and len(df):
         rb = block_start(pd.Series([pd.Timestamp(df["t"].max())]), mins).iloc[0]
@@ -8862,14 +8912,15 @@ def add_block_volume(nd: pd.DataFrame) -> pd.DataFrame:
     return c
 
 
-def _vol_layer(x_lo: str, x_hi: str, xs_d, x_axis, color, tip):
+def _vol_layer(x_lo: str, x_hi: str, xs_d, x_axis, color, tip, data=None):
     """The volume strip: bars from 0 up to the block's volume ÷ the panel's biggest, in the
     plot's bottom DRV_VOL_SHARE (its own hidden y scale; the spec text is the same for every
     strike, the data does the scaling)."""
     import altair as alt
     vs = alt.Scale(domain=[0, 1], range=[{"expr": "height"},
                                          {"expr": f"height * {1 - DRV_VOL_SHARE:g}"}])
-    return (alt.Chart().transform_filter("isValid(datum.v_tot) && datum.v_tot > 0")
+    return ((alt.Chart() if data is None else alt.Chart(data))
+            .transform_filter("isValid(datum.v_tot) && datum.v_tot > 0")
             .transform_joinaggregate(v_max="max(v_tot)")
             .transform_calculate(v_n="datum.v_tot / datum.v_max")
             .mark_bar(opacity=0.5)

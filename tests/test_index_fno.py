@@ -1586,7 +1586,9 @@ def test_fut_blocks_count_from_yesterday_and_sum_to_the_day():
     assert near.loc[b1, "d_oi"] == 1400 and near.loc[b1, "d_px"] == 80      # from yesterday
     assert near.loc[b2, "d_oi"] == 600 and near.loc[b2, "d_px"] == -70
     assert near["d_oi"].sum() == 2000                                        # = day's change
-    assert near.loc[b1, "vol"] == 9000 and near.loc[b2, "vol"] == 14000 - 11000
+    # last reading to last reading, like OI (18 Dec 2026): 09:28's 9,000 → 09:44's 14,000;
+    # first-to-last inside the block (14,000 − 11,000) dropped the 09:28-09:31 trades
+    assert near.loc[b1, "vol"] == 9000 and near.loc[b2, "vol"] == 14000 - 9000
     assert near.loc[b1, "state"] == "Long build-up" and near.loc[b1, "lean"] == 1
     assert near.loc[b2, "state"] == "Short build-up" and near.loc[b2, "lean"] == -1
     # quiet / flat floors
@@ -2115,6 +2117,8 @@ def test_fut_hover_carries_the_tooltip_over_the_candles(fut_env):
     f._fut_chart(st, "NIFTY", rows, 15, None, FD, "Candles")
     for spec in st.specs[-2:]:
         layers = spec.get("layer") or spec["vconcat"][0]["layer"]
+        # the price panel's volume strip sits under it (18 Dec 2026): its layers one deeper
+        layers = [q for ly in layers for q in (ly["layer"] if "layer" in ly else [ly])]
         catch = [ly for ly in layers if _is_catch(ly)]
         assert catch and catch[0]["encoding"].get("tooltip")
     oi = json.dumps(st.specs[-2], ensure_ascii=False)
@@ -4873,3 +4877,60 @@ def test_block_volume_sums_both_sides_and_never_invents_a_zero():
     assert c["t_vol"].iloc[0] == "4.6k · calls 1.2k · puts 3.4k"
     assert c["t_vol"].iloc[1] == "800 · calls — · puts 800" and c["t_vol"].iloc[2] == "—"
     assert f.add_block_volume(pd.DataFrame(dict(eod=[False])))["t_vol"].iloc[0] == "—"
+
+
+def test_fut_price_panels_carry_a_volume_strip_under_the_price(fut_env):
+    """Futures volume (18 Dec 2026): bars in the bottom of the price panel, candles and
+    line; the price keeps the top share of the plot."""
+    for style in ("Candles", "Line"):
+        st = _Stub()
+        f._fut_chart(st, "NIFTY", _day("11:30"), 15, None, FD, style)
+        px = json.dumps(st.specs[-1])
+        assert "v_n" in px and "v_max" in px, style
+        assert f"height * {f.DRV_PLOT_SHARE:g}" in px, style
+
+
+def test_pick_a_cycle_reaches_past_the_pages_session(monkeypatch):
+    """19 Dec 2026: with the Session box on 15 Dec, the 22 Dec cycle stopped at 15 Dec and
+    read 'upcoming' though its own sessions (16-18 Dec) were logged."""
+    days = [dt.date(2026, 12, d) for d in (14, 15, 16, 17, 18)]
+    page = days[1]
+    monkeypatch.setattr(f, "logged_days", lambda code: list(reversed(days)))
+    monkeypatch.setattr(f, "logged_expiries", lambda code, d: [
+        e for e in ("2026-12-15", "2026-12-22") if e >= d.isoformat()])
+    monkeypatch.setattr(f, "trading_days", lambda *a, **k: None)
+    log_reads, drawn = [], {}
+
+    def frame_(code, d, expiry, today_df, day):
+        log_reads.append((d, today_df is None))
+        return f.frame(_session(5))
+    monkeypatch.setattr(f, "_opt_day_frame", frame_)
+    monkeypatch.setattr(f, "_driver_window", lambda *a, **k: drawn.update(k))
+    st = _Stub()
+    latest = {"e": "2026-12-22", "t": "2026-12-15T15:29:00"}
+    f._driver_cycle(st, "NIFTY", latest, f.frame(_session(5)), [26000.0, 26050.0], 26000.0, 5,
+                    None, "", {})
+    assert drawn["expiry"] == "2026-12-22" and drawn["sess"] == days[2:]
+    assert log_reads == [(days[-1], True)]                    # never the page's own readings
+    assert "run to **Fri 18 Dec**" in st.all and "Upcoming" not in st.all
+    # futures: same reach, every session from the log
+    rows = lambda d: [{"t": f"{d}T09:16:00", "F": {"2026-12-29": [1, 1, 100, 5, 1]}}]  # noqa: E731
+    seen = []
+    monkeypatch.setattr(f, "_fut_day_rows",
+                        lambda code, d, own, day: seen.append(own is None) or rows(d))
+    monkeypatch.setattr(f, "_fut_window_chart", lambda *a, **k: drawn.update(fut=k["sess"]))
+    f._fut_cycle(_Stub(), "NIFTY", page, rows(page), 5, None, "Line")
+    assert [d for d, _ in drawn["fut"]] == days and all(seen)
+
+
+def test_a_rewound_page_day_never_enters_the_finished_session_cache(monkeypatch):
+    f._OPT_STATE_CACHE.clear()
+    d = dt.date(2026, 11, 6)
+    df = f.frame(_session(5))
+    ks = sorted(df["K"].unique())[:2]
+    f.strike_window("NIFTY", d, EXP.isoformat(), ks, 5, [d], df)
+    assert not f._OPT_STATE_CACHE
+    monkeypatch.setattr(f, "_opt_day_frame", lambda *a: df)
+    f.strike_window("NIFTY", d, EXP.isoformat(), ks, 5, [d], None)
+    assert len(f._OPT_STATE_CACHE) == 1
+    f._OPT_STATE_CACHE.clear()
