@@ -4685,6 +4685,65 @@ def wrong_side_lines(code: str, ws: dict, expiry_day: bool) -> tuple:
     return f"↗ **Wrong-side strikes** — {rule}:", out, " ".join(note)
 
 
+def _timer_upto(st) -> tuple:
+    """(upto 'HH:MM' | None, now) from the page's ⏱ timer: the outlook boxes read their own logs,
+    so they must be cut at the same minute as the rest of the page (21 Dec 2026: rewound to 12:10,
+    the options outlook still showed the 15:30 close)."""
+    try:
+        v = st.session_state.get("if_view_now")
+    except Exception:                                        # noqa: BLE001 - AppTest / no state
+        v = None
+    return (f"{v:%H:%M}" if v else None), (v or _now())
+
+
+def _fut_outlook_box(st, code: str, latest: dict, fut_rows: list | None) -> None:
+    """📊 the futures outlook by horizon (fut_outlook) — its own box, apart from the futures OI
+    charts (user, 21 Dec 2026). Own fragment; never blocks the page."""
+    if not fut_rows:
+        return
+    with st.expander("📊 Index futures — outlook by horizon (what the futures show now)",
+                     expanded=False):
+        def _fut_ol_section():
+            try:
+                from . import fut_outlook
+                fut_outlook.render(st, code, fut_rows,      # fut_rows: already cut by the timer
+                                   dt.date.fromisoformat(str(latest.get("t", ""))[:10]),
+                                   now=_timer_upto(st)[1])
+            except Exception as exc:                         # noqa: BLE001 - never block the page
+                st.caption(f"Futures outlook not shown: {type(exc).__name__}: {exc}")
+        _own_fragment(st, _fut_ol_section)
+
+
+def _opt_outlook_box(st, code: str, latest: dict) -> None:
+    """🧾 the options twin of the futures outlook (opt_outlook): who buys / writes by zone, per
+    horizon. Its own fragment; never blocks the page."""
+    with st.expander("🧾 Index options — outlook by horizon (who is buying / writing, by expiry)",
+                     expanded=False):
+        def _opt_section():
+            try:
+                from . import opt_outlook
+                upto, now = _timer_upto(st)
+                opt_outlook.render(st, code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]),
+                                   latest.get("t"), upto=upto, now=now)
+            except Exception as exc:                         # noqa: BLE001 - never block the page
+                st.caption(f"Options outlook not shown: {type(exc).__name__}: {exc}")
+        _own_fragment(st, _opt_section)
+
+
+def _fno_master_box(st, code: str, latest: dict, fut_rows: list | None) -> None:
+    """🧭 F&O trade horizon (fno_master): the futures and options tables' Stance and Now side by
+    side, one row per horizon. Its own box and fragment; never blocks the page."""
+    with st.expander("🧭 F&O trade horizon — futures and options side by side", expanded=True):
+        def _master_section():
+            try:
+                from . import fno_master
+                fno_master.render(st, code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]), fut_rows,
+                                  upto=_timer_upto(st)[0])
+            except Exception as exc:                         # noqa: BLE001 - never block the page
+                st.caption(f"F&O trade horizon not shown: {type(exc).__name__}: {exc}")
+        _own_fragment(st, _master_section)
+
+
 def _wrong_side(st, code: str, df: pd.DataFrame, strikes: list, expiry_day: bool) -> None:
     ws = wrong_side(df, strikes)
     head, lines, note = wrong_side_lines(code, ws, expiry_day)
@@ -7491,12 +7550,6 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                 def _fut_section():
                     try:
                         st.markdown("Session:" + session_tag(latest, fut_rows)[2:])
-                        try:                                 # never block the charts below
-                            from . import fut_outlook
-                            fut_outlook.render(st, code, fut_rows,
-                                               dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
-                        except Exception as exc:             # noqa: BLE001
-                            st.caption(f"Futures outlook not shown: {type(exc).__name__}: {exc}")
                         sty = _pick(st, st, "seg", f"if_fut_style_{code}", "Chart",
                                     list(FUT_STYLES), FUT_STYLES[0],
                                     help="Candles = one candle per block for price and for OI "
@@ -7654,6 +7707,11 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
             _cycle_alerts(st, code, stt_all, mins, center, sorted(bmap), latest, df)
         except Exception as exc:                             # noqa: BLE001 - never block the page
             st.caption(f"🏆 Cycle record not shown: {type(exc).__name__}: {exc}")
+        # futures then options outlook, each its own box, under the 🏆 same-stage record (user, 21 Dec 2026)
+        _fut_outlook_box(st, code, latest, fut_rows)
+        _opt_outlook_box(st, code, latest)
+        # the F&O master table — its own box, right under the options one (user, 21 Dec 2026)
+        _fno_master_box(st, code, latest, fut_rows)
         _alerts(st, code, stt_all, mins, center, bmap, latest, al, df, rank=False)
         try:
             _wrong_side(st, code, df, sorted(bmap), expiry_day)
@@ -10490,6 +10548,17 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
              "minute), the alerts, the futures. Nothing later leaks in, so it shows what "
              "the page would have shown at that time (with the live, provisional OI it had "
              "then — not NSE's corrected close). 'latest' = live / the full day.") or "latest"
+    # A timer move must redraw the WHOLE app, not just this fragment (user, 21 Dec 2026: after
+    # a rewind the boxes below sat side by side in a squeezed row). The timer lives inside the
+    # page's fragment, so moving it reran only the fragment; rewinding changes the page's
+    # shape (no freshness block, a 'Rewound' line, sections in / out), and Streamlit 1.57's
+    # browser side then dropped the new boxes into the old columns rows of the last draw.
+    # Live, the 15-s watcher's full rerun hid it; after the close nothing cleaned it up.
+    pk = f"if_asof_prev_{code}"
+    if st.session_state.get(pk, stamp) != stamp:
+        st.session_state[pk] = stamp
+        st.rerun()                                           # scope = the whole app
+    st.session_state[pk] = stamp
     pinned = stamp != "latest"
     if pinned and last_hm and stamp >= last_hm:
         # the timer sits at or beyond the last reading (set on a longer day, or today's log

@@ -2200,6 +2200,9 @@ def test_index_futures_section_shows_the_evening_file_not_the_print(tmpdir_fno, 
     # 2 — the timer at 15:30 (past the last reading) must not know either of them
     at.session_state["if_asof_NIFTY"] = "15:30"
     at = at.run()
+    # a timer move redraws the whole app once (squeezed-row fix, 21 Dec 2026) and settles
+    assert not at.exception, at.exception
+    assert at.session_state["if_asof_prev_NIFTY"] == "15:30"
     assert "**Official close**" not in text(at) and "after-bell" not in text(at)
     assert "Provisional — live" in text(at)
     # the same on the LIVE page after the bell, whose newest futures row IS the print

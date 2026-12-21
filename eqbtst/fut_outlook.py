@@ -1009,11 +1009,117 @@ HELP = (
     "modelled.")
 
 
+# what each row READS — shown as a short line under the horizon, a hover tooltip, and the
+# "How each row is read" popover (user, 21 Dec 2026: "how many past candles / data it considers")
+ROW_INFO = {
+    "Next 1–2 hours": ("reads the last 60 min · 12 × 5-min bars", [
+        ("Reads", "the last 60 minutes = 12 five-minute bars of index futures. Price = nearest contract's "
+                  "change over the hour; OI = all live months summed, change over the hour (the expiring "
+                  "month is dropped on expiry day)."),
+        ("Side", "price ↑ + OI ↑ long build-up → LONG · price ↓ + OI ↑ short build-up → SHORT · price ↑ + "
+                 "OI ↓ short covering → LONG · price ↓ + OI ↓ long unwinding → SHORT. An OI change under "
+                 "0.1% of OI or under 10 contracts = no side → FLAT."),
+        ("When", f"from {FULL_HOUR} (needs a whole hour of trading); re-read every 5-min bar; a new side "
+                 f"counts after {SETTLE} bars in a row ({SETTLE * BAR} min)."),
+        ("History", "the same read on earlier sessions, checked every 15 min 09:45–14:30; outcome = the "
+                    "index move over the next 120 min. Index log from Jun 2026, futures OI from 9 Nov 2026; "
+                    "4 indices pooled."),
+        ("Size", "last hour's pace (spread of the 12 five-minute moves) → which fifth of the usual paces → "
+                 "the usual 1 h / 2 h move for this index."),
+        ("Measured", "direction 40–54 in 100 — no edge; the size is readable."),
+    ]),
+    "Rest of today": ("reads the session so far vs yesterday's close", [
+        ("Reads", "the day's futures vs yesterday's close — nearest contract's price change × all live "
+                  "months' OI change — from the first check (09:20). Same OI floor as above."),
+        ("History", "from 09:45: where the index sits in today's range so far (near low = bottom 20%, "
+                    "middle, near high = top 20%) at the same 15-min time on earlier sessions; outcome = "
+                    "the move from then to the close. 09:45–14:30, 4 indices pooled, page log from Jun 2026."),
+        ("Before 09:45", "yesterday's close read (close-strength band + EOD futures state) → the next "
+                         "session's open → close, DCM daily history 2022–26."),
+        ("Size", "the usual move to the close for this index at this time."),
+        ("Held", "on earlier days a confirmed read at 10:00 was still the close's read 66 in 100, about "
+                 "80 from 10:30."),
+    ]),
+    "Tonight → tomorrow's open (BTST)": ("reads today's high / low / last · daily history 2022–26", [
+        ("Reads", "close-strength = (last − day low) ÷ (day high − day low) of the index, over all of "
+                  "today's readings. Under 1/3 weak → SHORT, 2/3 or more strong → LONG, between mid → FLAT."),
+        ("When", f"before {BTST_RAW} it is only 'if it closed now'; from {BTST_RAW} the raw read (no "
+                 "10-min wait). Within 0.05 of 1/3 or 2/3 = can still flip."),
+        ("History", "DCM daily index OHLC 2022–26, one case per index-day; outcome = next open vs today's "
+                    "close. This index's own days first (needs 200+ cases), else 4 pooled. The day's "
+                    "futures state is context only (live = official 75 in 100)."),
+        ("Auction check", "the same read re-tested on sessions since NSE's closing auction (3 Aug 2026); "
+                          "an old edge that no longer holds there = 🟠 Faded."),
+        ("Held", "a confirmed read at 12:00 was the close's read only 50 in 100; 64 at 14:00; 70 at 15:00."),
+    ]),
+    "Next 1–2 days (DCM)": ("reads the last 5 completed sessions (DCM EOD)", [
+        ("Reads", "DCM's 5-session word for this index's futures, all months: price move over 5 sessions "
+                  "× OI change against its usual roll-cycle path; small moves = quiet → FLAT."),
+        ("When", "sessions up to the last DCM EOD update — today's intraday is not in it; changes once a "
+                 "day. 'with / against the trend' = vs DCM's trend stance."),
+        ("History", "DCM's study: share of times the next 2 sessions rose after the same word on index "
+                    "futures — 47–51 in 100 for every word, so description only."),
+    ]),
+}
+COL_TIP = {
+    "Horizon": "How far ahead the row talks. Hover a horizon for the data it reads.",
+    "Stance": "The side the row's read points to now, when it began, what it was before, turns today; "
+              "the strip is the day bar by bar. A description, not a call.",
+    "Now": "The live read behind the stance, with its numbers.",
+    "History after the same read": "What earlier sessions did after the SAME read: up N in 100, cases, "
+                                   "sessions, average move in bp [95% range]. Only sessions before the one shown.",
+    "Size": "The usual size of the move for this index — size is readable even where direction is not.",
+    "Verdict": f"Edge = 95% range excludes 0, beats ~{COST_BP:.0f} bp cost, {EDGE_DAYS}+ sessions, share "
+               f"55/45 or wider · Lean = not all of that · Faded = old edge gone since the Aug 2026 "
+               f"closing auction · Coin flip = it went either way.",
+}
+
+
+def _tip(text: str) -> str:
+    """Safe for a title='' attribute (hover tooltip)."""
+    import html as _h
+    # a raw newline (worse, a blank line) inside st.markdown HTML ends the HTML block and breaks
+    # the table → line breaks go in as entities
+    return _h.escape(text, quote=True).replace("\n", "&#10;")
+
+
+def _row_tip(h: str) -> str:
+    info = ROW_INFO.get(h)
+    return "" if not info else _tip("\n\n".join(f"{k}: {v}" for k, v in info[1]))
+
+
+def how_rows_md() -> str:
+    """Markdown for the 'How each row is read' popover."""
+    out = []
+    for h, (short, parts) in ROW_INFO.items():
+        out.append(f"**{h}** — {short}\n" + "\n".join(f"- **{k}:** {v}" for k, v in parts))
+    return "\n\n".join(out)
+
+
 _OUT: dict = {}
 HEADER_BG = "#0288d1"           # one solid sky blue (user, 21 Dec 2026); white bold text stays readable
 HEADERS = tuple((h, HEADER_BG) for h in ("Horizon", "Stance", "Now", "History after the same read", "Size",
                                          "Verdict"))
+# column shares under table-layout:fixed (21 Dec 2026: with auto layout the stance cell's unwrapped
+# track lines took ~40% and squeezed Now / History / Size into ~80 px columns, rows 15 lines tall)
+COL_W = (11, 21, 20, 26, 10, 12)
+TABLE_MIN_PX = 980              # below this the table scrolls sideways instead of crushing columns
+_TD = "padding:6px 8px;vertical-align:top;border-bottom:1px solid #2a2d34;overflow-wrap:anywhere"
 _RIB = {1: "#1e8e3e", -1: "#d32f2f", 0: "#5f6368", None: "#2a2d34"}
+
+
+def stance_html(r: dict) -> str:
+    """The Stance cell's inside — badge, since / before / turns, the day strip, the backed line.
+    ONE builder for the futures table, the options table and the F&O master table, so the same
+    row always looks the same."""
+    tr = _track_html(r.get("track"), r.get("stance"))
+    if not r.get("stance"):
+        return f"—{tr}"
+    col, word = STANCE_CSS[r["stance"]]
+    sub = BACKED.get(r.get("backed"), "")
+    return (f"<span style='background:{col};color:#fff;font-weight:700;padding:3px 10px;border-radius:4px;"
+            f"display:inline-block;white-space:nowrap'>{word}</span>{tr}"
+            + (f"<div style='font-size:0.74rem;opacity:.8;margin-top:3px'>{sub}</div>" if sub else ""))
 
 
 def _span(a, z) -> str:
@@ -1062,50 +1168,61 @@ def _track_html(tr: dict | None, stance: str | None) -> str:
             for (a, z, sd), k in zip(tr["segs"], nb))
     out = "".join(f"<div style='font-size:0.72rem;opacity:.85;margin-top:2px'>{x}</div>" for x in lines)
     if rib:
-        out += (f"<div style='width:150px;margin-top:4px;line-height:0;white-space:nowrap;border-radius:2px;"
+        out += (f"<div style='width:150px;max-width:100%;margin-top:4px;line-height:0;white-space:nowrap;border-radius:2px;"
                 f"overflow:hidden' title='the day, bar by bar'>{rib}</div>")
     return out
 
 
-def render(st, code: str, fut_rows: list, day: dt.date) -> None:
-    h = history()
+def rows_for(code: str, fut_rows: list, day: dt.date, h: dict | None = None) -> list:
+    """The four rows, cached per (index, session, readings, history frames) — shared by this table
+    and the F&O master table (fno_master), so both show the SAME stance."""
+    h = h or history()
     last_t = (fut_rows or [{}])[-1].get("t") if fut_rows else None
     src = (h["eod"], h["lean"], h["intra"])
     key = (code, day, len(fut_rows or []), last_t) + tuple(id(x) for x in src)
     hit = _OUT.get(key)
     # the entry holds the frames, so their ids cannot be reused while it lives; `is` double-checks
     if hit is not None and all(a is b for a, b in zip(hit[1], src)):
-        rows = hit[0]
-    else:
-        rows = outlook(code, fut_rows, day, h)
-        if len(_OUT) > 16:
-            _OUT.clear()
-        _OUT[key] = (rows, src)
+        return hit[0]
+    rows = outlook(code, fut_rows, day, h)
+    if len(_OUT) > 16:
+        _OUT.clear()
+    _OUT[key] = (rows, src)
+    return rows
+
+
+def render(st, code: str, fut_rows: list, day: dt.date, now: dt.datetime | None = None) -> None:
+    h = history()
+    last_t = (fut_rows or [{}])[-1].get("t") if fut_rows else None
+    rows = rows_for(code, fut_rows, day, h)
     st.markdown("**Futures outlook by horizon** — what the futures show now, and what history "
                 "did after the same read", help=HELP)
     cells = []
     for r in rows:
         bg = _COL.get(r["kind"], "transparent")
-        tr = _track_html(r.get("track"), r.get("stance"))
-        if r.get("stance"):
-            col, word = STANCE_CSS[r["stance"]]
-            sub = BACKED.get(r.get("backed"), "")
-            stc = (f"<td style='white-space:nowrap'><span style='background:{col};color:#fff;font-weight:700;"
-                   f"padding:3px 10px;border-radius:4px;display:inline-block'>{word}</span>{tr}"
-                   + (f"<div style='font-size:0.74rem;opacity:.8;margin-top:3px'>{sub}</div>" if sub else "")
-                   + "</td>")
-        else:
-            stc = f"<td>—{tr}</td>"
+        stc = f"<td style='{_TD}'>{stance_html(r)}</td>"
         cells.append(
-            f"<tr style='background:{bg}'><td style='white-space:nowrap'><b>{r['h']}</b></td>{stc}"
-            f"<td>{r['now']}</td><td>{r['hist']}</td><td>{r['size']}</td>"
-            f"<td style='white-space:nowrap'><b>{r['verdict']}</b></td></tr>")
+            f"<tr style='background:{bg}'><td style='{_TD};cursor:help' title='{_row_tip(r['h'])}'>"
+            f"<b>{r['h']}</b> <span style='opacity:.6'>ⓘ</span>"
+            f"<div style='font-size:0.72rem;opacity:.7;margin-top:3px'>"
+            f"{ROW_INFO.get(r['h'], ('',))[0]}</div></td>{stc}"
+            f"<td style='{_TD}'>{r['now']}</td><td style='{_TD}'>{r['hist']}</td><td style='{_TD}'>{r['size']}</td>"
+            f"<td style='{_TD}'><b>{r['verdict']}</b></td></tr>")
     st.markdown(
-        "<table style='width:100%;font-size:0.84rem;border-collapse:collapse'>"
+        "<div style='width:100%;overflow-x:auto'>"
+        f"<table style='width:100%;min-width:{TABLE_MIN_PX}px;table-layout:fixed;font-size:0.84rem;"
+        "line-height:1.35;border-collapse:collapse'>"
+        "<colgroup>" + "".join(f"<col style='width:{w}%'>" for w in COL_W) + "</colgroup>"
         "<tr>" + "".join(f"<th style='background:{c};color:#fff;font-weight:700;text-align:left;"
-                         f"padding:7px 10px;border:1px solid #0e1117'>{h}</th>" for h, c in HEADERS) + "</tr>"
-        + "".join(cells) + "</table>", unsafe_allow_html=True)
-    fn = feed_note(last_t, day)
+                         f"padding:7px 8px;border:1px solid #0e1117;white-space:nowrap;overflow:hidden;"
+                         f"text-overflow:ellipsis;cursor:help' title='{_tip(COL_TIP.get(h, h))}'>{h}</th>"
+                         for h, c in HEADERS) + "</tr>"
+        + "".join(cells) + "</table></div>", unsafe_allow_html=True)
+    pop = getattr(st, "popover", None)          # an expander can't sit inside the futures expander
+    if pop is not None:
+        with pop("ⓘ How each row is read — data, window, history"):
+            st.markdown(how_rows_md())
+    fn = feed_note(last_t, day, now)          # now = the ⏱ timer's time when rewound
     if fn:
         st.caption(fn)
     if h.get("busy"):

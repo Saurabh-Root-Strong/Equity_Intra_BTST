@@ -381,3 +381,36 @@ def test_persistence_cache_follows_the_frame_not_its_id():
     p1 = fo.persistence(a)
     assert fo.persistence(a) is p1
     assert fo.persistence(a.copy()) is not p1
+
+
+def test_table_keeps_its_columns_when_the_window_shrinks(monkeypatch):
+    """Fixed layout + set shares: no cell may refuse to wrap (the stance cell used to take ~40%)."""
+    monkeypatch.setattr(fo, "_STATE", {"eod": None, "lean": None, "intra": None, "err": "", "t": 0.0, "key": None})
+    st = _St()
+    fo.render(st, "NIFTY", _rows(380, drift=1.0), DAY)
+    html = next(x for x in st.out if "<table" in x)
+    assert "table-layout:fixed" in html and "overflow-x:auto" in html and f"min-width:{fo.TABLE_MIN_PX}px" in html
+    assert html.count("<col style") == len(fo.HEADERS) == len(fo.COL_W) and sum(fo.COL_W) == 100
+    import re
+    assert not [t for t in re.findall(r"<td[^>]*>", html) if "nowrap" in t]
+
+
+def test_every_row_and_column_explains_what_it_reads(monkeypatch):
+    monkeypatch.setattr(fo, "_STATE", {"eod": None, "lean": None, "intra": None, "err": "", "t": 0.0, "key": None})
+    st = _St()
+    fo.render(st, "NIFTY", _rows(380, drift=1.0), DAY)
+    html = next(x for x in st.out if "<table" in x)
+    for h in ("Next 1–2 hours", "Rest of today", "Tonight → tomorrow's open (BTST)", "Next 1–2 days (DCM)"):
+        assert h in fo.ROW_INFO and fo.ROW_INFO[h][0] in html
+    assert "12 five-minute bars" in html and "History: DCM daily index OHLC" in html   # tooltips
+    assert all(h in fo.COL_TIP for h, _c in fo.HEADERS)
+    assert fo._tip("a 'b' <c>") == "a &#x27;b&#x27; &lt;c&gt;"                       # can't break the attribute
+    assert "**Next 1–2 hours**" in fo.how_rows_md()
+
+
+def test_table_html_has_no_raw_newline_that_would_end_the_markdown_html_block(monkeypatch):
+    monkeypatch.setattr(fo, "_STATE", {"eod": None, "lean": None, "intra": None, "err": "", "t": 0.0, "key": None})
+    st = _St()
+    fo.render(st, "NIFTY", _rows(380, drift=1.0), DAY)
+    html = next(x for x in st.out if "<table" in x)
+    assert "\n" not in html and "&#10;" in html

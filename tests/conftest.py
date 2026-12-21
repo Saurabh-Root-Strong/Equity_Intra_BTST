@@ -29,8 +29,9 @@ def _no_options_build(monkeypatch):
     """fno.positioning() starts the background options build (8-24 s a stock, ~218 stocks)
     for a date with no saved file. Its worker threads are not daemons, so one test touching
     the real archive kept pytest alive for the whole build. Tests opt in explicitly."""
-    from eqbtst import fno_opt, fut_outlook, sector_view
+    from eqbtst import fno_opt, fut_outlook, opt_outlook, sector_view
     monkeypatch.setattr(fno_opt, "AUTO_BUILD", False)
     monkeypatch.setattr(sector_view, "AUTO_BUILD", False)     # DCM sector panel build (~40 s)
     monkeypatch.setattr(fut_outlook, "AUTO_BUILD", False)     # its history build reads DCM + logs
+    monkeypatch.setattr(opt_outlook, "AUTO_BUILD", False)     # its history build reads every chain log
     yield
