@@ -19,7 +19,7 @@ import pandas as pd
 import streamlit as st
 
 from eqbtst import (arb, config, data, fno, index_fno, index_mgmt, live, mtf, paper, paper_hz,
-                    scalp, sector_leaders, sector_structure, sector_tilt)
+                    scalp, sector_leaders, sector_structure, sector_tilt, sector_view)
 
 st.set_page_config(page_title="Equity BTST Board", layout="wide", page_icon="📊")
 
@@ -199,7 +199,8 @@ LIVE_COLS = {
     "entered": st.column_config.TextColumn("entered", help="WHEN THE TRADE TRIGGERED — the wall-clock time (5-min resolution) the footprint FIRST fired today, INDEPENDENT of the timeframe you picked. If it fires at 12:30 while the 4h candle (09:15→13:15) is still forming, this reads 12:30 — not 09:15 or 13:15. The timeframe governs the structure/RSI/levels lens; the trigger is a clock event. (Qualification time, NOT the candle/scan timestamp.) Replay & the timeframe scans compute it CAUSALLY — the HH:MM the footprint first FORMED (up ≥1% AND closing the running session in the top of its range AND above session VWAP). The Live 5s snapshot has no intraday bars, so there it is FIRST-SEEN — the wall-clock time our scanner first saw the name qualify (accurate if the board ran from the open; later if you started the dashboard mid-session). Earlier + still holding = footprint persisted = higher conviction; just entered near the close = fresher/less proven.\n\n**WHAT ACTUALLY STAMPS IT.** Only names standing at **BTST-CARRY** or **FORMING** (long), or **SHORT**/**WEAK** (short). FORMING = **4 of the 5** validated legs; BTST-CARRY = **all 5** plus trailing delivery, liquidity and the close window. The five legs: strong close (clr), up on the day, volume pace, PERSISTENT relative strength (the cumulative read, not a one-day burst), and closed above session VWAP (the path signature — trended-and-held, not spiked-and-faded).\n\n**BEING UP IS NOT ENOUGH — IT IS 4 OF 5.** The biggest day% on the board can show a dash while a smaller mover stamps, because it is failing volume, RS-persistence or the VWAP path. That is the column working, not a glitch.\n\n**BEFORE 15:10 THIS COLUMN IS STRUCTURALLY SPARSE.** BTST-CARRY has a hard near-close gate, so every stamp on a morning board is FORMING — and the day-return and volume legs are the hardest to fill in the first hour. A 10:45 board showing two stamps against ten listed names is the EXPECTED shape, not a fault. The column fills through the session and only means what it says near the close.\n\nA DASH (—) means the validated footprint has NOT fired for this name today — it is in the timeframe list because it passed the (unvalidated) tf verdict, not because it formed the BTST footprint. Most often it is the VOLUME leg that fails: a name can be up 2.5%, closing strong and above VWAP on merely ordinary volume — price without participation is not accumulation. Those rejected names were measured over 8 years: 1,235 of them, worth −0.1bps. A coin flip. The dash is the signal protecting you from a chart pattern that pays nothing."),
     "time": st.column_config.TextColumn("time", help="The candle the signal is on, as open→close (e.g. 13:15-15:15 = the 2h candle spanning 13:15 to 15:15). IMPORTANT: an intraday signal only CONFIRMS at the candle's CLOSE — during a live session the current candle is still forming and the signal can repaint until it closes. Live snapshot = scan time; replay = last bar at/before your cut."),
     "sector": st.column_config.TextColumn("sector", help="Canonical sector — used for the concentration cap (≤2 names/sector, so many longs in one sector aren't one macro bet)."),
-    "sector tilt": st.column_config.TextColumn("sector tilt", width="medium", help=sector_tilt.HELP),
+    "sector tilt": st.column_config.TextColumn(sector_view.HEADER, width="large",
+                                               help=sector_view.HELP + sector_tilt.HELP),
     "sec pick": st.column_config.TextColumn("sec pick", help="🏭 SECTOR-BASED SELECTION only. Which picked sector put this name on the list, and its rank: ↑1..↑4 = the top UP sectors, ↓1..↓4 = the top DOWN sectors, read on the SAME two frames and SAME structure rules as the names (an equal-weight synthetic sector index). A LONG can only come from an ↑ sector, a SHORT only from a ↓ sector. UNVALIDATED context — the measured sector call is `sector tilt`."),
     "vs sec%": st.column_config.NumberColumn("vs sec%", help="🏭 Leadership inside the sector: this name's % move over the HIGHER frame's 20-bar window MINUS its sector index's move over the same window. Positive = it is LEADING its sector (what a long in an ↑ sector wants); negative = LAGGING (what a short in a ↓ sector wants). Daily-based frames include today's live move.", format="%+.2f"),
     "ltp": st.column_config.NumberColumn("ltp", help="Last-traded price (Fyers) — LIVE, refreshed every 5s from one batch quote, on the live-snapshot board AND on the structure-scan tabs. In the TIMEFRAME tables a two-tier refresh runs: the price and everything cheap that hangs off it (day%, RS%, bar_clr, vs_vwap%, entry/stop/T1/T2, and the LONG/AVOID verdict itself) all re-derive on the live price every 5s. Only the CANDLE-derived columns (structure, RSI, tone) stay as-of the last scan — they need ~70 /history calls and only change when a BAR CLOSES anyway (on 4h, twice a day). Their age is stamped above the table; ↻ refresh to re-pull the candles.", format="%.2f"),
@@ -271,6 +272,7 @@ if last is None:
         st.cache_data.clear()
         live.clear_universe_cache()
         sector_tilt.clear_cache()
+        sector_view.clear_cache()
         fno.clear_cache()
         arb.clear_cache()
         scalp.clear_cache()
@@ -356,6 +358,7 @@ if st.sidebar.button("↻ refresh"):
     live.clear_universe_cache()      # also drop the EOD universe cache (picks up a new sync)
     sector_tilt.clear_cache()        # lru_cache is invisible to st.cache_data.clear()
     sector_leaders.clear_cache()
+    sector_view.clear_cache()
     fno.clear_cache()
     arb.clear_cache()
     scalp.clear_cache()
@@ -878,8 +881,16 @@ def _wt(df, as_of, side=None):
     go stale and cannot be dropped. Degrades to the unannotated frame — a locked archive must
     cost you a context column, never the board.
     """
+    if df is None or df.empty or "sector" not in df.columns:
+        return df                    # annotate would skip it: never prefix a cell twice
     try:
-        return sector_tilt.annotate(df, as_of, side=side)
+        df = sector_tilt.annotate(df, as_of, side=side)
+    except Exception:
+        return df
+    # User, 21 Dec 2026: DCM Sector Performance's sector + sub-sector stance lead the cell
+    # (`sector ┃ sub-sector ┃ tilt`). Its own guard: a DCM failure keeps the tilt.
+    try:
+        return sector_view.prefix(df, as_of)
     except Exception:
         return df
 st.sidebar.caption(f"EOD archive latest: {last.date()}  •  now {dt.datetime.now():%H:%M}")
