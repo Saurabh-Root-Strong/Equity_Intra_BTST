@@ -1,0 +1,383 @@
+"""Futures outlook by horizon (eqbtst/fut_outlook.py)."""
+import datetime as dt
+
+import numpy as np
+import pandas as pd
+
+from eqbtst import fut_outlook as fo
+
+DAY = dt.date(2026, 12, 18)
+EXP = ("2026-12-29", "2027-01-25")
+
+
+def _rows(n=300, start="09:15", drift=0.5, oi_step=10.0, day=DAY, blank_at=None):
+    """Synthetic futures log: spot "s", two contracts whose OI − change stays yesterday's close."""
+    t0 = pd.Timestamp(f"{day} {start}")
+    out = []
+    for i in range(n):
+        px = 26000 + drift * i
+        F = {}
+        for j, e in enumerate(EXP):
+            oi = 100000 + 1000 * j + oi_step * i
+            F[e] = [px + 50 * j, 25900 + 50 * j, oi, oi - (100000 + 1000 * j), 10 * i]
+        if blank_at == i:
+            F[EXP[1]] = [None] * 5
+        out.append({"t": (t0 + pd.Timedelta(minutes=i)).isoformat(), "s": px - 20, "F": F})
+    return out
+
+
+def test_oi_state_reads_price_times_oi():
+    got = fo.oi_state([1, -1, 1, -1, 0], [1, 1, -1, -1, 5])
+    assert list(got) == ["LB", "SB", "SC", "LU", None]
+
+
+def test_features_use_only_the_past_and_outcomes_only_the_future():
+    b = fo.add_features(fo.day_bars([f"{DAY} 09:{m:02d}" for m in range(15, 60)] +
+                                    [f"{DAY} 1{h}:{m:02d}" for h in range(0, 6) for m in range(60)],
+                                    np.linspace(100, 110, 45 + 360)))
+    assert b["m60"].iloc[:fo.B60].isna().all() and b["m60"].iloc[fo.B60:].notna().all()
+    assert b["n120"].iloc[-fo.B120:].isna().all()                 # not known yet
+    assert b["pos"].iloc[-1] == 1.0 and b["bar"].max() <= pd.Timestamp(f"{DAY} 15:30")
+
+
+def test_a_blanked_contract_drops_the_reading_not_part_of_the_sum():
+    t, oi, _ = fo._fut_series(_rows(5, blank_at=2))
+    assert len(t) == 4 and all(o > 200000 for o in oi)          # never one contract alone
+
+
+def _odds_case(mean, days, per=4, sd=0.002, seed=0):
+    r = np.random.default_rng(seed)
+    d = np.repeat(np.arange(days), per)
+    return fo.odds(pd.Series(r.normal(mean, sd, len(d))), pd.Series(d))
+
+
+def test_verdict_needs_range_cost_and_a_long_history():
+    assert fo.verdict(_odds_case(0.002, 400)) == ("edge", 1)
+    assert fo.verdict(_odds_case(0.002, 40)) == ("lean", 1)    # clear but thin
+    assert fo.verdict(_odds_case(0.0001, 400, sd=0.0001))[0] == "lean"   # clear, under the cost
+    flat = fo.odds(pd.Series(np.tile([0.002, -0.002], 800)), pd.Series(np.repeat(np.arange(400), 4)))
+    assert fo.verdict(flat)[0] == "none"
+    assert fo.verdict(None) == ("few", 0)
+
+
+def _eod(n_days=600):
+    """Strong close → gap up every time; weak → down. The day itself and later are poisoned."""
+    days = pd.bdate_range("2023-01-02", periods=n_days)
+    rows = []
+    for i, d in enumerate(days[:-1]):
+        strong = i % 2 == 0
+        g = 0.003 if strong else -0.003
+        if d >= pd.Timestamp(DAY) - pd.Timedelta(days=1):
+            g = -g * 50                                           # lookahead would flip it
+        rows.append({"code": "NIFTY", "d": d, "nd": days[i + 1], "cl": 26000.0, "clr": 0.9 if strong else 0.1,
+                     "clr_b": "strong" if strong else "weak", "st": "LB" if strong else "SB",
+                     "stance": "long", "gap": g, "oc": -g / 3})
+    return pd.DataFrame(rows)
+
+
+def test_btst_row_reads_the_close_and_never_sees_its_own_future():
+    h = {"eod": _eod(1300), "lean": None, "intra": None}
+    rows = {r["h"]: r for r in fo.outlook("NIFTY", _rows(380, drift=1.0), DAY, h)}
+    bt = rows["Tonight → tomorrow's open (BTST)"]
+    assert bt["kind"] == "edge" and bt["side"] == 1 and "100 in 100" in bt["hist"]
+    assert "at the close" in bt["now"] and "long build-up" in bt["now"]
+
+
+def test_btst_before_15_is_only_if_it_closed_now():
+    h = {"eod": _eod(1300), "lean": None, "intra": None}
+    rows = {r["h"]: r for r in fo.outlook("NIFTY", _rows(120, drift=1.0), DAY, h)}
+    bt = rows["Tonight → tomorrow's open (BTST)"]
+    assert bt["kind"] == "early" and bt["verdict"].startswith("⏳ if it closed now")
+    assert "if it closed now (11:14)" in bt["now"]
+
+
+def test_rows_without_history_say_so_and_never_raise():
+    rows = fo.outlook("NIFTY", _rows(120), DAY, {"eod": None, "lean": None, "intra": None})
+    assert [r["h"] for r in rows] == ["Next 1–2 hours", "Rest of today", "Tonight → tomorrow's open (BTST)",
+                                      "Next 1–2 days (DCM)"]
+    assert all(r["verdict"] for r in rows)
+    assert "building" in rows[2]["hist"]
+    empty = fo.outlook("NIFTY", [], DAY, {"eod": None, "lean": None, "intra": None})
+    assert empty[0]["now"].startswith("no futures readings")
+
+
+def test_next_hours_uses_earlier_sessions_only_and_is_never_called_an_edge():
+    days = pd.bdate_range("2026-06-01", periods=260)
+    parts = []
+    for i, d in enumerate(days):
+        b = fo.day_bars([f"{d.date()} 09:15"] + [str(d + pd.Timedelta(hours=9, minutes=15 + k)) for k in range(375)],
+                        np.r_[100.0, 100 + 0.01 * np.arange(375)],
+                        np.r_[1000.0, 1000 + np.arange(375)], np.r_[100.0, 100 + 0.01 * np.arange(375)])
+        b = fo.add_features(b)
+        b["code"], b["d"] = "NIFTY", d
+        parts.append(b)
+    intra = pd.concat(parts, ignore_index=True)
+    h = {"eod": None, "lean": None, "intra": intra}
+    later = dt.date(2027, 6, 1)
+    r = fo.outlook("NIFTY", _rows(150, drift=1.0, day=later), later, h)[0]
+    assert r["kind"] == "lean" and "long build-up hour" in r["hist"]     # clear, but intraday ≠ edge
+    early = fo.outlook("NIFTY", _rows(150, drift=1.0), dt.date(2026, 6, 1), h)[0]
+    assert early["kind"] == "few"                                          # nothing before it
+
+
+class _St:
+    def __init__(self):
+        self.out = []
+
+    def markdown(self, x, **k):
+        self.out.append(x)
+
+    def caption(self, x, **k):
+        self.out.append(x)
+
+
+def test_render_draws_the_table_while_history_builds(monkeypatch):
+    monkeypatch.setattr(fo, "_STATE", {"eod": None, "lean": None, "intra": None, "err": "", "t": 0.0, "key": None})
+    st = _St()
+    fo.render(st, "NIFTY", _rows(120), DAY)
+    html = "".join(st.out)
+    assert "<table" in html and "Next 1–2 hours" in html and "Tonight" in html
+
+
+def test_a_closed_session_has_nothing_to_read_for_the_next_hours():
+    h = {"eod": _eod(1300), "lean": None, "intra": None}
+    rows = fo.outlook("NIFTY", _rows(380, drift=1.0), DAY, h)
+    assert rows[0]["now"] == "market closed" and rows[0]["verdict"] == "— nothing to read now"
+    assert rows[1]["verdict"] == "— nothing to read now"
+    pre = fo.outlook("NIFTY", _rows(20), DAY, h)[0]
+    assert pre["verdict"] == "— nothing to read now" and "whole hour" in pre["now"]
+
+
+def test_an_hour_with_no_clear_side_is_flat_not_a_crash():
+    """21 Dec 2026 11:00: OI unchanged over the hour → state NaN in pandas (truthy) → KeyError."""
+    assert fo.st_of(float("nan")) is None and fo.st_of(None) is None and fo.st_of("SB") == "SB"
+    assert fo._state_txt(float("nan")) == "no clear side"
+    rows = fo.outlook("NIFTY", _rows(120, drift=1.0, oi_step=0.0), DAY,
+                      {"eod": None, "lean": None, "intra": None})
+    assert "not read" not in rows[0]["now"] and rows[0]["stance"] == "FLAT"
+
+
+def test_stance_is_the_reads_side_and_says_when_history_backs_it():
+    h = {"eod": _eod(1300), "lean": None, "intra": None}
+    rows = {r["h"]: r for r in fo.outlook("NIFTY", _rows(380, drift=1.0), DAY, h)}
+    bt = rows["Tonight → tomorrow's open (BTST)"]
+    assert bt["stance"] == "LONG" and bt["backed"] == "yes"            # strong close, history up
+    assert rows["Rest of today"]["stance"] == "LONG"                   # long build-up on the day
+    assert rows["Next 1–2 hours"]["stance"] is None                    # market closed: nothing read
+    down = {r["h"]: r for r in fo.outlook("NIFTY", _rows(380, drift=-1.0), DAY, h)}
+    assert down["Tonight → tomorrow's open (BTST)"]["stance"] == "SHORT"
+    assert down["Rest of today"]["stance"] == "SHORT"
+
+
+def test_the_table_draws_a_solid_stance_cell():
+    st = _St()
+    fo._OUT.clear()
+    fo.render(st, "NIFTY", _rows(380, drift=1.0), DAY)
+    html = "".join(st.out)
+    assert ">Stance</th>" in html and "▼ SHORT" not in html
+
+
+def test_a_one_check_blip_never_turns_the_stance():
+    """21 Dec 2026: 38% of raw 60-min runs were ONE 5-min bar. A turn needs 2 checks in a row."""
+    assert fo.settle([-1, -1, 0, -1, 1, 1, 1]) == [-1, -1, -1, -1, -1, 1, 1]
+    assert fo.settle([None, 1, None, 1]) == [None, 1, None, 1]          # a gap is unknown, not a turn
+
+
+def test_track_dates_a_turn_from_its_first_check_and_shows_bar_spans():
+    T = [pd.Timestamp(f"{DAY} 10:{m:02d}") for m in range(15, 60, 5)]       # 10:15 .. 10:55
+    tr = fo.track(T, [-1, -1, -1, 0, 1, 1, 1, 1, 1], now=pd.Timestamp(f"{DAY} 10:57"))
+    # the FLAT blip at 10:30 never counted; LONG read from the 10:35 check, confirmed 10:40
+    assert tr["side"] == 1 and tr["since"] == pd.Timestamp(f"{DAY} 10:30") and tr["mins"] == 27
+    assert tr["prev"] == (-1, T[0], pd.Timestamp(f"{DAY} 10:30")) and tr["flips"] == 1
+    assert tr["pending"] is None
+
+
+def test_an_unconfirmed_turn_is_named_with_when_it_would_count():
+    T = [pd.Timestamp(f"{DAY} 11:{m:02d}") for m in range(30, 55, 5)]       # 11:30 .. 11:50
+    tr = fo.track(T, [1, 1, 1, 1, -1])
+    assert tr["side"] == 1 and tr["pending"] == (-1, pd.Timestamp(f"{DAY} 11:45"), pd.Timestamp(f"{DAY} 11:55"))
+    html = fo._track_html(tr, "LONG")
+    assert "reading SHORT since 11:45 — not confirmed yet (counts at 11:55 if it holds)" in html
+
+
+def test_a_log_gap_breaks_the_run_and_is_named():
+    T = [pd.Timestamp(f"{DAY} 11:{m:02d}") for m in range(0, 30, 5)]
+    tr = fo.track(T, [1, 1, None, None, 1, 1])
+    assert tr["since"] == pd.Timestamp(f"{DAY} 11:15") and tr["prev"][0] == 1 and tr["gap_before"]
+    assert tr["flips"] == 0                                           # same side, not a flip
+    assert fo.track(T, [1, None])["since"] is None                     # last check unread
+
+
+def test_the_hour_is_unknown_when_either_end_had_no_futures_reading():
+    b = fo.day_bars([f"{DAY} 09:{m:02d}" for m in range(15, 60)] +
+                    [f"{DAY} 10:{m:02d}" for m in range(0, 60) if not 20 <= m < 30],
+                    np.linspace(100, 101, 105), np.linspace(1000, 1100, 105), np.linspace(100, 101, 105))
+    b = fo.add_features(b.rename(columns={"n": "nf"}).assign(n=1))
+    at = b.set_index("hm")["st60"]
+    assert at["10:20"] == "LB" and fo.st_of(at["10:25"]) is None and at["10:30"] == "LB"   # only the 10:25 bar is empty
+    assert at["11:00"] == "LB"
+
+
+def test_expiry_day_leaves_the_dying_month_out():
+    day = dt.date(2026, 12, 29)
+    F = {"2026-12-29": [1, 1, 500, -400, 1], "2027-01-25": [2, 2, 100, 10, 1]}
+    assert list(fo.live_months(F, day)) == ["2027-01-25"]
+    assert list(fo.live_months(F, DAY)) == list(F)
+    t, oi, fp = fo._fut_series([{"t": f"{day} 10:00", "F": F}], day)
+    assert oi == [100] and fp == [2]
+
+
+def test_next_hours_waits_for_a_whole_hour_and_its_track_starts_at_10_15():
+    h = {"eod": None, "lean": None, "intra": None}
+    r = fo.outlook("NIFTY", _rows(50), DAY, h)[0]                       # to 10:04
+    assert r["stance"] is None and "whole hour" in r["now"]
+    r = fo.outlook("NIFTY", _rows(150, drift=1.0), DAY, h)[0]          # to 11:44
+    assert r["stance"] == "LONG" and r["track"]["start"] == pd.Timestamp(f"{DAY} 10:15")
+    html = fo._track_html(r["track"], r["stance"])
+    assert "since 10:15" in html and "turned 0× today" in html and "#1e8e3e" in html
+
+
+def test_headers_are_solid_colour():
+    st = _St()
+    fo._OUT.clear()
+    fo.render(st, "NIFTY", _rows(150, drift=1.0), DAY)
+    html = "".join(st.out)
+    assert html.count("<th style='background:#0288d1;color:#fff") == 6 and "since 10:15" in html
+
+
+def test_strip_pieces_touch_and_none_is_zero_length():
+    T = [pd.Timestamp(f"{DAY} 09:{m:02d}") for m in range(25, 60, 5)]
+    tr = fo.track(T, [-1, 0, 0, 0, -1, -1, -1])
+    for x, y in zip(tr["segs"], tr["segs"][1:]):
+        assert x[1] == y[0] and x[1] >= x[0]
+    assert "SHORT at 09:25" in fo._track_html(tr, "SHORT")        # a one-check first read is a moment
+
+
+def test_dcm_sessions_keep_their_own_last_day():
+    D = list(pd.to_datetime(["2026-12-09", "2026-12-10", "2026-12-11", "2026-12-14", "2026-12-15"]))
+    tr = fo.track(D, [1, 1, 1, -1, -1], k=1, step=pd.Timedelta(0))
+    assert tr["prev"] == (1, D[0], D[2]) and tr["since"] == D[3]
+
+
+def test_each_index_reads_its_own_history_when_it_has_enough():
+    e = _eod(1300)
+    other = e.assign(code="MIDCPNIFTY", gap=-e["gap"])            # the opposite story on another index
+    h = {"eod": pd.concat([e, other]), "lean": None, "intra": None}
+    bt = fo.outlook("NIFTY", _rows(380, drift=1.0), DAY, h)[2]
+    assert "Nifty only" in bt["hist"] and bt["side"] == 1
+    bt = fo.outlook("MIDCPNIFTY", _rows(380, drift=1.0), DAY, h)[2]
+    assert "Midcap Select only" in bt["hist"] and bt["side"] == -1
+
+
+def test_a_tiny_oi_change_is_no_side():
+    assert list(fo.oi_state([1, 1], [-2, -50], [1500, 1500], fo.OI_MIN_ABS)) == [None, "SC"]
+    assert list(fo.oi_state([1], [-1], [100000])) == [None]          # under 0.1% of OI
+
+
+def test_an_average_carried_by_a_few_moves_is_not_an_edge():
+    y = pd.Series(np.r_[np.full(530, 0.001), np.full(470, -0.004)])  # 53 in 100 up, mean down
+    o = fo.odds(y, pd.Series(np.arange(1000) // 2))
+    assert o["mean"] < 0 and fo.verdict(o)[0] == "lean"
+
+
+def _intra_days(n_days=40, drift=1.0):
+    parts = []
+    for d in pd.bdate_range("2026-06-01", periods=n_days):
+        rows = _rows(375, drift=drift, day=d.date())
+        b = fo.session_bars([r["t"] for r in rows], [r["s"] for r in rows], rows, d.date())
+        b["code"], b["d"] = "NIFTY", d
+        parts.append(b)
+    return pd.concat(parts, ignore_index=True)
+
+
+def test_rest_of_today_is_tracked_from_the_first_check_not_from_09_45():
+    rows = {r["h"]: r for r in fo.outlook("NIFTY", _rows(150, drift=1.0), DAY,
+                                          {"eod": None, "lean": None, "intra": None})}
+    tr = rows["Rest of today"]["track"]
+    assert rows["Rest of today"]["stance"] == "LONG" and tr["start"] < pd.Timestamp(f"{DAY} 09:45")
+
+
+def test_held_to_the_close_compares_with_earlier_days_only():
+    intra = _intra_days()
+    ps = fo.persistence(intra)
+    hold = ps["hold"]
+    assert set(hold["row"]) == {"today", "btst"}
+    assert hold[hold["hm"] >= "10:00"]["held"].all()                     # steady up days: held
+    txt = fo.held_text(hold, "btst", "12:00", 1, "NIFTY", pd.Timestamp("2026-08-01"))
+    assert "100 in 100" in txt and "40 sessions" in txt
+    assert "too few" in fo.held_text(hold, "btst", "12:00", 1, "NIFTY", pd.Timestamp("2026-06-05"))
+
+
+def test_the_session_builder_is_the_same_for_history_and_live():
+    rows = _rows(200, drift=-1.0)
+    live = fo.live_read(rows, DAY)["bars"]
+    hist = fo.session_bars([r["t"] for r in rows], [r["s"] for r in rows], rows, DAY)
+    cols = ["bar", "u", "oi", "st60", "day_st", "clr"]
+    pd.testing.assert_frame_equal(live[cols].reset_index(drop=True), hist[cols].reset_index(drop=True))
+
+
+def test_pooled_hold_counts_index_sessions_not_dates():
+    hold = pd.DataFrame([(c, pd.Timestamp("2026-11-02") + pd.Timedelta(days=i), "today", "12:00", -1, True)
+                         for c in fo.CODES for i in range(6)], columns=["code", "d", "row", "hm", "side", "held"])
+    txt = fo.held_text(hold, "today", "12:00", -1, "NIFTY", pd.Timestamp("2026-12-21"))
+    assert "24 sessions, 4 indices" in txt                     # 6 dates x 4 indices
+
+
+# ── audit 21 Dec 2026 ───────────────────────────────────────────────────────────────────────
+def test_btst_edge_that_died_at_the_closing_auction_shows_faded():
+    e = _eod(1300)
+    after = (e["d"] >= fo.AUCTION) & (e["d"] < pd.Timestamp(DAY) - pd.Timedelta(days=1))
+    e.loc[after, "gap"] = np.where(e.loc[after, "clr_b"] == "strong", -0.0005, 0.0005)
+    e = pd.concat([e, e.assign(code="BANKNIFTY")], ignore_index=True)   # enough cases pooled
+    rows = {r["h"]: r for r in fo.outlook("NIFTY", _rows(380, drift=1.0), DAY,
+                                          {"eod": e, "lean": None, "intra": None})}
+    bt = rows["Tonight → tomorrow's open (BTST)"]
+    assert bt["kind"] == "faded" and bt["verdict"].startswith("🟠 Faded")
+    assert "since the closing auction" in bt["hist"] and bt["backed"] == "faded"
+
+
+def test_btst_edge_still_working_after_the_auction_stays_an_edge():
+    e = _eod(1300)
+    e = pd.concat([e, e.assign(code="BANKNIFTY")], ignore_index=True)
+    bt = fo.outlook("NIFTY", _rows(380, drift=1.0), DAY, {"eod": e, "lean": None, "intra": None})[2]
+    assert bt["kind"] == "edge" and "since the closing auction (Aug 2026): after a strong close" in bt["hist"]
+
+
+def test_regime_check_is_silent_for_sessions_before_the_auction():
+    e = _eod(1300)
+    assert fo._regime(e, "NIFTY", [(lambda f_: f_["clr_b"] == "strong", "")], "gap",
+                      pd.Timestamp("2026-06-01"), "edge", 1, "x") == ("edge", "")
+
+
+def test_btst_call_rests_on_close_strength_not_the_live_state():
+    e = _eod(1300)
+    e.loc[e["clr_b"] == "strong", "st"] = "SB"          # state never matches today's long build-up
+    bt = fo.outlook("NIFTY", _rows(380, drift=1.0), DAY, {"eod": e, "lean": None, "intra": None})[2]
+    assert bt["kind"] == "edge" and "after a strong close," in bt["hist"]
+
+
+def test_near_the_band_line_is_flagged():
+    assert "strong / mid" in fo._near_line(0.68) and "weak / mid" in fo._near_line(0.30)
+    assert fo._near_line(0.9) == "" and fo._near_line(np.nan) == "" and fo._near_line(None) == ""
+
+
+def test_stopped_feed_is_flagged_only_live_and_in_market_hours():
+    now = dt.datetime(2026, 12, 21, 11, 30)
+    assert "feed looks stopped" in fo.feed_note("2026-12-21T11:05:00", now.date(), now)
+    assert fo.feed_note("2026-12-21T11:25:00", now.date(), now) == ""
+    assert fo.feed_note("2026-12-18T15:29:00", dt.date(2026, 12, 18), now) == ""      # past session
+    assert fo.feed_note("2026-12-21T15:29:00", now.date(), dt.datetime(2026, 12, 21, 17, 0)) == ""
+    assert fo.feed_note(None, now.date(), now) == ""
+
+
+def test_dcm_staleness_counts_weekdays():
+    assert fo._busdays("2026-12-18", "2026-12-21") == 1        # Fri → Mon: fresh
+    assert fo._busdays("2026-12-17", "2026-12-21") == 2        # a session missed
+
+
+def test_persistence_cache_follows_the_frame_not_its_id():
+    a = pd.DataFrame({"code": ["NIFTY"], "d": [pd.Timestamp(DAY)], "bar": [pd.Timestamp(f"{DAY} 10:00")],
+                      "hm": ["10:00"], "m60": [np.nan], "st60": [None], "n": [1]})
+    p1 = fo.persistence(a)
+    assert fo.persistence(a) is p1
+    assert fo.persistence(a.copy()) is not p1

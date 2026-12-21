@@ -7491,6 +7491,12 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                 def _fut_section():
                     try:
                         st.markdown("Session:" + session_tag(latest, fut_rows)[2:])
+                        try:                                 # never block the charts below
+                            from . import fut_outlook
+                            fut_outlook.render(st, code, fut_rows,
+                                               dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
+                        except Exception as exc:             # noqa: BLE001
+                            st.caption(f"Futures outlook not shown: {type(exc).__name__}: {exc}")
                         sty = _pick(st, st, "seg", f"if_fut_style_{code}", "Chart",
                                     list(FUT_STYLES), FUT_STYLES[0],
                                     help="Candles = one candle per block for price and for OI "
