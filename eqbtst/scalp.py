@@ -407,7 +407,9 @@ def scalp_universe(n: int = 30, min_turn_cr: float = MIN_TURN_CR_DEFAULT) -> tup
     -0.10), which is why the obvious default was rejected. Returns a tuple, so the lru_cache
     key stays hashable and the result cannot be mutated by a caller."""
     try:
-        u = live.liquid_universe(None)
+        # explicit Rs 20 Cr last-session floor: the set this lane was measured on (live now
+        # defaults to no floor, for the BTST lanes that gate on today's turnover instead)
+        u = live.liquid_universe(None, min_lacs=live.config.LIQ_MIN_LACS)
     except Exception:                                        # noqa: BLE001
         return ()
     if u is None or u.empty:

@@ -19,7 +19,8 @@ import pandas as pd
 import streamlit as st
 
 from eqbtst import (arb, config, data, fno, index_fno, index_mgmt, live, mtf, paper, paper_hz,
-                    scalp, sector_leaders, sector_structure, sector_tilt, sector_view)
+                    scalp, sector_leaders, sector_structure, sector_tilt, sector_view,
+                    universe)
 
 st.set_page_config(page_title="Equity BTST Board", layout="wide", page_icon="📊")
 
@@ -927,8 +928,11 @@ def _next_slot_txt(t: dt.datetime | None = None) -> str:
     return f"{nxt // 60:02d}:{nxt % 60:02d}" if nxt <= _SLOT_LAST else "tomorrow 09:20"
 
 
-@st.cache_data(show_spinner=False, max_entries=1)
-def _uni_scan(nonce: int, offhours: bool = False):
+@st.cache_data(show_spinner=False, max_entries=2)
+def _uni_scan(nonce: int, offhours: bool = False, tier: str = "fno",
+              max_price: float | None = None):
+    # `tier` (F&O / Nifty 500 / all DCM sector stocks) is a cache key like `offhours`: two
+    # entries, so flipping the universe selector back to the board you just had is instant.
     # max_entries=1 CAPS MEMORY. There is deliberately no TTL (the nonce is the only trigger),
     # but without a size cap st.cache_data kept ONE full-universe board (~270 names x 6 TF + wall
     # lists) PER nonce for the whole session -- and the nonce only increments, so a heavy day of
@@ -951,7 +955,8 @@ def _uni_scan(nonce: int, offhours: bool = False):
     # market opens, so a pre-open test board cached under it would otherwise be served as
     # the LIVE board at 09:15: every price at yesterday's close, every day% zero. The flag
     # flips the moment the session opens, which forces a fresh live scan.
-    sc = live.universe_mtf_scan(allow_offhours=offhours)
+    # `max_price` (the share-price cap toggle) is a cache key for the same reason as `tier`.
+    sc = live.universe_mtf_scan(allow_offhours=offhours, tier=tier, max_price=max_price)
     # RAISE on failure OR on an empty board, so st.cache_data NEVER stores a barren result.
     # Two poisoning paths this closes: (1) a scan before the ~06:00 token refresh -> ok=False;
     # (2) a scan in the pre-open / first seconds of the session -> ok=True but ZERO quotes ->
@@ -1312,6 +1317,29 @@ ARB_COLS = {"carry": st.column_config.TextColumn(
     "carry", width="small", help=arb.HELP_CARRY)}
 # How long the name has been bearish on the DAILY frame, in sessions. Numeric so the tab
 # sorts by it -- "how long has this been broken" is the question you scan a short list with.
+SECTOR_GATE_HELP = (
+    "**ON (default):** the 🟢 LONG tab only takes stocks whose **sector's trend stance is "
+    "LONG** on DCM *Sector Performance*, and the 🔴 SHORT tab only stocks whose sector is "
+    "**SHORT**, and only when that stance is **firm: pressure ≥ 50%** (DCM's chance it still "
+    "holds 10 sessions on). A LONG setup in a SHORT or FLAT sector, in a LONG sector under 50% "
+    "(*near the flip*), or in a stock DCM's sector board does not carry moves to ⚪ No side, and "
+    "the `sector gate` column says why. With 🧲 S/R on, the same "
+    "rule splits *at SUPPORT* / *at RESISTANCE*.\n\n"
+    "The stance is DCM's end-of-day read (the board's as-of close), so it does not change "
+    "during the session. The `sector tilt` cell shows it on every row.\n\n"
+    "**Why 50%** (measured on DCM's panel, 2020–26, each sector against the same day's other "
+    "sectors): stances ≥ 50% went their way by +0.17% over the next 10 sessions (t 2.2, 5 of 7 "
+    "years); stances under 50% by −0.17% (t −0.9) — nothing. All of the LONG − SHORT spread "
+    "sits in the firm readings, so a stance near the flip is treated like FLAT. About a quarter "
+    "of LONG/SHORT readings are under 50%.\n\n"
+    "**Measured (DCM, 2018–26):** one sector's stance earns nothing on its own (t +1.0). "
+    "Across sectors, LONG − SHORT sectors = +0.35% over 10 sessions (t 2.1), and the labels "
+    "flip ~40 times a year, so costs eat most of it. Inside a subsector, the stocks AHEAD of "
+    "their peers did slightly WORSE the next 5 sessions (−0.22%, t −4.4). Read it as **trading "
+    "with the sector's tide**, which is a choice, not a measured edge.\n\n"
+    "**OFF:** the tabs split by the setup alone, as before."
+)
+
 ARB_DN_AGE = st.column_config.NumberColumn(
     "dn age", width="small", format="%d",
     help=("**SESSIONS THE DAILY STRUCTURE HAS BEEN BEARISH** (TREND_DOWN or "
@@ -2234,11 +2262,36 @@ if tf == "Intraday":
                   "⚡ No extra fetch — built from the bars the scan already pulled.\n\n"
                   "⚠ UNVALIDATED context, like the rest of this lane. The measured sector call is "
                   "the DCM 1-2 week `sector tilt`, shown beside each sector for comparison."))
+        # ── STOCK UNIVERSE + SECTOR-STANCE SIDES (user, 21 Dec 2026) ─────────────────────
+        # Which stocks the scan reads (F&O / Nifty 500 / every DCM sector-board stock), and
+        # whether the LONG / SHORT tabs only take names from sectors DCM's Sector Performance
+        # board calls LONG / SHORT. The universe is a scan input (changing it re-scans); the
+        # gate is applied at render, so flipping it is instant.
+        _uc1, _uc3, _uc2 = st.columns([1, 1, 2])
+        _tier = _uc1.selectbox(
+            "Stock universe", list(universe.TIERS), index=0, key="board_universe",
+            format_func=lambda t: f"{universe.LABEL[t]} ({universe.SCAN_COST[t]} scan)",
+            help=universe.HELP)
+        _stance_gate = _uc2.toggle(
+            "🧭 **LONG / SHORT only from sectors DCM calls LONG / SHORT (firm ≥ 50%)**", value=True,
+            key="sec_stance_gate", help=SECTOR_GATE_HELP)
+        # One toggle PER TIER (its own key), ON by default for "All" only (user, 21 Dec 2026).
+        _px_cap = _uc3.toggle(
+            f"💰 Share price under ₹{config.BOARD_MAX_PRICE:,.0f}", value=(_tier == "all"),
+            key=f"px_cap_{_tier}",
+            help=(f"Scan only stocks whose **last close** was under ₹{config.BOARD_MAX_PRICE:,.0f} "
+                  "a share. Applied before the scan, so the left-out names cost no scan time, and "
+                  "the list stays fixed all day (a stock crossing ₹1,000 intraday does not jump "
+                  "in or out). ON by default for *All sector-board stocks* (21 Dec close: 444 of "
+                  "715), OFF for F&O (96 of 218) and Nifty 500 (236 of 452). Flipping it "
+                  "re-scans. A price filter, not an edge: a cheap share is not a better trade."))
         try:
-            with st.spinner("Scanning the full F&O universe on 6 timeframes (concurrent fetch, "
-                            "~30s cold; instant once pinned)…"):
+            with st.spinner(f"Scanning {universe.LABEL[_tier]} on 6 timeframes "
+                            f"({universe.SCAN_COST[_tier]} cold; instant once pinned)…"):
                 sc = _uni_scan(st.session_state["uni_nonce"],
-                               offhours=bool(test_mode and not live.market_open()))
+                               offhours=bool(test_mode and not live.market_open()),
+                               tier=_tier,
+                               max_price=config.BOARD_MAX_PRICE if _px_cap else None)
             st.session_state.pop("_uni_retried", None)      # success — clear the retry guard
         except Exception as _e:
             # DIAGNOSE THE CAUSE, DO NOT INFER IT FROM THE CLOCK. This branch used to decide
@@ -2366,7 +2419,8 @@ if tf == "Intraday":
         # 4 Nov 2026 10:02). `.get(k, 0)` does not cover a key that exists with None, and the
         # cached scan made the whole Intraday lane crash on every refresh until a re-scan.
         _ir = sc.get("idx_ret")
-        st.caption(f"scanned **{sc['n_scanned']}** liquid names · Nifty "
+        _sc_tier = sc.get("tier", "fno")
+        st.caption(f"scanned **{sc['n_scanned']}** names ({universe.LABEL.get(_sc_tier, _sc_tier)}) · Nifty "
                    + (f"{_ir:+.2f}%" if _ir is not None else "—") + " · regime "
                    f"{'RISK-ON' if sc['risk_on'] else 'RISK-OFF'}"
                    + (f"  ·  🔄 auto re-scan ON (next {_next_slot_txt()})" if auto_struct else ""))
@@ -2392,8 +2446,31 @@ if tf == "Intraday":
             st.caption("ℹ️ The quote feed had no day range yet for most names (first minute "
                        "after the open), so every name was kept with its last price as the "
                        "range. ↻ re-scan after 09:20 for real day ranges.")
+        if sc.get("tier_note"):
+            st.warning(f"⚠ **Universe fell short:** {sc['tier_note']}.")
+        if (_sc_tier != "fno" or sc.get("max_price")) and sc.get("n_tier_req"):
+            _pxs = (f" → **{sc.get('n_tier', 0) - sc.get('n_px_cut', 0)}** closed under "
+                    f"₹{sc['max_price']:,.0f}" if sc.get("max_price") else "")
+            _lq = [x for x in (f"{sc['n_liq_median']} on their 20-day median" if sc.get("n_liq_median") else "",
+                               f"{sc['n_liq_today']} on today's turnover" if sc.get("n_liq_today") else "") if x]
+            st.caption(f"🌐 {universe.LABEL.get(_sc_tier)}: **{sc['n_tier_req']}** names in the "
+                       f"tier → **{sc.get('n_tier', 0)}** traded ≥ ₹"
+                       f"{config.BOARD_LIQ_MIN_LACS / 100:g} Cr (last session, 20-day median or "
+                       f"today{'; ' + ', '.join(_lq) if _lq else ''}){_pxs} → "
+                       f"**{sc['n_scanned']}** priced now.")
+        _nb = sc.get("n_no_hist", 0) if _sc_tier != "fno" else sc.get("n_blank_intraday", 0)
+        if _nb and _sc_tier != "fno":
+            # A WIDER UNIVERSE HAS A KNOWN, NOT A TRANSIENT, GAP: names outside NIFTY 500 have
+            # no NSE tape, so until the candle cache holds a few sessions of them their
+            # intraday frames are empty. Retrying will not fix it; saying "rate-limit" would lie.
+            st.info(f"⏳ **{_nb}** of {sc['n_scanned']} names have no intraday history yet — "
+                    "mostly names outside NIFTY 500, which the NSE tape does not record. Their "
+                    "15m reads today's bars only and 1h/2h/4h read `n/a`, so on the Intraday / "
+                    "BTST / Swing horizons they wait in No side as *warming*. **1D / 1W "
+                    "(Positional) read every one of them.** The cache fills as the board scans "
+                    "them each session, or at once with `scripts/backfill_15m.py`.")
         _nb = sc.get("n_blank_intraday", 0)
-        if _nb:
+        if _nb and _sc_tier == "fno":
             st.caption(f"⚠ **{_nb}** of {sc['n_scanned']} names have no intraday candles (broker "
                        "rate-limit or no data) — they show `—` on 15m/1h/2h/4h and CANNOT match "
                        "an intraday structure filter. Their 1D/1W are unaffected. ↻ refresh to "
@@ -3447,8 +3524,13 @@ if tf == "Intraday":
                 for _e in extra_cols:                 # per-side columns (e.g. the short verdict)
                     # a reason column that is blank on every row (`edge` outside Swing /
                     # Positional) would be a wide empty column: leave it out
-                    if _e == "edge" and _e in df_.columns and \
-                            not df_[_e].astype(str).str.len().gt(0).any():
+                    if _e in ("edge", sector_view.GATE_COL) and _e in df_.columns and \
+                            not df_[_e].fillna("").astype(str).str.len().gt(0).any():
+                        continue
+                    if _e == sector_view.GATE_COL and _e in df_.columns and _e not in _c:
+                        # WHY a LONG/SHORT setup is sitting in No side is the first thing to
+                        # read on that row, so it goes right after the symbol.
+                        _c.insert(1 if _c and _c[0] == "symbol" else 0, _e)
                         continue
                     if _e in df_.columns and _e not in _c:
                         # LANDS WITH THE DELIVERY BLOCK, not beside `side`. It used to sit right
@@ -3498,6 +3580,28 @@ if tf == "Intraday":
                         st.caption(f"💹 prices live ({dt.datetime.now():%H:%M:%S}) · structure & "
                                    f"walls pinned at {_sa:%H:%M}" if _sa else "💹 prices live")
                     light = light_live
+                    _moved = light.iloc[0:0]
+                    # 🧭 SECTOR-STANCE GATE — LONG only from LONG sectors, SHORT only from SHORT
+                    # ones; the rest move to No side with the reason (sector_view.gate).
+                    if _stance_gate:
+                        _ok, _why, _gm = sector_view.gate(light, _ASOF_LIVE, "side")
+                        if _gm.get("on"):
+                            light = light.assign(**{sector_view.GATE_COL: _why})
+                            _moved = light[~_ok]
+                            light = light[_ok]
+                            st.caption(f"🧭 Sector-stance gate ON (DCM, {_gm.get('date_used'):%d %b} "
+                                       f"close): **{len(_moved)}** LONG/SHORT setups moved to No "
+                                       "side — their sector's stance points the other way, is "
+                                       "FLAT, or is near the flip (under 50%) "
+                                       f"({_gm.get('weak', 0)} of them; `sector gate` column)."
+                                       + (f" {_gm['press_na']} judged on the stance alone (DCM "
+                                          "pressure not fitted)." if _gm.get("press_na") else "") if _gm.get("date_used") else
+                                       f"🧭 Sector-stance gate ON: {len(_moved)} moved to No side.")
+                        else:
+                            st.warning(f"🧭 **Sector-stance gate is NOT applied** — "
+                                       f"{_gm.get('reason')}. LONG / SHORT below follow the setup "
+                                       "alone" + (" until it finishes (~40 s)." if _gm.get("building")
+                                                  else "."))
                     # THE LONG SIDE IS RE-SORTED BY HOLD TOO. Measured: RANGE-TOP BREAK is the
                     # best OVERNIGHT long (+32.1bps excess, 9 of 9 years) and the WORST 5-day one
                     # (-24.7, and negative in absolute terms). WITH-TREND CONTINUATION is its
@@ -3508,7 +3612,7 @@ if tf == "Intraday":
                         _lo["long_note"] = [mtf.long_verdict(t, preset) for t in _lo["setup"]]
                         _lo["_lrank"] = [mtf.long_rank(t, preset) for t in _lo["setup"]]
                         _lo = _lo.sort_values(["_lrank", "turn₹L"], ascending=[True, False])
-                    _no = light[light["side"] == "—"]
+                    _no = pd.concat([light[light["side"] == "—"], _moved])
                     # THE SHORT SIDE IS RE-SORTED BY WHAT WAS MEASURED, NOT BY TEXTBOOK QUALITY.
                     # setup_rank is a chartist ranking; on the short side it is inverted (see
                     # mtf.SHORT_RANK). Sorting the SHORT tab by it put the tag that measured
@@ -3637,7 +3741,7 @@ if tf == "Intraday":
                                 f"well inside the box.")
                         _side_table(_no.sort_values("edge", ascending=False)
                                     if "edge" in _no.columns else _no,
-                                    extra_cols=("edge",))
+                                    extra_cols=("edge", sector_view.GATE_COL))
                 _side_tabs()
             else:
                 _lt = arb.annotate(fno.annotate(_wt(_dw(light, _ASOF_LIVE, _hz), _ASOF_LIVE), _ASOF_LIVE), _ASOF_LIVE)
@@ -3933,7 +4037,33 @@ if tf == "Intraday":
                     _sh_n = _sh_n.assign(_r=[mtf.short_rank(x, preset) for x in _sh_n["setup"]]) \
                         .sort_values(["sec pick", "_r", "vs sec%"], ascending=[True, True, True],
                                      na_position="last").drop(columns="_r")
+            # 🧭 SECTOR-STANCE GATE — same rule as the pre-filter tabs. With 🧲 on the tab is
+            # chosen by the level, so "at SUPPORT" is judged as a LONG and "at RESISTANCE" as a
+            # SHORT. Gated rows fall to the third tab below with the reason in `sector gate`.
+            _gate_moved = 0
+            if _stance_gate:
+                _okL, _whyL, _gmL = sector_view.gate(
+                    _lo_n, _ASOF_LIVE, pd.Series("LONG", index=_lo_n.index))
+                _okS, _whyS, _gmS = sector_view.gate(
+                    _sh_n, _ASOF_LIVE, pd.Series("SHORT", index=_sh_n.index))
+                if _gmL.get("on") or _gmS.get("on"):
+                    _why_all = pd.concat([_whyL[~_okL], _whyS[~_okS]])
+                    bb = bb.assign(**{sector_view.GATE_COL: ""})
+                    bb.loc[_why_all.index, sector_view.GATE_COL] = _why_all
+                    _lo_n, _sh_n = _lo_n[_okL], _sh_n[_okS]
+                    _gate_moved = len(_why_all)
+                elif not (_lo_n.empty and _sh_n.empty):
+                    _r = _gmL.get("reason") or _gmS.get("reason")
+                    st.warning(f"🧭 **Sector-stance gate is NOT applied** — {_r}. The tabs below "
+                               "follow the setup alone.")
             _no_n = _conf_order(bb[~bb.index.isin(_lo_n.index.union(_sh_n.index))])
+            if _gate_moved:
+                st.caption(f"🧭 Sector-stance gate ON: **{_gate_moved}** "
+                           + ("level" if _by_level else "LONG/SHORT")
+                           + " candidates moved to the third tab — their sector's DCM stance "
+                           "points the other way, is FLAT, or is near the flip (under 50%) "
+                           f"({_gmL.get('weak', 0) + _gmS.get('weak', 0)} of them; "
+                           "`sector gate` column).")
             _lbl_l = ("🟢 LONG · at SUPPORT" if _by_level
                       else f"🟢 LONG · {levels_tf} bars")
             _lbl_s = ("🔴 SHORT · at RESISTANCE" if _by_level
@@ -4037,7 +4167,12 @@ if tf == "Intraday":
                     st.caption("Every match took a side. Unusual for this filter.")
                 else:
                     _no = _wt(_dw(_no_n, _ASOF_LIVE, _hz), _ASOF_LIVE)
-                    st.dataframe(_fmt(_no)[_cols(_no, long_cols)], use_container_width=True,
+                    _no_cols = long_cols
+                    if sector_view.GATE_COL in _no.columns and \
+                            _no[sector_view.GATE_COL].fillna("").astype(str).str.len().gt(0).any():
+                        _no = _no.sort_values(sector_view.GATE_COL, ascending=False, kind="mergesort")
+                        _no_cols = [long_cols[0], sector_view.GATE_COL, *long_cols[1:]]
+                    st.dataframe(_fmt(_no)[_cols(_no, _no_cols)], use_container_width=True,
                                  hide_index=True,
                                  column_config={**LIVE_COLS, **TF_COLS, **DELIV_COLS,
                                                 **SETUP_COLS, **SR_COLS, **FNO_COLS, **ARB_COLS,

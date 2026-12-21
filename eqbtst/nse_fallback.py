@@ -133,6 +133,14 @@ def _bulk_rows() -> dict:
     return _memo_get("bulk", _ttl(), _fetch)
 
 
+def bulk_symbols() -> frozenset:
+    """Symbols NSE's ONE bulk quote prices (NIFTY 500 + F&O in session). Empty on failure."""
+    try:
+        return frozenset(_bulk_rows())
+    except Exception:                                           # noqa: BLE001
+        return frozenset()
+
+
 def _index_rows() -> dict:
     def _fetch():
         j = _client().get("/api/allIndices")

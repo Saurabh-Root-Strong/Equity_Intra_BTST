@@ -132,7 +132,39 @@ def clear_universe_cache() -> None:
         c.clear()
 
 
-def liquid_universe(date: pd.Timestamp | None = None) -> pd.DataFrame:
+# ── board universe (user, 21 Dec 2026: F&O / Nifty 500 / every DCM sector stock) ───────────
+# The archive reads behind the board (universe, daily + monthly bars, delivery) load the F&O
+# names PLUS every extra name a wider tier has asked for in this process. The set only GROWS:
+# switching back to F&O filters the output (liquid_universe(tier=...)) rather than reloading,
+# and every per-name number is computed per name, so a wider load never changes an F&O row.
+# GROW-ONLY IS DELIBERATE (measured 21 Dec 2026): the extra ~680 names' daily / monthly /
+# delivery history costs ~60 MB, inside the +-150 MB run-to-run swing of the process heap, and
+# a shrink-then-reload left the process LARGER (freed pandas blocks are not handed back to
+# Windows) while paying a ~6 s reload. Shrinking was tried and reverted.
+_BOARD_EXTRA: set = set()
+_BOARD_LOCK = threading.Lock()
+
+
+def _board_syms() -> tuple:
+    return tuple(sorted(set(data.fno_universe()) | _BOARD_EXTRA))
+
+
+def widen_board(symbols) -> bool:
+    """Add names to the board's archive reads. True (and the archive caches dropped, so the next
+    read includes them) when anything new was added."""
+    new = set(symbols or ()) - set(data.fno_universe())
+    with _BOARD_LOCK:
+        add = new - _BOARD_EXTRA
+        if not add:
+            return False
+        _BOARD_EXTRA.update(add)
+    clear_universe_cache()
+    return True
+
+
+def liquid_universe(date: pd.Timestamp | None = None, tier: str = "fno_all",
+                    min_lacs: float | None = None, board: bool = False,
+                    today_lacs: dict | None = None) -> pd.DataFrame:
     """The tradeable set + the EOD reference fields the live board needs
     (prev_close, volume baseline, ATR, trailing delivery, cumulative RS). One DuckDB read.
 
@@ -140,16 +172,34 @@ def liquid_universe(date: pd.Timestamp | None = None) -> pd.DataFrame:
     refreshes every 5s — uncached it re-opened DuckDB and re-scanned 40 days x 270 symbols
     on every tick (~0.5-0.8s, i.e. ~10% of the refresh budget and ~720 archive reads/hour).
     Returns a copy so a caller can never mutate the cached frame.
+
+    `min_lacs` is a floor on the ARCHIVE ROW's turnover (Rs lacs). Default:
+      * `date` given (replay / EOD): config.LIQ_MIN_LACS (Rs 20 Cr). That row IS the signal
+        day, exactly what the 8yr backtest gated on.
+      * live (`date` None): NO floor. The archive row is YESTERDAY; the live lanes
+        (quotes_board, tf_scan) gate on TODAY's turnover from the quote instead. See LIQUIDITY.
+    An explicit value always wins: the structure board passes config.BOARD_LIQ_MIN_LACS
+    (Rs 10 Cr, user 21 Dec 2026), the scalper keeps Rs 20 Cr. The cache holds the UNFLOORED
+    frame, so every floor shares one archive read.
+
+    `board=True` (the structure board only) passes a name on ANY of three readings of the same
+    floor -- the last session, the 20-session MEDIAN (a liquid name on a quiet day), or TODAY so
+    far (`today_lacs`, a name exploding into liquidity now) -- and tags the reason in
+    `liq_basis` ("last" / "median" / "today"). The validated BTST lanes never pass it.
     """
     import time as _time
+    if min_lacs is not None:
+        _floor = float(min_lacs)
+    else:
+        _floor = None if date is None else float(config.LIQ_MIN_LACS)
     _key = str(pd.Timestamp(date).date()) if date is not None else "_live"
     _hit = _UNI_CACHE.get(_key)
     if _hit is not None and (_time.time() - _hit[1]) < _UNI_TTL:
-        return _hit[0].copy()
+        return _tier_rows(_hit[0], tier, _floor, board, today_lacs)
     date = pd.Timestamp(date) if date is not None else data.last_trading_date()
     start = (date - pd.Timedelta(days=40)).strftime("%Y-%m-%d")
-    df = data.load_eod(start=start, end=date.strftime("%Y-%m-%d")).sort_values(
-        ["symbol", "trade_date"])
+    df = data.load_eod(start=start, end=date.strftime("%Y-%m-%d"),
+                       symbols=_board_syms()).sort_values(["symbol", "trade_date"])
     g = df.groupby("symbol", group_keys=False)
     df["vol_med20"] = g["ttl_trd_qnty"].transform(lambda s: s.rolling(20).median())
     # daily ATR14 (Wilder TR) for risk-geometry levels — from EOD, so it costs no live call
@@ -192,6 +242,10 @@ def liquid_universe(date: pd.Timestamp | None = None) -> pd.DataFrame:
     # delivery is not published until ~6pm, so replay must not read it.
     df["deliv_trail_prior"] = df.groupby("symbol")["deliv_per"].transform(
         lambda s: s.shift(1).rolling(config.DELIV_TRAIL_WIN).mean())
+    # 20-session median turnover THROUGH this row (the board's "liquid on a normal day" reading).
+    # min_periods 10: a listing younger than that has no median and rests on its last session.
+    df["turn_med20"] = df.groupby("symbol")["turnover_lacs"].transform(
+        lambda s: s.rolling(20, min_periods=10).median())
     last = df[df["trade_date"] == date].copy()
     # LIQUIDITY: the backtest gates on the SIGNAL DAY's turnover. When `date` is given
     # (replay / EOD) this row IS the signal day, so filter here. But LIVE, this row is
@@ -200,17 +254,95 @@ def liquid_universe(date: pd.Timestamp | None = None) -> pd.DataFrame:
     # gating on t-1 drops 170 of 747 validated signals (23%), and those missed names average
     # +29.3bps — the BEST ones. So live keeps the universe broad and gates on TODAY's
     # turnover (volume x price), computed from the live quote in quotes_board.
-    if date is not None:
-        last = last[last["turnover_lacs"] >= config.LIQ_MIN_LACS]
+    # FIXED 21 Dec 2026: `date` is reassigned above, so the old `if date is not None` floor here
+    # ALWAYS fired, live too -- the intent above never ran. The floor is now decided from the
+    # caller's ORIGINAL `date` before that reassignment, and applied in _tier_rows per caller.
     sectors = data.load_sectors()
     last["sector"] = last["symbol"].map(lambda s: sectors.get(s, f"_{s}"))
     out = last[["symbol", "sector", "close_price", "prev_c", "vol_med20", "atr14",
                 "deliv_trail", "deliv_trail_prior", "rs_cum9", "rs_cum9_prior",
-                "high_price", "low_price"]].rename(
+                "high_price", "low_price", "turnover_lacs", "turn_med20"]].rename(
         columns={"close_price": "ref_close", "prev_c": "prev_close",
                  "high_price": "pdh", "low_price": "pdl"})
     _UNI_CACHE[_key] = (out, _time.time())
-    return out.copy()
+    return _tier_rows(out, tier, _floor, board, today_lacs)
+
+
+_TICK_OUTSIDE_MAX = 25      # names outside NSE's bulk quote the 5 s tick still prices one by one
+
+
+def _tick_symbols(symbols) -> list:
+    """Symbols a 5-SECOND price tick may ask for. On NSE every name outside the bulk quote is
+    its own ~0.3 s call: the F&O board has ~4 of them (fine), a Nifty-500-plus board several
+    hundred (a 5 s tick that takes minutes, and a hammered website). Past _TICK_OUTSIDE_MAX the
+    outside names keep the scan's price (the caller leaves a missing quote untouched)."""
+    syms = [str(s) for s in symbols]
+    if not board_on_nse() or not syms:
+        return syms
+    from . import nse_fallback
+    bulk = nse_fallback.bulk_symbols()
+    if not bulk:
+        return syms
+    outside = [s for s in syms if s not in bulk]
+    if len(outside) <= _TICK_OUTSIDE_MAX:
+        return syms
+    # Too many to price one by one: keep ticking today's F&O names outside the bulk quote (the
+    # ~9 the F&O tab always ticked), so a wider tier never freezes an F&O row it used to price.
+    from . import universe
+    fno, _ = universe.symbols("fno")
+    keep = set(sorted(s for s in outside if s in fno)[:_TICK_OUTSIDE_MAX])
+    return [s for s in syms if s in bulk or s in keep]
+
+
+def _tier_rows(frame: pd.DataFrame, tier: str, min_lacs: float | None = None,
+               board: bool = False, today_lacs: dict | None = None) -> pd.DataFrame:
+    """The cached universe narrowed to one tier and one turnover floor (None = no floor).
+    Which floor applies is liquid_universe's decision; this only applies it. `board` = pass on
+    the last session OR the 20-session median OR today so far (see liquid_universe)."""
+    from . import universe
+    syms, _ = universe.symbols(tier)
+    keep = frame["symbol"].isin(syms)
+    basis = None
+    if min_lacs is not None and "turnover_lacs" in frame.columns:
+        f = float(min_lacs)
+        last_ok = frame["turnover_lacs"] >= f
+        if board:
+            med_ok = (pd.to_numeric(frame["turn_med20"], errors="coerce") >= f
+                      if "turn_med20" in frame.columns else pd.Series(False, index=frame.index))
+            tl = today_lacs or {}
+            today_ok = frame["symbol"].map(lambda s: (tl.get(s) or 0.0) >= f)
+            basis = pd.Series(np.where(last_ok, "last", np.where(med_ok, "median",
+                                       np.where(today_ok, "today", ""))), index=frame.index)
+            keep &= basis != ""
+        else:
+            keep &= last_ok
+    out = frame[keep].drop(columns=["turnover_lacs", "turn_med20"], errors="ignore").copy()
+    if basis is not None:
+        out["liq_basis"] = basis[keep].values
+    return out
+
+
+def _today_turnover_lacs() -> dict:
+    """{symbol: turnover so far TODAY, Rs lacs} from NSE's bulk NIFTY 500 quote (one call, already
+    memoised for the price tick). Empty outside the session, off the NSE feed, or when the rows
+    are not stamped today -- a stale page must never pass as today's liquidity. Never raises."""
+    try:
+        if not (market_open() and board_on_nse()):
+            return {}
+        from . import nse_fallback
+        d0 = dt.date.today()
+        # NSE has served both "2026-12-21 16:00:29" and "21-Dec-2026 16:00:29" on its pages
+        stamps = (d0.isoformat(), d0.strftime("%d-%b-%Y"))
+        out = {}
+        for s, r in nse_fallback._bulk_rows().items():
+            if not str(r.get("lastUpdateTime") or "").startswith(stamps):
+                continue
+            v = r.get("totalTradedValue")
+            if v:
+                out[str(s)] = float(v) / 1e5          # rupees -> lacs (== archive turnover_lacs)
+        return out
+    except Exception:                                  # noqa: BLE001
+        return {}
 
 
 # ── Fyers DAILY data-call cap, the call counter, and the NSE fallback ───────────
@@ -1947,6 +2079,24 @@ def _fetch_tf_history(date, tf: str, lookback_days: int = 16) -> pd.DataFrame:
 # ── multi-timeframe structure (one cheap fetch, five resamples, archive for D/W) ──
 _MTF_FETCH_DAYS = 60           # calendar days of 15m history behind every resampled frame
 _MTF_CACHE: dict = {}          # (sym, date, bucket5) -> {tf: structure}
+_MTF_SLOT = [None]             # the (date, bucket5) the cache currently holds
+
+
+def _mtf_cache_put(key, out) -> None:
+    """Store one structure read, first dropping every entry from an OLDER 5-minute slot. The key
+    is built from the clock, so an old slot is never read again -- yet it was never dropped
+    either: every scan of the day stayed in memory (audit 21 Dec 2026), one full-universe set
+    per scan -- ~1,000 entries a scan on the All tier. The pool's threads only get/set single keys; the sweep walks a
+    snapshot and pops with a default, so a concurrent writer can never break it."""
+    slot = key[1:]
+    # only a NEWER slot sweeps: a scan straddling a 5-minute boundary has threads on both sides,
+    # and a late write for the older slot must not wipe the newer one's entries.
+    if _MTF_SLOT[0] is None or slot > _MTF_SLOT[0]:
+        _MTF_SLOT[0] = slot
+        for k in list(_MTF_CACHE):
+            if k[1:] != slot:
+                _MTF_CACHE.pop(k, None)
+    _MTF_CACHE[key] = out
 _SCAN_BARS: dict = {}          # sym -> the adjusted 15m frame mtf_structure last judged it on
 _DAILY_HIST: dict = {}         # date -> {sym: daily OHLC frame}  (one archive read per day)
 _DIVS: dict = {}               # date -> {sym: [(ex_date, dividend per share)]}; or (ts, {}) on failure
@@ -2061,7 +2211,7 @@ def _daily_hist() -> dict:
         return _DAILY_HIST[key]
     try:
         start = (pd.Timestamp(key) - pd.Timedelta(days=430)).strftime("%Y-%m-%d")
-        df = data.load_eod(start=start)[["symbol", "trade_date", "open_price",
+        df = data.load_eod(start=start, symbols=_board_syms())[["symbol", "trade_date", "open_price",
                                          "high_price", "low_price", "close_price"]]
         df = df.rename(columns={"trade_date": "ts", "open_price": "open",
                                 "high_price": "high", "low_price": "low",
@@ -2111,7 +2261,7 @@ def _monthly_hist() -> dict:
         return _MONTHLY_HIST[key]
     try:
         start = (pd.Timestamp(key) - pd.Timedelta(days=2400)).strftime("%Y-%m-%d")   # ~6.5yr
-        df = data.load_eod(start=start)[["symbol", "trade_date", "open_price",
+        df = data.load_eod(start=start, symbols=_board_syms())[["symbol", "trade_date", "open_price",
                                          "high_price", "low_price", "close_price"]].rename(
             columns={"trade_date": "ts", "open_price": "open", "high_price": "high",
                      "low_price": "low", "close_price": "close"})
@@ -2149,7 +2299,7 @@ def deliv_momentum(date=None) -> pd.DataFrame:
         return hit
     as_of = pd.Timestamp(key)
     start = (as_of - pd.Timedelta(days=170)).strftime("%Y-%m-%d")   # ~100 trading days + buffer
-    df = data.load_eod(start=start, end=as_of.strftime("%Y-%m-%d"))
+    df = data.load_eod(start=start, end=as_of.strftime("%Y-%m-%d"), symbols=_board_syms())
     df = df[(df["turnover_lacs"] > 0) & df["deliv_per"].notna()]
     recent_cut = as_of - pd.Timedelta(days=7)                        # DCM uses 7 CALENDAR days
 
@@ -2259,7 +2409,7 @@ def deliv_weeks(date=None, n_weeks: int = 5, base_days: int | None = None,
         return hit
     as_of = pd.Timestamp(key[0])
     start = (as_of - pd.Timedelta(days=330)).strftime("%Y-%m-%d")   # 5wk + 100td baseline + slack
-    df = data.load_eod(start=start, end=as_of.strftime("%Y-%m-%d"))
+    df = data.load_eod(start=start, end=as_of.strftime("%Y-%m-%d"), symbols=_board_syms())
     df = df[(df["turnover_lacs"] > 0) & df["deliv_per"].notna()]
     if df.empty:
         res = pd.DataFrame(columns=["norm", "partial", "cell"])
@@ -2557,7 +2707,7 @@ def mtf_structure(sym: str) -> dict:
             out["atr1M"] = indicators.atr(_mo, min(14, len(_mo))) if (_mo is not None and len(_mo) >= 5) else float("nan")
     except Exception:
         pass
-    _MTF_CACHE[key] = out
+    _mtf_cache_put(key, out)
     return out
 
 
@@ -2623,7 +2773,8 @@ def _zero_range_feed(q: dict) -> tuple[int, bool]:
     return n, bool(q) and n >= _ZERO_RANGE_FEED_SHARE * len(q)
 
 
-def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
+def universe_mtf_scan(date=None, allow_offhours: bool = False, tier: str = "fno",
+                      max_price: float | None = None) -> dict:
     """STRUCTURE-FIRST scan: the WHOLE liquid universe with its 6-timeframe structure —
     NO day-move / close-strength pre-screen. This is the source list the HTF/LTF structure
     filter then narrows (e.g. keep only BREAKOUT_UP on 4h + CONSOLIDATION on 1h).
@@ -2645,12 +2796,28 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
     # THE MODE IS PART OF THE KEY. An off-hours (test-mode) board keeps rows whose session range
     # is degenerate -- every price at yesterday's close, every day% zero -- and must never be
     # served to a live request that happens to land in the same 5-minute bucket.
-    key = f"{_bucket5()}|{'off' if allow_offhours else 'live'}"
+    # The universe TIER is part of the key too: an F&O board must never be served for Nifty 500.
+    from . import universe as _universe
+    tier = tier if tier in _universe.TIERS else "fno"
+    # The share-price cap too: a capped board must never be served for an uncapped request.
+    max_price = float(max_price) if max_price else None
+    key = f"{_bucket5()}|{'off' if allow_offhours else 'live'}|{tier}|px{max_price or 0:g}"
     hit = _UNISCAN_CACHE.get(key)
     if hit is not None and date is None:
         return {"ok": True, **hit}
 
-    uni = liquid_universe(date).set_index("symbol")
+    _tier_syms, _tier_note = _universe.symbols(tier)
+    if tier != "fno":
+        widen_board(_tier_syms)                  # archive reads now include the wider names
+    uni = liquid_universe(date, tier=tier, min_lacs=config.BOARD_LIQ_MIN_LACS, board=True,
+                          today_lacs=_today_turnover_lacs() if date is None else None
+                          ).set_index("symbol")
+    _liq_basis = uni.pop("liq_basis") if "liq_basis" in uni.columns else pd.Series(dtype=object)
+    _n_liq = int(len(uni))
+    if max_price:
+        # on the LAST CLOSE (the archive row), before any fetch: the cut names cost nothing, and
+        # the set is fixed for the day. A missing close fails the test and is left out.
+        uni = uni[pd.to_numeric(uni["ref_close"], errors="coerce") < max_price]
     dm = deliv_momentum(date)                    # DCM-ported delivery conviction (one read/day)
     # NOTE the delivery TREND column is deliberately NOT built here. Its buckets and baseline
     # both follow the trade horizon, which is chosen after this cached scan runs, so the column
@@ -2793,7 +2960,18 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False) -> dict:
            "n_quote_gap": int(_quote_gap),
            # names dropped as halted (zero day range) — a few are real halts; the guard above
            # keeps them all when it is the feed (first minute after the open)
-           "n_zero_range": int(_dropped_zero), "feed_flat": _feed_flat}
+           "n_zero_range": int(_dropped_zero), "feed_flat": _feed_flat,
+           # which universe this board is, how many names it asked for, and why it fell short
+           "tier": tier, "tier_note": _tier_note, "n_tier": _n_liq,
+           "max_price": max_price, "n_px_cut": _n_liq - int(len(uni)),
+           # how many passed the liquidity floor only on their 20-session median / only today
+           "n_liq_median": int((_liq_basis.reindex(uni.index) == "median").sum()),
+           "n_liq_today": int((_liq_basis.reindex(uni.index) == "today").sum()),
+           "n_tier_req": int(len(_tier_syms)),
+           # names with no PRIOR intraday history: today's 15m reads, 1h/2h/4h cannot. On a
+           # wider tier these are the names outside NIFTY 500 (no NSE tape) -- a known gap the
+           # 15m-based n_blank_intraday above does not see.
+           "n_no_hist": int(sum(1 for r in rows if r.get("s1h") == "n/a"))}
     if date is None:
         _UNISCAN_CACHE.clear()                  # never hold two buckets of full-universe boards
         _UNISCAN_CACHE[key] = out
@@ -3073,7 +3251,7 @@ def refresh_light_prices(board: pd.DataFrame) -> pd.DataFrame:
     all re-derive from the new price, which is exactly what they are functions of."""
     if board is None or board.empty or "symbol" not in board.columns:
         return board
-    q = _fetch_quotes([fy_symbol(s) for s in board["symbol"]])
+    q = _fetch_quotes([fy_symbol(s) for s in _tick_symbols(board["symbol"])])
     if not q:
         return board                                  # a missed quote must not blank the board
     b = board.copy()
@@ -3677,7 +3855,7 @@ def refresh_prices(board: pd.DataFrame, risk_on: bool = True) -> pd.DataFrame:
     if board is None or board.empty or "_atr_tf" not in board.columns:
         return board
     b = board.copy()
-    q = _fetch_quotes([fy_symbol(s) for s in b["symbol"]])
+    q = _fetch_quotes([fy_symbol(s) for s in _tick_symbols(b["symbol"])])
     idx_ret = _chp(_fetch_quotes([config.NIFTY_FYERS]).get(config.NIFTY_FYERS, {}))
     for i, r in b.iterrows():
         v = q.get(fy_symbol(r["symbol"]))

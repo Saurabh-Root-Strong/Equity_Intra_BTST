@@ -36,6 +36,7 @@ _WORD = {"long": "🟢 LONG", "short": "🔴 SHORT", "flat": "⚪ FLAT"}
 _LOOKBACK_DAYS = 60          # stock rows read: the leaders window is 21 sessions; a stock not
                              # traded for 60 days has no subsector reading here ("—")
 _RETRY_S = 60
+_BEHIND_S = 600              # re-read interval while DCM's newest stance is older than the as-of
 _CACHE: dict = {}            # day -> (result, stored_at, ok)
 _LOCK = threading.Lock()
 _BUILD = "sector-stance-build"
@@ -110,11 +111,14 @@ def _read(day: dt.date) -> tuple:
         sec = {r.sector: _cell(r.stance, r.pressure) for r in sb.itertuples()}
         sub = {r.sector: _cell(r.stance, r.pressure, bool(r.thin)) for r in ub.itertuples()} \
             if len(ub) else {}
+        raw = {r.sector: (str(r.stance), r.pressure) for r in sb.itertuples()}
         # each stock's sector and subsector as DCM files it, on its last session up to the as-of
         last = s.sort_values("trade_date").drop_duplicates("symbol", keep="last")
         out = {}
         for sym, a, b in zip(last["symbol"].astype(str), last["sector"].astype(str), last["sub"].astype(str)):
-            out[sym] = (sec.get(a, "—"), sub.get(a + sst.SEP + b, "—"))
+            st_, pr = raw.get(a, ("", float("nan")))
+            # (sector cell, subsector cell, sector stance, sector name, pressure)
+            out[sym] = (sec.get(a, "—"), sub.get(a + sst.SEP + b, "—"), st_, a, pr)
         return out, {"reason": "", "date_used": sb["trade_date"].iloc[0].date()}
     except Exception as exc:                               # noqa: BLE001
         return {}, {"reason": f"sector stance read failed: {type(exc).__name__}"}
@@ -130,6 +134,14 @@ def views(day: dt.date) -> tuple:
     ok = not res[1].get("reason")
     # a failure is re-tried after _RETRY_S; a build in progress is re-checked after ~10 s
     stored = time.time() - (_RETRY_S - 10 if res[1].get("building") else 0)
+    # A read OLDER than the day asked for is provisional: in the evening the cash archive can
+    # reach today before DCM has built today's stance, and a permanent cache would serve
+    # yesterday's stance under today's date until the process restarts. Re-read every
+    # _BEHIND_S (a re-read costs ~4 s) until DCM catches up.
+    du = res[1].get("date_used")
+    if ok and du is not None and du < day:
+        ok = False
+        stored = time.time() - (_RETRY_S - _BEHIND_S)
     with _LOCK:
         if len(_CACHE) >= 8:
             _CACHE.clear()
@@ -155,6 +167,76 @@ def prefix(df: pd.DataFrame, as_of, col: str = "sector tilt") -> pd.DataFrame:
     out[col] = [f"{v.get(s, ('—', '—'))[0]}{SEP}{v.get(s, ('—', '—'))[1]}{SEP}{t}"
                 for s, t in zip(out["symbol"].astype(str), out[col].astype(str))]
     return out
+
+
+# ── the side gate (user, 21 Dec 2026) ─────────────────────────────────────────────────────
+# "For the LONG tab the stocks come from the sectors whose trend stance is LONG, for the SHORT
+# tab from the sectors whose stance is SHORT." A LONG setup in a SHORT or FLAT sector -- or in a
+# stock DCM's board does not carry -- moves to No side with the reason; names the setup gives no
+# side are untouched. The stance is EOD: during a session it is the previous close's, so it
+# cannot change between scans and the gate never flickers on the 5 s tick.
+GATE_COL = "sector gate"
+_NEED = {"LONG": "long", "SHORT": "short"}
+# ONLY A FIRM STANCE OPENS A TAB (user, 21 Dec 2026). DCM's pressure = the walk-forward chance the
+# sector keeps its stance 10 sessions on. Measured here on DCM's own panel (2020-26, refit each
+# January, sector excess over the same day's other sectors, signed by the stance):
+#   pressure >= 50%  +0.037%/1 session (t +4.2) · +0.168%/10 non-overlapping (t +2.2, 5 of 7 yrs +)
+#   pressure <  50%  -0.019%/1 session (t -1.3) · -0.172%/10 non-overlapping (t -0.9)
+# i.e. ALL of the LONG-vs-SHORT sector spread sits in the firm readings; a stance under 50% says
+# nothing (DCM: it survives 10 sessions 44% of the time, median 5 sessions left) -- it is a FLAT
+# sector in all but name, so it opens neither tab. 25% of LONG/SHORT sector-days are under 50%.
+# A missing pressure (DCM's model not fitted) falls back to the stance alone, and says so.
+GATE_MIN_PRESSURE = 0.50
+
+
+def gate(df: pd.DataFrame, as_of, side) -> tuple:
+    """(allowed mask, reason series, meta) for `df` rows whose side is `side` (a Series aligned
+    with df, or a column name). Rows with any other side are always allowed. When DCM cannot be
+    read the mask is all True and meta["reason"] says why -- the caller must say so loudly."""
+    idx = df.index if df is not None else pd.Index([])
+    allow = pd.Series(True, index=idx)
+    why = pd.Series("", index=idx, dtype=object)
+    if df is None or df.empty or "symbol" not in df.columns:
+        return allow, why, {"reason": "", "on": False}
+    sd = df[side] if isinstance(side, str) else side
+    sd = pd.Series(sd, index=idx).astype(str)
+    try:
+        day = pd.Timestamp(as_of).date()
+    except Exception:                                      # noqa: BLE001
+        return allow, why, {"reason": "no as-of date", "on": False}
+    v, meta = views(day)
+    if not v:
+        return allow, why, {"reason": meta.get("reason") or "DCM sector stance unavailable",
+                            "on": False, "building": bool(meta.get("building"))}
+    n_weak = n_na = 0
+    for i, sym, sv in zip(idx, df["symbol"].astype(str), sd):
+        need = _NEED.get(sv.upper())
+        if need is None:
+            continue
+        rec = v.get(sym)
+        if rec is None or len(rec) < 4 or not rec[2]:
+            allow[i] = False
+            why[i] = f"{sv.upper()} setup · not on DCM's sector board"
+            continue
+        if rec[2] != need:
+            allow[i] = False
+            why[i] = f"{sv.upper()} setup · {rec[3]} is {rec[0]}"
+            continue
+        pr = rec[4] if len(rec) > 4 else None
+        try:
+            pr = float(pr)
+        except (TypeError, ValueError):
+            pr = float("nan")
+        if pr != pr:                                   # model not fitted: the stance alone decides
+            n_na += 1
+        # judged on the % the cell SHOWS: 0.496 reads "LONG 50%" and must not be called under 50%
+        elif round(pr * 100) < round(GATE_MIN_PRESSURE * 100):
+            allow[i] = False
+            n_weak += 1
+            why[i] = (f"{sv.upper()} setup · {rec[3]} is {rec[0]} — near the flip "
+                      f"(under {GATE_MIN_PRESSURE:.0%})")
+    return allow, why, {"reason": "", "on": True, "date_used": meta.get("date_used"),
+                        "blocked": int((~allow).sum()), "weak": n_weak, "press_na": n_na}
 
 
 def clear_cache() -> None:

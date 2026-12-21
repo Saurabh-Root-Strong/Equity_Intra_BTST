@@ -57,8 +57,9 @@ def test_the_streamlit_cache_is_keyed_on_offhours_too():
     Without the flag in its signature a pre-open board -- every price at yesterday's close, every
     day% zero -- would be served as the LIVE board. Far worse than an empty one."""
     src = io.open("eqbtst/dashboard.py", encoding="utf-8").read()
-    assert "def _uni_scan(nonce: int, offhours: bool = False):" in src
-    assert "live.universe_mtf_scan(allow_offhours=offhours)" in src
+    assert ("def _uni_scan(nonce: int, offhours: bool = False, tier: str = \"fno\",\n"
+            "              max_price: float | None = None):") in src
+    assert "live.universe_mtf_scan(allow_offhours=offhours, tier=tier, max_price=max_price)" in src
     assert "offhours=bool(test_mode and not live.market_open())" in src
 
 

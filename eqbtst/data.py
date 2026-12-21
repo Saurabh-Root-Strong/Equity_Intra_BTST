@@ -52,12 +52,22 @@ def fno_universe() -> tuple[str, ...]:
     return tuple(r[0] for r in rows)
 
 
-def load_eod(start: str | None = None, end: str | None = None) -> pd.DataFrame:
+def load_eod(start: str | None = None, end: str | None = None,
+             symbols=None) -> pd.DataFrame:
     """Cash EOD (series EQ) for the F&O universe, optionally date-windowed.
+
+    `symbols` widens (or narrows) the set: the Intraday board's universe selector passes
+    Nifty 500 / every DCM sector stock (eqbtst/universe.py). Default stays the F&O universe,
+    so the backtests, paper lanes and screens read exactly what they always did.
 
     Returns tidy rows sorted by (symbol, trade_date) with valid ranges only.
     """
-    syms = fno_universe()
+    syms = tuple(sorted(set(symbols))) if symbols is not None else fno_universe()
+    if not syms:
+        return pd.DataFrame(columns=["trade_date", "symbol", "prev_close", "open_price",
+                                     "high_price", "low_price", "close_price", "avg_price",
+                                     "ttl_trd_qnty", "deliv_qty", "deliv_per",
+                                     "turnover_lacs", "no_of_trades"])
     ph = ",".join("?" * len(syms))
     params = list(syms)
     where = [f"symbol in ({ph})", "series='EQ'", "close_price>0", "high_price>low_price"]

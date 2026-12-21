@@ -82,6 +82,14 @@ CVWAP_TH    = 0.005   # close >=0.5% above session VWAP (avg_price) -> PATH-pers
 RS_LOOKBACK = 10      # window for cumulative relative strength (trading days)
 RS_MIN      = 0.0     # require 10d cumulative RS vs Nifty > 0 -> PERSISTENT leader
 LIQ_MIN_LACS = 2000.0 # >= Rs 20cr traded that day -> fillable without moving price
+# The Intraday STRUCTURE board (universe_mtf_scan) only: names that traded >= Rs 10 Cr on the
+# last session (user, 21 Dec 2026). The validated BTST lane, screens and backtests keep Rs 20 Cr.
+BOARD_LIQ_MIN_LACS = 1000.0
+# Intraday STRUCTURE board share-price cap (user, 21 Dec 2026): "price by default stocks under
+# 1000". A toggle per universe tier, ON by default for "All sector-board stocks" only. Applied to
+# the LAST CLOSE, before the scan, so the cut names cost no scan time and a stock crossing
+# Rs 1,000 intraday never flickers in or out between scans.
+BOARD_MAX_PRICE = 1000.0
 LOOKBACK    = 20      # rolling window for the medians (trading days)
 
 # --- structure classifier (CONTEXT label; magnitude-gated, ATR-normalised) --------
