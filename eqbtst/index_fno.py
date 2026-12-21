@@ -4505,7 +4505,7 @@ def _rank_expander(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap
         return
     flagged = {(float(k), s, pd.Timestamp(b)) for k, s, b in zip(al["K"], al["side"], al["block"])}
     with st.expander(f"📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour "
-                     f"by hour · ⚡ {len(al)} unusual today", expanded=True):
+                     f"by hour · ⚡ {len(al)} unusual today", expanded=False):
         _top_box(st, code, stt_all, mins, center, bmap, latest, df, flagged=flagged)
         st.caption(
             f"⚡ = unusual: one strike-side's OI change ≥ {ALERT_X:.0f}× the day's big blocks so "

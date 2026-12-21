@@ -776,33 +776,43 @@ def settle(sides: list, k: int = SETTLE) -> list:
 
 
 def track(times: list, sides: list, now=None, k: int = SETTLE, step=None) -> dict | None:
-    """Runs of the CONFIRMED stance (see settle()), one entry per check.
+    """Runs of the CONFIRMED stance (see settle()), one entry per check, in SCREEN TIME: every
+    time is when the page could first show it, so a later look never rewrites an earlier one.
 
-    times = check labels (a 5-min bar's END); a run is shown from the START of its first bar
-    (label - step), so one bar reads 11:40-11:45, never 11:45-11:45. A confirmed turn is dated
-    from the first of its k checks (they already read the new side), not from the check that
-    confirmed it. None = no reading = unknown: it breaks the run and is drawn as a gap.
+    times = check labels (a 5-min bar's END = when that read is complete). User, 21 Dec 2026:
+    at 10:30 the options row said 'LONG since 10:25'; at 10:40 the same row said 'SHORT since
+    10:25, before: LONG at 10:25' — the turn confirmed at 10:35 was BACKDATED to its first
+    check and the first read was dated on another clock. Now:
+      * a turn is dated when it was CONFIRMED (the k-th check in a row), the moment it would
+        have appeared on screen; the check it was first read on is kept as `read_from`;
+      * only COMPLETE checks (bar end <= the last reading + 1 min) can confirm; the bar still
+        running (1-2 readings can flip it) shows only as `pending`;
+      * a run lasts until the next run starts; a session run (step 0) keeps its own last day.
+    None = no reading = unknown: it breaks the run and is drawn as a gap.
     Returns {since, mins, side, prev: (side, from, to), gap_before, flips, segs: [[from, to,
-    side]], start, pending: (side, began, confirms_at) | None}."""
+    side]], start, pending: (side, began, confirms_at) | None, read_from}."""
     if not times:
         return None
     step = pd.Timedelta(minutes=BAR) if step is None else step
-    conf = settle(sides, k)
+    end = pd.Timestamp(now) if now is not None else times[-1]
+    if now is None or step <= pd.Timedelta(0):
+        nc = len(times)
+    else:
+        nc = sum(1 for t in times if t <= end + pd.Timedelta(minutes=1))
+        nc = max(nc, 1)                               # nothing complete yet: the first read counts
+    at = [times[i] if i < nc else end for i in range(len(times))]    # when each read was known
+    conf = settle(sides[:nc], k)
     runs = []                                         # [first index, last index, side]
     for i, sd in enumerate(conf):
         if runs and runs[-1][2] == sd:
             runs[-1][1] = i
         else:
             runs.append([i, i, sd])
-    for x, y in zip(runs, runs[1:]):                  # date a confirmed turn from its first check
-        if x[2] is not None and y[2] is not None and k > 1:
-            j = max(y[0] - (k - 1), x[0] + 1)
-            x[1], y[0] = j - 1, j
-    segs = [[times[i0] - step if i0 else times[0], times[i1], sd] for i0, i1, sd in runs]   # no read before the first
-    if step > pd.Timedelta(0):                        # intraday pieces touch (sessions are separate days)
+    segs = [[at[i0], at[i1], sd] for i0, i1, sd in runs]
+    if step > pd.Timedelta(0):                        # intraday pieces touch; the last runs to now
         for x, y in zip(segs, segs[1:]):
-            x[1] = max(x[0], y[0])
-    end = pd.Timestamp(now) if now is not None else times[-1]
+            x[1] = y[0]
+        segs[-1][1] = max(segs[-1][0], end)
     if segs[-1][2] is None:
         return {"segs": segs, "since": None, "flips": 0, "start": segs[0][0], "pending": None}
     known = [x for x in segs if x[2] is not None]
@@ -810,15 +820,24 @@ def track(times: list, sides: list, now=None, k: int = SETTLE, step=None) -> dic
     cur = segs[-1]
     prev = next((x for x in reversed(segs[:-1]) if x[2] is not None), None)
     gap = prev is not None and any(x[2] is None for x in segs[segs.index(prev) + 1:-1])
+    read_from = None
+    if prev is not None and k > 1:                    # the turn's first read (k-1 checks earlier)
+        i0 = runs[-1][0]
+        j = i0
+        while j > 0 and j > i0 - (k - 1) and sides[j - 1] == cur[2]:
+            j -= 1
+        read_from = at[j] if j < i0 else None
     pending = None
     if sides[-1] is not None and sides[-1] != cur[2]:
         j = len(sides) - 1
         while j > 0 and sides[j - 1] == sides[-1]:
             j -= 1
-        pending = (sides[-1], times[j] - step, times[j] + step * (k - 1))
+        c = j + k - 1
+        pending = (sides[-1], at[j], times[c] if c < len(times) else times[j] + step * (k - 1))
     return {"since": cur[0], "mins": max(0, int((end - cur[0]).total_seconds() // 60)), "side": cur[2],
             "prev": (prev[2], prev[0], prev[1]) if prev else None, "gap_before": gap,
-            "flips": flips, "segs": segs, "start": segs[0][0], "pending": pending}
+            "flips": flips, "segs": segs, "start": segs[0][0], "pending": pending,
+            "read_from": read_from}
 
 
 def _tracks(L: dict, bars, lf, code: str, D, kind1: str) -> dict:
@@ -1143,8 +1162,10 @@ def _track_html(tr: dict | None, stance: str | None) -> str:
             lines.append("no reading in the last bar (log gap)")
         elif stance:
             m = tr["mins"]
-            lines.append(f"since {tr['since']:%H:%M} · {m // 60}h {m % 60:02d}m" if m >= 60 else
-                         f"since {tr['since']:%H:%M} · {m} min")
+            lines.append((f"since {tr['since']:%H:%M} · {m // 60}h {m % 60:02d}m" if m >= 60 else
+                          f"since {tr['since']:%H:%M} · {m} min")
+                         + (f" (first read {tr['read_from']:%H:%M}, confirmed {tr['since']:%H:%M})"
+                            if tr.get("read_from") is not None else ""))
             if tr.get("prev"):
                 ps, pa, pz = tr["prev"]
                 lines.append(f"before: {SIDE_NAME[ps]} {_span(pa, pz)}"

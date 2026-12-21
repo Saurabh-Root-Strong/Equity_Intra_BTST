@@ -183,27 +183,51 @@ def test_a_one_check_blip_never_turns_the_stance():
     assert fo.settle([None, 1, None, 1]) == [None, 1, None, 1]          # a gap is unknown, not a turn
 
 
-def test_track_dates_a_turn_from_its_first_check_and_shows_bar_spans():
+def test_track_dates_a_turn_when_it_was_confirmed_and_keeps_its_first_read():
     T = [pd.Timestamp(f"{DAY} 10:{m:02d}") for m in range(15, 60, 5)]       # 10:15 .. 10:55
     tr = fo.track(T, [-1, -1, -1, 0, 1, 1, 1, 1, 1], now=pd.Timestamp(f"{DAY} 10:57"))
-    # the FLAT blip at 10:30 never counted; LONG read from the 10:35 check, confirmed 10:40
-    assert tr["side"] == 1 and tr["since"] == pd.Timestamp(f"{DAY} 10:30") and tr["mins"] == 27
-    assert tr["prev"] == (-1, T[0], pd.Timestamp(f"{DAY} 10:30")) and tr["flips"] == 1
+    # the FLAT blip at 10:30 never counted; LONG first read at 10:35, confirmed (on screen) 10:40
+    assert tr["side"] == 1 and tr["since"] == pd.Timestamp(f"{DAY} 10:40") and tr["mins"] == 17
+    assert tr["read_from"] == pd.Timestamp(f"{DAY} 10:35")
+    assert tr["prev"] == (-1, T[0], pd.Timestamp(f"{DAY} 10:40")) and tr["flips"] == 1
     assert tr["pending"] is None
+    assert "since 10:40 · 17 min (first read 10:35, confirmed 10:40)" in fo._track_html(tr, "LONG")
+
+
+def test_a_later_look_never_rewrites_what_the_screen_showed():
+    """User, 21 Dec 2026 (options, next 1–2 hours): at 10:30 'LONG since 10:25'; at 10:40 the
+    same row said 'SHORT since 10:25, before: LONG at 10:25'. Real reads: 10:25 LONG, 10:30
+    SHORT, 10:35 SHORT, 10:40 SHORT, the running 10:35 / 10:45 bars flipping on 1-2 readings."""
+    T = [pd.Timestamp(f"{DAY} 10:{m:02d}") for m in range(25, 50, 5)]       # 10:25 .. 10:45
+    raw = [1, -1, -1, -1, 1]
+    seen = {}
+    for now, n in (("10:30:56", 3), ("10:35:42", 4), ("10:40:32", 5)):
+        sides = raw[:n]
+        if now == "10:30:56":
+            sides = [1, -1, 1]                                         # the running bar read LONG
+        seen[now] = fo.track(T[:n], sides, now=pd.Timestamp(f"{DAY} {now}"))
+    a, b, c = seen["10:30:56"], seen["10:35:42"], seen["10:40:32"]
+    assert a["side"] == 1 and a["since"] == T[0]                       # LONG since 10:25
+    assert b["side"] == -1 and b["since"] == T[2] and b["read_from"] == T[1]
+    assert c["side"] == -1 and c["since"] == T[2]                      # still dated 10:35
+    assert c["prev"] == (1, T[0], T[2])                                # LONG 10:25-10:35: as shown
+    assert c["pending"] == (1, pd.Timestamp(f"{DAY} 10:40:32"), pd.Timestamp(f"{DAY} 10:50"))
+    # the running bar never confirms: at 10:30:56 the 10:35 bar (2 readings) is pending only
+    assert fo.track(T[:3], [1, -1, -1], now=pd.Timestamp(f"{DAY} 10:30:56"))["side"] == 1
 
 
 def test_an_unconfirmed_turn_is_named_with_when_it_would_count():
     T = [pd.Timestamp(f"{DAY} 11:{m:02d}") for m in range(30, 55, 5)]       # 11:30 .. 11:50
     tr = fo.track(T, [1, 1, 1, 1, -1])
-    assert tr["side"] == 1 and tr["pending"] == (-1, pd.Timestamp(f"{DAY} 11:45"), pd.Timestamp(f"{DAY} 11:55"))
+    assert tr["side"] == 1 and tr["pending"] == (-1, pd.Timestamp(f"{DAY} 11:50"), pd.Timestamp(f"{DAY} 11:55"))
     html = fo._track_html(tr, "LONG")
-    assert "reading SHORT since 11:45 — not confirmed yet (counts at 11:55 if it holds)" in html
+    assert "reading SHORT since 11:50 — not confirmed yet (counts at 11:55 if it holds)" in html
 
 
 def test_a_log_gap_breaks_the_run_and_is_named():
     T = [pd.Timestamp(f"{DAY} 11:{m:02d}") for m in range(0, 30, 5)]
     tr = fo.track(T, [1, 1, None, None, 1, 1])
-    assert tr["since"] == pd.Timestamp(f"{DAY} 11:15") and tr["prev"][0] == 1 and tr["gap_before"]
+    assert tr["since"] == pd.Timestamp(f"{DAY} 11:20") and tr["prev"][0] == 1 and tr["gap_before"]
     assert tr["flips"] == 0                                           # same side, not a flip
     assert fo.track(T, [1, None])["since"] is None                     # last check unread
 
@@ -250,7 +274,9 @@ def test_strip_pieces_touch_and_none_is_zero_length():
     tr = fo.track(T, [-1, 0, 0, 0, -1, -1, -1])
     for x, y in zip(tr["segs"], tr["segs"][1:]):
         assert x[1] == y[0] and x[1] >= x[0]
-    assert "SHORT at 09:25" in fo._track_html(tr, "SHORT")        # a one-check first read is a moment
+    # SHORT, a FLAT confirmed at 09:35, SHORT again confirmed at 09:50 (no backdating)
+    assert [x[2] for x in tr["segs"]] == [-1, 0, -1] and tr["since"] == pd.Timestamp(f"{DAY} 09:50")
+    assert "before: FLAT 09:35–09:50" in fo._track_html(tr, "SHORT")
 
 
 def test_dcm_sessions_keep_their_own_last_day():
