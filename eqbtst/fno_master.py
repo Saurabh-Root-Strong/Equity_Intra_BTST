@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime as dt
 
 from . import fut_outlook as fo
+from . import oi_levels as lvl
 from . import opt_outlook as oo
 
 ROWS = (  # trade horizon, futures row, options row
@@ -37,6 +38,9 @@ INFO = {
     "To expiry": "Options only: the ATM straddle's range to expiry — a size, not a side.",
 }
 COL_W = (12, 20, 24, 20, 24)
+# 5 columns that wrap: a zoomed browser (125–150%) made the shared 980 px floor wider than the box,
+# so the table scrolled sideways and its right edge looked cut off (user, 22 Dec 2026)
+MIN_PX = 720
 HELP = ("The **Stance** and **Now** columns of the futures table and of the options table, side by side — "
         "the same cells, so read their history and verdict in those tables. **Measured 21 Dec 2026:** the "
         "two AGREEING added no edge (next 1–2 h both LONG 39 in 100, both SHORT 37; tonight both LONG 46, "
@@ -54,6 +58,27 @@ def master(frows: list, orows: list) -> list:
             for name, fk, ok in ROWS]
 
 
+LEVEL_ROWS = {"Next 1–2 hours": "2h", "Rest of today": "close"}     # rows whose Now cells carry Res / Sup
+
+
+def _level(lv: dict | None, h: str | None, fz: dict | None = None) -> tuple:
+    """(futures, options) Res / Sup lines for the Now cells of a row ('' for rows without levels).
+    A failure never takes the table down."""
+    if not h:
+        return "", ""
+    if lv and "err" in lv:
+        return "", f"<div style='opacity:.6;font-size:0.76rem'>levels not read: {lv['err']}</div>"
+    try:
+        ol = lvl.opt_rs(lv, h)
+    except Exception as exc:                                 # noqa: BLE001
+        ol = f"<div style='opacity:.6;font-size:0.76rem'>levels not read: {type(exc).__name__}</div>"
+    try:
+        fl = lvl.fut_rs(fz, h, lv)
+    except Exception as exc:                                 # noqa: BLE001
+        fl = f"<div style='opacity:.6;font-size:0.76rem'>levels not read: {type(exc).__name__}</div>"
+    return fl, ol
+
+
 def _stance(r: dict | None, none_word: str) -> str:
     return fo.stance_html(r) if r else f"<span style='opacity:.55'>— {none_word}</span>"
 
@@ -67,7 +92,16 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     at the same minute, so both sides show the same moment."""
     fh, oh = fo.history(), oo.history()
     frows = fo.rows_for(code, fut_rows or [], day, fh) if fut_rows else []
-    orows, _L = oo.rows_for(code, day, oh, upto)
+    orows, L = oo.rows_for(code, day, oh, upto)
+    try:
+        lv = lvl.for_page(code, day, L, upto)
+    except Exception as exc:                                 # noqa: BLE001 - the table still draws
+        lv = {"err": f"{type(exc).__name__}: {exc}"[:120]}
+    try:
+        from . import index_fno as f
+        fz = lvl.fut_zones(f.fut_clean(fut_rows or [], day), day)
+    except Exception:                                        # noqa: BLE001
+        fz = None
     rows = master(frows, orows)
     st.markdown("**F&O trade horizon** — the futures and options tables' Stance and Now, side by side",
                 help=HELP)
@@ -84,15 +118,16 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     for r in rows:
         nf = "options only" if r["h"] == "To expiry" else "no futures read"
         no = "no options read"
+        fl, ol = _level(lv, LEVEL_ROWS.get(r["h"]), fz)
         cells.append(
             f"<tr><td style='{td};cursor:help' title='{fo._tip(INFO.get(r['h'], ''))}'><b>{r['h']}</b> "
             "<span style='opacity:.6'>ⓘ</span></td>"
-            f"<td style='{td}'>{_stance(r['fut'], nf)}</td><td style='{td}'>{_now(r['fut'])}</td>"
+            f"<td style='{td}'>{_stance(r['fut'], nf)}</td><td style='{td}'>{_now(r['fut'])}{fl}</td>"
             f"<td style='{td};border-left:2px solid #0288d1'>{_stance(r['opt'], no)}</td>"
-            f"<td style='{td}'>{_now(r['opt'])}</td></tr>")
+            f"<td style='{td}'>{_now(r['opt'])}{ol}</td></tr>")
     st.markdown(
         "<div style='width:100%;overflow-x:auto'>"
-        f"<table style='width:100%;min-width:{fo.TABLE_MIN_PX}px;table-layout:fixed;font-size:0.84rem;"
+        f"<table style='width:100%;min-width:{MIN_PX}px;table-layout:fixed;font-size:0.84rem;"
         "line-height:1.35;border-collapse:collapse'>"
         "<colgroup>" + "".join(f"<col style='width:{w}%'>" for w in COL_W) + "</colgroup>"
         + head + "".join(cells) + "</table></div>", unsafe_allow_html=True)
