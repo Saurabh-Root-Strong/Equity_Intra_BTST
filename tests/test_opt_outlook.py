@@ -150,7 +150,8 @@ def test_btst_before_15_is_only_if_it_closed_now():
 
 def test_no_readings_and_no_history_say_so():
     rows = oo.outlook("NIFTY", DAY, {"hist": None}, {"note": "no live expiry logged"})
-    assert len(rows) == 4 and all(r["now"] == "no live expiry logged" for r in rows)
+    assert len(rows) == 5 and all(r["now"] == "no live expiry logged" for i, r in enumerate(rows) if i != 3)
+    assert rows[3]["h"] == "Next 1–2 days (DCM)"                  # DCM's EOD word needs no live chain
     live = {"prim": "2026-12-22", "other": None, "note": "", "dte": 4,
             "b": _feats(_rows(150), DAY), "bo": pd.DataFrame()}
     rows = oo.outlook("NIFTY", DAY, {"hist": None}, live)
@@ -285,5 +286,5 @@ def test_straddle_record_counts_expiries_with_a_range():
     h = _hist(80)
     live = {"prim": "2026-12-22", "other": None, "note": "", "dte": 4,
             "b": _feats(_rows(300)), "bo": pd.DataFrame()}
-    ex = oo.outlook("NIFTY", DAY, {"hist": h}, live)[3]
+    ex = oo.outlook("NIFTY", DAY, {"hist": h}, live)[4]
     assert "expiries" in ex["hist"] and "[" in ex["hist"]

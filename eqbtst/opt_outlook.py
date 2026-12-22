@@ -53,6 +53,7 @@ import numpy as np
 import pandas as pd
 
 from . import fut_outlook as fo
+from . import opt_lean as ol
 
 DATA_DIR = fo.DATA_DIR
 CODES = fo.CODES
@@ -458,6 +459,7 @@ def outlook(code: str, day: dt.date, hist: dict, live: dict | None = None, now_t
         for name in ROWS:
             out.append({"h": name, "now": msg, "hist": "—", "size": "—", "kind": "few", "side": 0,
                         "verdict": fo._side_word("few", 0, "", ""), "stance": None, "track": None})
+        out[3] = _finish_lean(ol.row(code, day))          # DCM's EOD word needs no live chain
         return out
     last = b.iloc[-1]
     now = last["bar"] if now_t is None else pd.Timestamp(now_t)
@@ -559,8 +561,12 @@ def outlook(code: str, day: dt.date, hist: dict, live: dict | None = None, now_t
         row.update(now=f"not read: {type(exc).__name__}", hist="—", size="—", kind="few", side=0)
     out.append(row)
 
-    # 4 ─ to expiry: the straddle's range (size only)
-    row = {"h": ROWS[3]}
+    # 4 ─ next 1–2 days: DCM's own options word (EOD, last 5 sessions) — a description
+    lean = ol.row(code, day)
+    out.append(lean)
+
+    # 5 ─ to expiry: the straddle's range (size only)
+    row = {"h": ROWS[4]}
     try:
         st_ = last["strad"]
         e = dt.date.fromisoformat(L["prim"])
@@ -601,7 +607,8 @@ def outlook(code: str, day: dt.date, hist: dict, live: dict | None = None, now_t
     tr2 = fo.track(list(b["bar"]), [side_of(v, PCR_BAND) if k else None for v, k in zip(b["pcrd"], seen)], t_read)
     tracks = {ROWS[0]: tr1, ROWS[1]: tr2, ROWS[2]: dict(tr2) if tr2 else None}
     raws = {ROWS[0]: side_of(last["flow60"], NET_BAND) if hm >= FULL_HOUR and not closed else None,
-            ROWS[1]: side_of(last["pcrd"], PCR_BAND), ROWS[2]: side_of(last["pcrd"], PCR_BAND), ROWS[3]: None}
+            ROWS[1]: side_of(last["pcrd"], PCR_BAND), ROWS[2]: side_of(last["pcrd"], PCR_BAND),
+            ROWS[3]: lean.pop("raw", None), ROWS[4]: None}
     for r in out:
         tr = tracks.get(r["h"])
         raw = raws.get(r["h"])
@@ -622,10 +629,19 @@ def outlook(code: str, day: dt.date, hist: dict, live: dict | None = None, now_t
     return out
 
 
+def _finish_lean(r: dict) -> dict:
+    """The DCM row on its own (no live chain): stance = DCM's word, never backed (no edge)."""
+    raw = r.pop("raw", None)
+    r.update(track=None, backed="", stance=None if raw is None else fo.SIDE_NAME[raw],
+             verdict=("📏 Size only — a range, not a side" if r["kind"] == "size" else
+                      fo._side_word(r["kind"], r["side"], *UPDN[ROWS[3]])))
+    return r
+
+
 DTE_BUCKETS = ((0, 1, "1 day left"), (2, 7, "2–7 days left"), (8, 99, "8+ days left"))
-ROWS = ("Next 1–2 hours", "Rest of today", "Tonight → tomorrow's open (BTST)", "To expiry (range)")
+ROWS = ("Next 1–2 hours", "Rest of today", "Tonight → tomorrow's open (BTST)", ol.ROW, "To expiry (range)")
 UPDN = {ROWS[0]: ("up", "down"), ROWS[1]: ("higher close", "lower close"), ROWS[2]: ("gap up", "gap down"),
-        ROWS[3]: ("", "")}
+        ROWS[3]: ("up over 2 days", "down over 2 days"), ROWS[4]: ("", "")}
 
 
 def _size_hour(ih, code: str, last) -> str:
@@ -689,7 +705,18 @@ ROW_INFO = {
                     "price (a missing log day is never taken as overnight); ~360 index-sessions, 4 pooled."),
         ("Measured", "48–60 in 100 in every bucket, every range spanning zero — no edge."),
     ]),
-    ROWS[3]: ("reads the ATM straddle of the chosen expiry", [
+    ROWS[3]: ("DCM's options word · last 5 sessions (EOD)", [
+        ("Reads", "DCM Index Performance's 'Options say' for this index, the last DCM session before this one: "
+                  "contracts whose new positions over 5 sessions help the index up vs push it down; net ≥ +15% "
+                  "BULLISH, ≤ −15% BEARISH, between BALANCED, too little traded QUIET. Nifty = its nearest "
+                  "weekly; Bank / Fin / Midcap = the whole book (no weekly listed)."),
+        ("Measured", "no 1–2 day edge: Bank / Fin / Midcap / Next 50 next 2 days rose 53–56 in 100 for every "
+                     "word vs 54 any day (2,187 days, best |t| 0.7); Nifty weekly bullish 58, bearish 51 vs 54 "
+                     "(1,175 days), |t| ≤ 1.4 and gone in 2025–26. The word sits with the last 5 days' price "
+                     "8 in 10 times — it re-states the recent move."),
+        ("Size", "the near ATM IV's 2-session move: held the 2-day close 71 in 100 — use it as the range."),
+    ]),
+    ROWS[4]: ("reads the ATM straddle of the chosen expiry", [
         ("Reads", "ATM call + put price = the market's price of the move to expiry; ±straddle around the "
                   "index = the range."),
         ("History", "share of EXPIRIES whose closing level fell inside ±straddle (the 15:20 read, 1+ days "
@@ -731,7 +758,7 @@ def rows_for(code: str, day: dt.date, h: dict | None = None, upto: str | None = 
     if upto:
         rows_by_exp = {e: r for e, r in ((e, f.rewind(r, upto)) for e, r in rows_by_exp.items()) if r}
     sig = tuple(sorted((e, len(r), (r[-1].get("t") if r else None)) for e, r in rows_by_exp.items()))
-    key = (code, day, sig, id(h["hist"]))
+    key = (code, day, sig, id(h["hist"]), ol.stamp(code, day))
     hit = _OUT.get(key)
     if hit is not None and hit[1] is h["hist"]:
         return hit[0], hit[2]

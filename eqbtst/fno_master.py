@@ -22,7 +22,7 @@ ROWS = (  # trade horizon, futures row, options row
     ("Next 1–2 hours", "Next 1–2 hours", "Next 1–2 hours"),
     ("Rest of today", "Rest of today", "Rest of today"),
     ("Tonight → tomorrow's open (BTST)", "Tonight → tomorrow's open (BTST)", "Tonight → tomorrow's open (BTST)"),
-    ("Next 1–2 days", "Next 1–2 days (DCM)", None),
+    ("Next 1–2 days", "Next 1–2 days (DCM)", "Next 1–2 days (DCM)"),
     ("To expiry", None, "To expiry (range)"),
 )
 INFO = {
@@ -32,7 +32,8 @@ INFO = {
                      "since yesterday's close.",
     "Tonight → tomorrow's open (BTST)": "Futures: close-strength (where it closes in the day's range). "
                                         "Options: puts − calls added, held into the close.",
-    "Next 1–2 days": "Futures only: DCM's 5-session futures word. Options have no 1–2 day read.",
+    "Next 1–2 days": "Both from DCM (last 5 sessions, EOD). Futures: DCM's futures word. Options: DCM's "
+                     "'Options say' (Nifty weekly / the whole book). Neither calls the next 2 days (measured).",
     "To expiry": "Options only: the ATM straddle's range to expiry — a size, not a side.",
 }
 COL_W = (12, 20, 24, 20, 24)
@@ -82,7 +83,7 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     cells = []
     for r in rows:
         nf = "options only" if r["h"] == "To expiry" else "no futures read"
-        no = "futures only (DCM)" if r["h"] == "Next 1–2 days" else "no options read"
+        no = "no options read"
         cells.append(
             f"<tr><td style='{td};cursor:help' title='{fo._tip(INFO.get(r['h'], ''))}'><b>{r['h']}</b> "
             "<span style='opacity:.6'>ⓘ</span></td>"

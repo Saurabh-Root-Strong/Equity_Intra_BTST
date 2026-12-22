@@ -440,3 +440,24 @@ def test_table_html_has_no_raw_newline_that_would_end_the_markdown_html_block(mo
     fo.render(st, "NIFTY", _rows(380, drift=1.0), DAY)
     html = next(x for x in st.out if "<table" in x)
     assert "\n" not in html and "&#10;" in html
+
+
+def test_from_the_open_counts_from_nse_official_open(monkeypatch):
+    """22 Dec 2026, Bank Nifty: '-0.80% from the open' while the index was -0.98% from NSE's
+    official open — it counted from the first 5-min block's close."""
+    from eqbtst import index_fno as f
+    rows = _rows(375, drift=0.5)                                     # spot 25,980 → 26,167, to 15:29
+    last = rows[-1]["s"]
+    monkeypatch.setattr(f, "logged_expiries", lambda c, d: [EXP[0]])
+    monkeypatch.setattr(f, "_dcm_open", lambda c, d: None)
+    chain = [{"t": f"{DAY}T09:16:00", "u": 25990.0, "o": 26100.0, "os": "nse"},
+             {"t": f"{DAY}T15:29:00", "u": last, "o": 26100.0, "os": "nse"}]
+    monkeypatch.setattr(f, "chain_log", lambda c, d, e: chain)
+    h = {"eod": None, "lean": None, "intra": None}
+    fo._OUT.clear()
+    r = fo.outlook("NIFTY", rows, DAY, h)[1]
+    assert f"closed {(last / 26100.0 - 1) * 100:+.2f}% from the open" in r["now"]
+    # no official open stored, capture from 09:15 → the first reading stands in (day_open's rule)
+    monkeypatch.setattr(f, "chain_log", lambda c, d, e: [dict(x, o=None) for x in chain])
+    r = fo.outlook("NIFTY", rows, DAY, h)[1]
+    assert f"closed {(last / 25990.0 - 1) * 100:+.2f}% from the open" in r["now"]

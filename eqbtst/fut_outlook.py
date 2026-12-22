@@ -497,6 +497,27 @@ def _regime(h: pd.DataFrame, code: str, tries: list, ycol: str, D, kind: str, si
     return kind, txt
 
 
+def _open_level(code: str, day: dt.date, fut_rows: list) -> float | None:
+    """NSE's official open for the text's 'from the open' (index_fno.day_open: the log's stored
+    open, else the EOD file, else a reading by 09:20, else unknown). 22 Dec 2026, Bank Nifty:
+    the row said -0.80% 'from the open' while the index was -0.98% from NSE's open (62,877.5);
+    it counted from the first 5-min block's close, and on 21 Dec the log began 09:20:42, 65 bp
+    under the open. The chain log is cut at the futures' last reading (the ⏱ timer holds)."""
+    from . import index_fno as f
+    try:
+        cut = str(fut_rows[-1]["t"])[11:16]
+        ex = f.logged_expiries(code, day)
+        rows = f.rewind(f.chain_log(code, day, min(ex)), cut) if ex else []
+        v, _src = f.day_open(code, day, rows)
+        return float(v) if v else None
+    except Exception:                                        # noqa: BLE001 - text only; fall back
+        return None
+
+
+def _from_open(L: dict, lastb, op: float | None) -> float:
+    return L["u"] / op - 1 if op and L.get("u") else lastb["so"]
+
+
 def outlook(code: str, fut_rows: list, day: dt.date, hist: dict) -> list:
     """[{h, now, hist, size, verdict, kind, side}] — never raises (a broken row says why)."""
     out = []
@@ -512,6 +533,7 @@ def outlook(code: str, fut_rows: list, day: dt.date, hist: dict) -> list:
     bars = L.get("bars")
     lastb = bars.iloc[-1] if bars is not None and len(bars) else None
     closed = now is not None and now.time() >= dt.time(15, 29)
+    op = _open_level(code, day, fut_rows) if L else None
 
     # 1 ─ next 1–2 hours
     row = {"h": "Next 1–2 hours"}
@@ -574,7 +596,7 @@ def outlook(code: str, fut_rows: list, day: dt.date, hist: dict) -> list:
         if L == {}:
             row.update(now="no readings yet", hist="—", size="—", kind="few", side=0)
         elif closed:
-            so = lastb["so"]
+            so = _from_open(L, lastb, op)
             row.update(now=f"closed {_pct(so)} from the open · day's futures {_state_txt(L['day_st'], L['dp'], L['do'])}",
                        hist="—", size="—", kind="wait", side=0)
         elif hm < CHECK_FIRST or ih is None:
@@ -609,7 +631,7 @@ def outlook(code: str, fut_rows: list, day: dt.date, hist: dict) -> list:
             kind, side = verdict(o)
             if kind == "edge":
                 kind = "lean"
-            now_txt = (f"{hm}: {_pct(lastb['so'])} from the open, {pb or '—'} of the day's range · "
+            now_txt = (f"{hm}: {_pct(_from_open(L, lastb, op))} from the open, {pb or '—'} of the day's range · "
                        f"day's futures {_state_txt(L['day_st'], L['dp'], L['do'])}")
             hist_txt = (_hist_txt(o, f"from {pb} at {slot}, the close was higher", odds(at["tc"], at["d"]))
                         + " · 4 indices pooled") if o else "too few cases at this time"

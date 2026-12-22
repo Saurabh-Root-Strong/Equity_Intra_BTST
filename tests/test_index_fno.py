@@ -3373,15 +3373,20 @@ def test_flagged_day_offers_the_ranking(monkeypatch):
     # the page's order: 📊, then the ⚡ call draws nothing more
     s, out = _box()
     bm = {k: "Best" for k in ks}
-    f._rank_expander(s, "NIFTY", stt, 15, 25_600.0, bm, lat, None, df)
+    # the 🏆 cycle record goes INSIDE the box, first (user, 22 Dec 2026)
+    assert f._rank_expander(s, "NIFTY", stt, 15, 25_600.0, bm, lat, None, df,
+                            top=lambda: out.append("🏆 cycle record")) is True
+    i = next(j for j, x in enumerate(out) if "📊 Rank every block today" in x)
+    assert out[i + 1] == "🏆 cycle record" and out.count("🏆 cycle record") == 1
     n = len(out)
     f._alerts(s, "NIFTY", stt, 15, 25_600.0, bm, lat, df=df, rank=False)
     assert len(out) == n and "\n".join(out).count("📊 Rank every block today") == 1
     # a quiet day: no folded ranking (the ⚡ spot shows it open)
     _, q, _ = _day_states(8, 15)
     s, out = _box()
-    f._rank_expander(s, "NIFTY", q, 15, 25_600.0, bm, lat, None, df)
-    assert out == []
+    drawn = []
+    assert f._rank_expander(s, "NIFTY", q, 15, 25_600.0, bm, lat, None, df, top=lambda: drawn.append(1)) is False
+    assert out == [] and drawn == []                              # the caller draws 🏆 alone
 
 
 def test_stage_box(monkeypatch):

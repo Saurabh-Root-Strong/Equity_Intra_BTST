@@ -4495,17 +4495,22 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
 
 
 def _rank_expander(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
-                   latest: dict, al: pd.DataFrame | None, df: pd.DataFrame | None) -> None:
-    """📊 the ranking, open, on a FLAGGED day only (a quiet day shows it inside the ⚡ spot
+                   latest: dict, al: pd.DataFrame | None, df: pd.DataFrame | None,
+                   top=None) -> bool:
+    """📊 the ranking, on a FLAGGED day only (a quiet day shows it inside the ⚡ spot
     instead) and only when there is a 100+ contract block to rank. The flagged blocks are
-    marked ⚡ in it: the page has no second ⚡ list (user, 5 Dec 2026)."""
+    marked ⚡ in it: the page has no second ⚡ list (user, 5 Dec 2026). `top` = drawn first
+    inside the box (the 🏆 cycle record, user 22 Dec 2026). True when the box was drawn — the
+    caller then must not draw `top` again; False (quiet day) = the caller draws it alone."""
     if al is None:
         al = unusual_blocks(stt_all, mins)
     if al.empty or ranked_blocks(stt_all, mins, "oi").empty:
-        return
+        return False
     flagged = {(float(k), s, pd.Timestamp(b)) for k, s, b in zip(al["K"], al["side"], al["block"])}
     with st.expander(f"📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour "
                      f"by hour · ⚡ {len(al)} unusual today", expanded=False):
+        if top is not None:
+            top()
         _top_box(st, code, stt_all, mins, center, bmap, latest, df, flagged=flagged)
         st.caption(
             f"⚡ = unusual: one strike-side's OI change ≥ {ALERT_X:.0f}× the day's big blocks so "
@@ -4515,6 +4520,7 @@ def _rank_expander(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap
             "bigger top. Live OI is provisional: 'half taken back next block' marks a print "
             "that reversed. Size is not direction — Tradebot's archive found an OI surge "
             "precedes SMALLER moves.")
+    return True
 
 
 def _running_block(st, stt_all: pd.DataFrame, latest: dict, mins: int):
@@ -4742,6 +4748,20 @@ def _fno_master_box(st, code: str, latest: dict, fut_rows: list | None) -> None:
             except Exception as exc:                         # noqa: BLE001 - never block the page
                 st.caption(f"F&O trade horizon not shown: {type(exc).__name__}: {exc}")
         _own_fragment(st, _master_section)
+
+
+def _rod_box(st, code: str, latest: dict) -> None:
+    """🕙 the 10:00 rest-of-day call — paper forward test, rule fixed 22 Dec 2026 (rod_call).
+    Fixed label: a label carrying the live P&L would be a new, closed box every minute."""
+    with st.expander("🕙 10:00 rest-of-day call — paper forward test (Nifty, Bank Nifty)", expanded=False):
+        def _rod_section():
+            try:
+                from . import rod_call
+                rod_call.render(st, code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]),
+                                upto=_timer_upto(st)[0])
+            except Exception as exc:                         # noqa: BLE001 - never block the page
+                st.caption(f"10:00 call not shown: {type(exc).__name__}: {exc}")
+        _own_fragment(st, _rod_section)
 
 
 def _wrong_side(st, code: str, df: pd.DataFrame, strikes: list, expiry_day: bool) -> None:
@@ -7702,16 +7722,22 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         # 📊 ranking and 🏆 record above ⚡ unusual blocks, the index + expiry row above
         # them all (user, 4 Dec 2026)
         _index_expiry_row(st, code, latest, _expiry_ctx(st), "_twin_alerts")
-        _rank_expander(st, code, stt_all, mins, center, bmap, latest, al, df)
-        try:
-            _cycle_alerts(st, code, stt_all, mins, center, sorted(bmap), latest, df)
-        except Exception as exc:                             # noqa: BLE001 - never block the page
-            st.caption(f"🏆 Cycle record not shown: {type(exc).__name__}: {exc}")
+        def _cycle():
+            try:
+                _cycle_alerts(st, code, stt_all, mins, center, sorted(bmap), latest, df)
+            except Exception as exc:                         # noqa: BLE001 - never block the page
+                st.caption(f"🏆 Cycle record not shown: {type(exc).__name__}: {exc}")
+        # the 🏆 cycle record sits INSIDE the 📊 rank box, at its top (user, 22 Dec 2026); on a
+        # quiet day there is no rank box, so it stands alone where it was
+        if not _rank_expander(st, code, stt_all, mins, center, bmap, latest, al, df, top=_cycle):
+            _cycle()
         # futures then options outlook, each its own box, under the 🏆 same-stage record (user, 21 Dec 2026)
         _fut_outlook_box(st, code, latest, fut_rows)
         _opt_outlook_box(st, code, latest)
         # the F&O master table — its own box, right under the options one (user, 21 Dec 2026)
         _fno_master_box(st, code, latest, fut_rows)
+        # the 10:00 rest-of-day paper call, right under the F&O horizon table (user, 22 Dec 2026)
+        _rod_box(st, code, latest)
         _alerts(st, code, stt_all, mins, center, bmap, latest, al, df, rank=False)
         try:
             _wrong_side(st, code, df, sorted(bmap), expiry_day)
