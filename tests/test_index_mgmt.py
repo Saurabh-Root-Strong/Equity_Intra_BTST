@@ -30,6 +30,15 @@ def _private_lot_memory(monkeypatch, tmp_path):
     monkeypatch.setattr(im, "_LOTS", {"mem": None})
 
 
+@pytest.fixture(autouse=True)
+def _bucket_horizon_quiet(monkeypatch):
+    """The 🧭 bucket table builds its history and reads DCM in background threads: off in tests."""
+    from eqbtst import bucket_horizon as bhz
+    monkeypatch.setattr(bhz, "AUTO_BUILD", False)
+    monkeypatch.setattr(bhz, "AUTO_READ", False)
+    monkeypatch.setattr(bhz, "_read_words", lambda day: {"err": "test: DCM not read"})
+
+
 def _cash(moves: dict, prev_idx=20000.0, idx_pct=1.0, status="Open", ts=NOW):
     return dict(code="NIFTY", ts=ts, status=status, fetched=ts,
                 index=dict(last=prev_idx * (1 + idx_pct / 100), prev=prev_idx,
@@ -909,11 +918,12 @@ def test_block_line_gives_one_direction_clause_and_flags_a_two_sided_block():
 
 def test_whole_index_blocks_add_the_buckets_and_weight_their_moves():
     day = dt.date(2026, 10, 16)
-    F = lambda px: {"2026-10-27": [1000.0, 0.0, 10.0, px, 100.0],          # noqa: E731
-                    "2026-11-23": [400.0, 0.0, 0.0, px, 100.0]}
+    # the per-contract rows add up to d's totals, as in every logged reading (153,389 checked)
+    F = lambda px, ch: {"2026-10-27": [1000.0 + ch, ch, 10.0, px, 100.0],   # noqa: E731
+                        "2026-11-23": [400.0, 0.0, 0.0, px, 100.0]}
     def rd(t, a, b):   # (contracts change, price) for stocks A and B
-        return dict(t=t, d={"A": [1000.0 + a[0], a[0], 0, 0, 0, 0], "B": [1000.0 + b[0], b[0], 0, 0, 0, 0]},
-                    x={"A": {"F": F(a[1]), "S": None}, "B": {"F": F(b[1]), "S": None}})
+        return dict(t=t, d={"A": [1400.0 + a[0], a[0], 0, 0, 0, 0], "B": [1400.0 + b[0], b[0], 0, 0, 0, 0]},
+                    x={"A": {"F": F(a[1], a[0]), "S": None}, "B": {"F": F(b[1], b[0]), "S": None}})
     base = {s: _BASE_A["A"] for s in ("A", "B")}
     tape = [rd("2026-10-16T10:01:00", (0, 100.0), (0, 100.0)),
             rd("2026-10-16T10:06:00", (40, 101.0), (-20, 101.0)),   # A long build, B short cover
@@ -2433,3 +2443,38 @@ def test_bucket_fut_tip_index_f_and_o_lines():
     assert ow["t_day"].iloc[0].startswith("Fri 11 Dec · ")
     assert ow["t_oi"].iloc[0].endswith("that day") and ow["t_oi"].iloc[1].endswith("today")
     assert ow["t_mkt"].iloc[0] == "25,010.0 at end"            # no base close: level only
+
+
+def test_shares_value_each_contract_at_its_own_expiry_lot():
+    # NSE's lot revision: HDFCBANK Dec 650 / Jan 750. Rolling 6,500 shares = −10 Dec, +8.667 Jan
+    # contracts — zero shares. One lot x summed contracts read it as −867 shares closed.
+    lots = {"2026-12-29": 650, "2027-01-25": 750}
+    x = {"F": {"2026-12-29": [990.0, -10.0, 5.0, 100.0, 99.0], "2027-01-25": [108.6667, 8.6667, 2.0, 101.0, 100.0]},
+         "C": {"2026-12-29": [100.0, 4.0], "2027-01-25": [10.0, 2.0]},
+         "P": {"2026-12-29": [50.0, -1.0]}}
+    d = [1098.6667, -1.3333, 110.0, 6.0, 50.0, -1.0]
+    sh = im._x_shares(x, d, lots)
+    assert sh[1] == pytest.approx(0.0, abs=1.0)                       # a pure roll: nothing opened
+    assert sh[0] == pytest.approx(990 * 650 + 108.6667 * 750)
+    assert sh[3] == pytest.approx(4 * 650 + 2 * 750) and sh[5] == pytest.approx(-650.0)
+    # a leg without per-contract rows falls back to d x the lot of the contract with most positions
+    sh2 = im._x_shares({"F": x["F"]}, d, lots)
+    assert sh2[3] == pytest.approx(6.0 * 650) and sh2[5] == pytest.approx(-650.0)
+    assert im._x_shares(x, d, {}) is None
+
+
+def test_day_book_keeps_calls_puts_and_futures_traded_for_the_bucket_bands():
+    # lot 100 (100,000 shares / 1,000 contracts); spot 101; Dec traded 50, Jan 10 contracts
+    r = _wread(_W1, "09:20", 1100.0, 101.0, ce=4.0, pe=-2.0)
+    r["x"]["A"]["F"][_WEXP][2] = 50.0
+    r["x"]["A"]["F"][_WFAR][2] = 10.0
+    b = im.day_book([r], _WBASE, {}, _W1)
+    assert b["zce"]["A"].iloc[0] == pytest.approx(4 * 100 * 101 / 1e7)
+    assert b["zpe"]["A"].iloc[0] == pytest.approx(-2 * 100 * 101 / 1e7)
+    assert b["zfv"]["A"].iloc[0] == pytest.approx((50 + 10) * 100 * 101 / 1e7)
+    # on the Dec contract's expiry day its volume is the roll, not positions: left out
+    e = dt.date(2026, 12, 29)
+    r2 = _wread(e, "09:20", 1100.0, 101.0)
+    r2["x"]["A"]["F"][_WEXP][2], r2["x"]["A"]["F"][_WFAR][2] = 50.0, 10.0
+    b2 = im.day_book([r2], _WBASE, {}, e)
+    assert b2["zfv"]["A"].iloc[0] == pytest.approx(10 * 100 * 101 / 1e7)

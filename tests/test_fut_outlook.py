@@ -232,14 +232,41 @@ def test_a_log_gap_breaks_the_run_and_is_named():
     assert fo.track(T, [1, None])["since"] is None                     # last check unread
 
 
+def _minute_bars(skip):
+    t = [f"{DAY} 09:{m:02d}" for m in range(15, 60)] + [f"{DAY} 10:{m:02d}" for m in range(0, 60) if not skip(m)]
+    n = len(t)
+    b = fo.day_bars(t, np.linspace(100, 101, n), np.linspace(1000, 1100, n), np.linspace(100, 101, n))
+    return fo.add_features(b.rename(columns={"n": "nf", "nr": "nfr"}).assign(n=1, nr=1))
+
+
 def test_the_hour_is_unknown_when_either_end_had_no_futures_reading():
-    b = fo.day_bars([f"{DAY} 09:{m:02d}" for m in range(15, 60)] +
-                    [f"{DAY} 10:{m:02d}" for m in range(0, 60) if not 20 <= m < 30],
-                    np.linspace(100, 101, 105), np.linspace(1000, 1100, 105), np.linspace(100, 101, 105))
-    b = fo.add_features(b.rename(columns={"n": "nf"}).assign(n=1))
-    at = b.set_index("hm")["st60"]
-    assert at["10:20"] == "LB" and fo.st_of(at["10:25"]) is None and at["10:30"] == "LB"   # only the 10:25 bar is empty
+    # a REAL outage: last reading 10:09, next 10:30 — bars count as read while the newest reading is
+    # <= STALE_MIN old, so 10:15 is read, 10:20 and 10:25 are not, 10:30 is again
+    at = _minute_bars(lambda m: 10 <= m < 30).set_index("hm")["st60"]
+    assert at["10:15"] == "LB" and at["10:30"] == "LB"
+    assert fo.st_of(at["10:20"]) is None and fo.st_of(at["10:25"]) is None
     assert at["11:00"] == "LB"
+
+
+def test_one_slow_capture_cycle_is_not_a_log_gap():
+    # 22 Dec 2026: 14:14:45 → 14:20:54 left one 5-min bar empty and every row said "no reading in
+    # the last bar (log gap)". Here 10:19 → 10:30: the 10:25 bar has no reading inside it.
+    b = _minute_bars(lambda m: 20 <= m < 30)
+    assert b.loc[b["hm"] == "10:25", "nf"].iloc[0] == 0 and b.loc[b["hm"] == "10:25", "nfr"].iloc[0] > 0
+    assert b["st60"].map(fo.st_of).loc[b["hm"] >= "10:15"].notna().all()
+
+
+def test_fresh_count_window():
+    ends = pd.to_datetime([f"{DAY} 10:05", f"{DAY} 10:10", f"{DAY} 10:15"])
+    reads = pd.to_datetime([f"{DAY} 10:00", f"{DAY} 10:04"])
+    assert fo.fresh_count(reads, ends).tolist() == [2.0, 1.0, 0.0]     # (end − 10 min, end]
+    assert fo.fresh_count([], ends).tolist() == [0.0, 0.0, 0.0]
+
+
+def test_a_gap_now_keeps_todays_turn_count():
+    T = [pd.Timestamp(f"{DAY} 11:{m:02d}") for m in range(0, 40, 5)]
+    tr = fo.track(T, [1, 1, 1, -1, -1, -1, None, None])
+    assert tr["since"] is None and tr["flips"] == 1
 
 
 def test_expiry_day_leaves_the_dying_month_out():
@@ -461,3 +488,13 @@ def test_from_the_open_counts_from_nse_official_open(monkeypatch):
     monkeypatch.setattr(f, "chain_log", lambda c, d, e: [dict(x, o=None) for x in chain])
     r = fo.outlook("NIFTY", rows, DAY, h)[1]
     assert f"closed {(last / 25990.0 - 1) * 100:+.2f}% from the open" in r["now"]
+
+
+def test_persistence_skips_sessions_whose_log_stopped_before_the_close():
+    bars = pd.date_range(f"{DAY} 09:20", f"{DAY} 15:10", freq="5min")
+    g = pd.DataFrame({"code": "NIFTY", "d": pd.Timestamp(DAY), "bar": bars, "hm": bars.strftime("%H:%M"),
+                      "nr": 1.0, "clr": 0.9, "oit": 1.0, "day_st": "LB", "st60": "LB", "m60": 0.001})
+    full = g.copy()
+    full = pd.concat([full, full.iloc[[-1]].assign(bar=pd.Timestamp(f"{DAY} 15:25"), hm="15:25")])
+    assert fo.persistence(g.copy())["hold"].empty
+    assert not fo.persistence(full.assign(d=pd.Timestamp("2026-12-17")))["hold"].empty

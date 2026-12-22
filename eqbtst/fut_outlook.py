@@ -111,9 +111,28 @@ def pos_band(x) -> str | None:
     return "near low" if x < 0.2 else ("near high" if x > 0.8 else "middle")
 
 
+# A check counts as READ when the newest reading is at most STALE_MIN old at the bar's end — not only
+# when a reading falls inside that 5-min bar. User, 22 Dec 2026: at 14:23 every row said "no reading
+# in the last bar (log gap)" because ONE capture cycle took 6 min (14:14:45 → 14:20:54). Logged
+# sessions: readings every ~2.1 min; hiccups of 5–12 min (1–2 empty bars) vs real outages of 24–148
+# min. Two bars of tolerance passes every hiccup and still names every outage within 10 min.
+# `n` (readings INSIDE the bar) is kept as it was: rod_call's frozen paper rule and opt_outlook's
+# thin-session filter count it; the display's read-or-gap checks use `nr` / `nfr`.
+STALE_MIN = 10
+
+
+def fresh_count(read_times, ends, mins: int = STALE_MIN) -> np.ndarray:
+    """Per bar end: readings in (end − mins, end]. 0 = nothing read for `mins` = a real log gap."""
+    tr = np.sort(np.asarray(pd.to_datetime(pd.Series(read_times)).values, dtype="datetime64[ns]"))
+    e = np.asarray(pd.to_datetime(pd.Series(ends)).values, dtype="datetime64[ns]")
+    return (np.searchsorted(tr, e, side="right")
+            - np.searchsorted(tr, e - np.timedelta64(int(mins), "m"), side="right")).astype(float)
+
+
 def day_bars(t, u, oi=None, fpx=None) -> pd.DataFrame:
     """One session's readings → 5-min bars (right-labelled, last reading of each bar), 09:15–15:30.
-    oi = all listed months summed; fpx = nearest contract's price."""
+    oi = all listed months summed; fpx = nearest contract's price. n = readings inside the bar;
+    nr = readings in the STALE_MIN up to the bar's end (the read-or-gap test)."""
     d = pd.DataFrame({"t": pd.to_datetime(pd.Series(t), format="ISO8601"), "u": pd.to_numeric(pd.Series(u), errors="coerce")})
     d["oi"] = pd.to_numeric(pd.Series(oi), errors="coerce") if oi is not None else np.nan
     d["fpx"] = pd.to_numeric(pd.Series(fpx), errors="coerce") if fpx is not None else np.nan
@@ -121,12 +140,13 @@ def day_bars(t, u, oi=None, fpx=None) -> pd.DataFrame:
     tm = d["t"].dt.time
     d = d[(tm >= dt.time(9, 15)) & (tm <= dt.time(15, 30))]
     if d.empty:
-        return pd.DataFrame(columns=["bar", "u", "oi", "fpx", "n"])
+        return pd.DataFrame(columns=["bar", "u", "oi", "fpx", "n", "nr"])
     r = d.set_index("t")[["u", "oi", "fpx"]].resample(f"{BAR}min", label="right", closed="right")
     b = r.last()
     n = r["u"].count()
     b = b.ffill()
-    b["n"] = n                     # readings inside the bar: 0 = a log gap (the values are carried)
+    b["n"] = n                     # readings inside the bar (the values are carried over an empty one)
+    b["nr"] = fresh_count(d.loc[d["u"].notna(), "t"], b.index)    # 0 = a log gap
     return b.reset_index().rename(columns={"t": "bar"})
 
 
@@ -145,8 +165,9 @@ def add_features(b: pd.DataFrame) -> pd.DataFrame:
     b["f60"] = b["fpx"] - b["fpx"].shift(B60)
     b["o60"] = b["oi"] - b["oi"].shift(B60)
     st = oi_state(b["f60"], b["o60"], b["oi"], OI_MIN_ABS)
-    if "nf" in b:   # no futures reading at either end of the hour = unknown, not a carried value
-        nf = b["nf"].fillna(0)
+    fcol = "nfr" if "nfr" in b else ("nf" if "nf" in b else None)
+    if fcol:        # no futures reading near either end of the hour = unknown, not a carried value
+        nf = b[fcol].fillna(0)
         st = np.where((nf > 0) & (nf.shift(B60).fillna(0) > 0), st, None)
     b["st60"] = st
     b["hm"] = b["bar"].dt.strftime("%H:%M")
@@ -184,7 +205,7 @@ def session_bars(t: list, u: list, frows: list, day: dt.date) -> pd.DataFrame:
     b = day_bars(t, u)
     ft, foi, ffp = _fut_series(frows, day)
     if ft:
-        fb = day_bars(ft, ffp, foi, ffp)[["bar", "oi", "fpx", "n"]].rename(columns={"n": "nf"})
+        fb = day_bars(ft, ffp, foi, ffp)[["bar", "oi", "fpx", "n", "nr"]].rename(columns={"n": "nf", "nr": "nfr"})
         b = b.drop(columns=["oi", "fpx"]).merge(fb, on="bar", how="left")
     b = add_features(b)
     rs = pd.DataFrame({"t": pd.to_datetime(pd.Series(t), format="ISO8601"), "s": pd.to_numeric(pd.Series(u))})
@@ -210,6 +231,7 @@ def session_bars(t: list, u: list, frows: list, day: dt.date) -> pd.DataFrame:
     b["day_st"] = b["day_st"].astype(object)
     b["st60"] = b["st60"].astype(object)
     b["n"] = b["n"].fillna(0)
+    b["nr"] = b["nr"].fillna(0)
     return b
 
 
@@ -235,7 +257,8 @@ def build_intra(today: dt.date | None = None) -> pd.DataFrame:
     """Every finished logged session, every index; incremental on disk."""
     from . import index_fno as f
     today = today or dt.date.today()
-    path = DATA_DIR / "outlook_intra_v5.parquet"   # v5: + day read & close-strength per check (v4: OI
+    path = DATA_DIR / "outlook_intra_v6.parquet"   # v6: read = newest reading <= STALE_MIN old (nr/nfr);
+                                                   # v5: + day read & close-strength per check (v4: OI
                                                    # floor; v2: gap-aware hour, no expiry month)
     old = pd.read_parquet(path) if path.exists() else pd.DataFrame()
     have = set() if old.empty else set(zip(old["code"], old["d"].dt.date))
@@ -835,10 +858,10 @@ def track(times: list, sides: list, now=None, k: int = SETTLE, step=None) -> dic
         for x, y in zip(segs, segs[1:]):
             x[1] = y[0]
         segs[-1][1] = max(segs[-1][0], end)
-    if segs[-1][2] is None:
-        return {"segs": segs, "since": None, "flips": 0, "start": segs[0][0], "pending": None}
     known = [x for x in segs if x[2] is not None]
     flips = sum(1 for x, y in zip(known, known[1:]) if x[2] != y[2])
+    if segs[-1][2] is None:                           # a real gap now: today's turns still counted
+        return {"segs": segs, "since": None, "flips": flips, "start": segs[0][0], "pending": None}
     cur = segs[-1]
     prev = next((x for x in reversed(segs[:-1]) if x[2] is not None), None)
     gap = prev is not None and any(x[2] is None for x in segs[segs.index(prev) + 1:-1])
@@ -868,7 +891,7 @@ def _tracks(L: dict, bars, lf, code: str, D, kind1: str) -> dict:
     if not L or bars is None or not len(bars):
         return out
     b = bars
-    seen = b["n"] > 0
+    seen = b["nr" if "nr" in b else "n"] > 0
     now = L["now"]
     m1 = (b["hm"] >= FULL_HOUR) & b["m60"].notna()
     if m1.any():
@@ -911,13 +934,17 @@ def persistence(intra: pd.DataFrame) -> dict:
     rows, runs = [], []
     for (code, d), g in intra.groupby(["code", "d"], sort=False):
         g = g.sort_values("bar")
-        seen = (g["n"] > 0).to_numpy() if "n" in g else np.ones(len(g), bool)
+        nc = "nr" if "nr" in g else "n"
+        seen = (g[nc] > 0).to_numpy() if nc in g else np.ones(len(g), bool)
         hm = g["hm"].to_numpy()
         reads = {}
-        if "clr" in g:                                  # older caches lack the per-check reads
+        # 'still the read at the close' needs a close: 28 of 467 logged sessions stopped 14:50–15:10
+        # (audit 22 Dec 2026) and their last read stood in for the close. The bucket table's rule.
+        reached = bool(seen.any()) and str(hm[seen].max()) >= "15:20"
+        if "clr" in g and reached:                      # older caches lack the per-check reads
             reads["btst"] = [{"strong": 1, "weak": -1, "mid": 0}.get(clr_band(x), 0) if k else None
                              for x, k in zip(g["clr"], seen)]
-        if "oit" in g and g["oit"].notna().any():
+        if "oit" in g and g["oit"].notna().any() and reached:
             reads["today"] = [STATE_SIDE.get(st_of(x), 0) if k else None for x, k in zip(g["day_st"], seen)]
         for name, sides in reads.items():
             final = next((x for x in reversed(sides) if x is not None), None)

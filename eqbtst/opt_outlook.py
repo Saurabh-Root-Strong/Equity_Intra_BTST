@@ -180,6 +180,7 @@ def session_feats(rows: list, day: dt.date) -> pd.DataFrame:
              ("oc", "c"): (dist >= ZONE_N[1]) & (dist <= ZONE_N[2]),
              ("op", "p"): (dist <= -ZONE_N[1]) & (dist >= -ZONE_N[2])}
     out = pd.DataFrame({"bar": grid, "n": n, "u": ub, "a": ab, "step": step})
+    out["nr"] = fo.fresh_count(t, grid)            # read-or-gap: newest reading <= STALE_MIN old (n kept)
     L = len(grid)
     sh = lambda x: np.vstack([np.full((W60, x.shape[1]), np.nan), x[:-W60]]) if L > W60 else np.full_like(x, np.nan)  # noqa: E731
     tot = np.zeros(L)
@@ -473,7 +474,7 @@ def outlook(code: str, day: dt.date, hist: dict, live: dict | None = None, now_t
     hm_txt = f"{t_read:%H:%M}"
     ih = _checks(h, D)
     lbl = f" · expiry {dt.date.fromisoformat(L['prim']):%d %b}"
-    seen = b["n"] > 0
+    seen = b["nr" if "nr" in b else "n"] > 0         # one slow capture cycle is not a log gap
 
     # 1 ─ next 1–2 hours
     row = {"h": ROWS[0]}

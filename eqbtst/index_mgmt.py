@@ -730,6 +730,55 @@ def _lots_by_exp(F: dict, base: dict | None, sym: str | None) -> dict:
     return out
 
 
+class _LotMap:
+    """Per stock {expiry: lot} for one pass over a session's readings — worked out once, and
+    again only when a contract the map has not seen shows up (NSE lists only contracts traded
+    so far today, so a far month can first appear at 11:00)."""
+
+    def __init__(self, oi_base: dict | None):
+        self.base, self.m, self.tried = oi_base or {}, {}, {}
+
+    def get(self, s: str, F: dict) -> dict:
+        got, tried = self.m.get(s), self.tried.get(s, set())
+        if got is None or not got or any(e not in tried for e in F):
+            got = {e: l for e, l in _lots_by_exp(F, self.base.get(s), s).items() if l}
+            self.m[s], self.tried[s] = got, set(F) if got else set()
+        return got
+
+
+def _x_shares(x: dict | None, d: list | None, lots: dict) -> list | None:
+    """One stock's reading in SHARES, d's layout [futures OI, futures change, call OI, call
+    change, put OI, put change]: every contract times ITS OWN expiry's lot.
+
+    User audit, 22 Dec 2026: NSE's lot revision gives the new series a new lot while the old
+    ones keep theirs (BHEL Dec 2625 / Jan 1250, HDFCBANK 650 / 750, 16 index stocks). The old
+    arithmetic — d's contracts summed over months x ONE lot — valued BHEL's futures change at
+    ₹563 Cr against ₹264 Cr true, and in roll week a pure roll (−10 Dec contracts, +8.67 Jan)
+    read as positions closed. A leg without per-contract detail falls back to d x the lot of
+    the contract with the most positions; None when no lot is known at all."""
+    x = x or {}
+    if not lots:
+        return None
+    F = {e: v for e, v in (x.get("F") or {}).items() if e in lots and v and v[0]}
+    main = lots[max(F, key=lambda e: F[e][0])] if F else max(lots.values(), key=list(lots.values()).count)
+    out = []
+    for leg, (io, ic) in (("F", (0, 1)), ("C", (2, 3)), ("P", (4, 5))):
+        rows = x.get(leg) or {}
+        if rows:
+            oi = ch = 0.0
+            for e, v in rows.items():
+                lot = lots.get(e, main)
+                if v and v[0] is not None:
+                    oi += float(v[0]) * lot
+                if v and len(v) > 1 and v[1] is not None:
+                    ch += float(v[1]) * lot
+            out += [oi, ch]
+        else:
+            out += [(float(d[io]) * main if d and len(d) > io and d[io] is not None else None),
+                    (float(d[ic]) * main if d and len(d) > ic and d[ic] is not None else None)]
+    return out
+
+
 _OPT_MEM: dict = {}      # (day, stock) -> option_flow's per-contract trade-gate memory
 
 
@@ -785,10 +834,22 @@ def oi_changes(d: dict, base: dict | None, sym: str | None = None) -> tuple:
                       if base and d.get("fut_prev") else [], known=hit[0] if hit else None)
     if not lot:
         return live("fut"), live("ce"), live("pe"), False
+    # each contract at its OWN expiry's lot (NSE lot revisions: HDFCBANK Dec 650 / Jan 750)
+    per = {}
+    for e, v in (d.get("fut_prev") or {}).items():
+        a_ = base["fut_by_exp"].get(e)
+        r_ = a_ / v if a_ and v and v > 0 else None
+        per[e.isoformat() if hasattr(e, "isoformat") else str(e)] = (
+            round(r_) if r_ and r_ >= 1 and abs(r_ - round(r_)) < 0.02 else lot)
+    sh = _x_shares(d.get("by_exp"), [d.get("fut_oi"), d.get("fut_chg"), d.get("ce_oi"), d.get("ce_chg"),
+                                     d.get("pe_oi"), d.get("pe_chg")], per or {"": lot})
     out = []
-    for k in ("fut", "ce", "pe"):
-        b = base[k] / lot
-        out.append((d[k + "_chg"] / b * 100) if b > 0 else None)
+    for k, j in (("fut", 1), ("ce", 3), ("pe", 5)):
+        if base[k] > 0 and sh and sh[j] is not None:
+            out.append(sh[j] / base[k] * 100)
+        else:
+            b = base[k] / lot
+            out.append((d[k + "_chg"] / b * 100) if b > 0 else None)
     return (*out, True)
 
 
@@ -1391,25 +1452,25 @@ def bucket_fut_series(oi_tape: list, oi_base: dict, fut_close: dict, day: dt.dat
     since yesterday's close in Rs Cr (contracts x lot x near-month futures price — the same
     rupees as pressure_level), gross futures OI in Rs Cr, and the near-month futures move %
     since yesterday's close. {"oi"|"gross"|"px": frame [t x stock]}, {} with no readings."""
-    lots: dict = {}
+    lm = _LotMap(oi_base)
     recs = []
     for e in oi_tape:
         if not e.get("x"):
             continue
         ts = pd.Timestamp(e["t"])
         for s, d in e["d"].items():
-            F = e["x"].get(s, {}).get("F", {})
+            x = e["x"].get(s, {})
+            F = x.get("F", {})
             k = _near(F, day)
             if not k or d[1] is None:
                 continue
             ltp = F[k][3]
             prev = F[k][4] if len(F[k]) > 4 and F[k][4] else fut_close.get(s, {}).get(k)
-            if s not in lots or lots[s] is None:
-                lots[s] = _lot(F, oi_base.get(s), s)
-            if not lots[s] or not ltp or not prev:
+            sh = _x_shares(x, d, lm.get(s, F))
+            if not sh or sh[1] is None or not ltp or not prev:
                 continue
-            v = lots[s] * ltp / 1e7
-            recs.append((ts, s, d[1] * v, d[0] * v if d[0] else np.nan, (ltp / prev - 1) * 100))
+            v = ltp / 1e7                                   # Rs Cr per share at the near month
+            recs.append((ts, s, sh[1] * v, sh[0] * v if sh[0] else np.nan, (ltp / prev - 1) * 100))
     if not recs:
         return {}
     df = pd.DataFrame(recs, columns=["t", "s", "oi", "gross", "px"])
@@ -1535,7 +1596,8 @@ WIN_AUTO = {"2 sessions": 15, "3 sessions": 15, "5 sessions": 30, "This cycle": 
 WIN_MAX_CANDLES = 160     # per panel: a bucket column is about a third of the page wide
 WIN_CYCLE_MAX = 30        # sessions looked back for 'This cycle' (a monthly cycle is ~20)
 WIN_BOOK_N = 30           # finished sessions kept in memory (about 1 MB each)
-WIN_BOOK_VER = 1          # bump when day_book's shape changes: older disk copies are rebuilt
+WIN_BOOK_VER = 2          # bump when day_book's shape changes: older disk copies are rebuilt
+                          # (2: each contract at its own expiry's lot — NSE lot revisions)
 WIN_DISK_DAYS = 60        # disk copies older than this are deleted
 WIN_MEMO_N = 120          # per-bucket results kept per session (buckets x charts x sizes)
 WIN_PX_JUMP = 0.2         # official close >20% off the previous one = corporate action, not a move
@@ -1551,6 +1613,8 @@ def day_book(oi_tape: list, oi_base: dict, fut_close: dict, day: dt.date,
       ser    bucket_fut_series — futures OI change / gross OI / move %, per reading
       cp     calls − puts opened since yesterday, Rs Cr (call_put_series' arithmetic)
       cpu    the expiry-cycle drift before its rate (call_put_usual / rate)
+      zce/zpe/zfv  calls / puts opened since yesterday and futures traded today, Rs Cr — the
+             bucket tables' level zones (bucket_horizon.zone_rec); absent in older cached books
       quad   {"CE|writing" …: frame} the buyer/writer read's rupees (option_positioning's input)
       open   per stock: per leg (F/C/P) and contract the OFFICIAL previous-close OI (OI − its
              change: the same in every reading), and the futures' previous close price
@@ -1559,8 +1623,8 @@ def day_book(oi_tape: list, oi_base: dict, fut_close: dict, day: dt.date,
       front  the nearest futures expiry still alive (= the day itself on expiry day)
     Every per-reading frame is [t x stock], forward-filled: a stock NSE skipped in one
     sweep keeps its last value, as on the one-session charts."""
-    lots: dict = {}
-    cp_rec, cu_rec, q_rec = [], [], []
+    lm = _LotMap(oi_base)
+    cp_rec, cu_rec, q_rec, z_rec = [], [], [], []
     opn: dict = {}
     last: dict = {}
     for e in oi_tape:
@@ -1590,20 +1654,27 @@ def day_book(oi_tape: list, oi_base: dict, fut_close: dict, day: dt.date,
             for k, v in F.items():
                 if v and len(v) > 4 and v[4] and k not in o["px"]:
                     o["px"][k] = float(v[4])
-            if s not in lots or lots[s] is None:
-                lots[s] = _lot(F, oi_base.get(s), s)
-            lot = lots[s]
+            lmap = lm.get(s, F)
             k = _near(F, day)
+            lot = lmap.get(k) if k else None                 # the near month's own lot
             spot = x.get("S") or (F[k][3] if k else None)
             if k and F[k][3]:
                 lt["near"] = k
                 if lot:
                     lt["v"] = lot * F[k][3] / 1e7
-            if not lot or not spot:
+            sh = _x_shares(x, d, lmap)
+            if not lot or not spot or not sh:
                 continue
             lt["vs"] = lot * spot / 1e7
-            if len(d) > 5 and d[3] is not None and d[5] is not None:
-                cp_rec.append((ts, s, (d[3] - d[5]) * lot * spot / 1e7))
+            lt["lot"], lt["lots"] = lot, dict(lmap)          # per-contract rupees: x lots[k] / lot
+            if sh[3] is not None and sh[5] is not None:
+                cp_rec.append((ts, s, (sh[3] - sh[5]) * spot / 1e7))
+                # bucket level zones (bucket_horizon.zone_rec): calls / puts opened since yesterday
+                # apart, and the futures traded so far today (Rs Cr, every contract at its own lot;
+                # the contract expiring today left out — its volume is the roll, not positions)
+                fv = sum(float(v[2]) * lmap[e2] * float(v[3]) for e2, v in F.items()
+                         if e2 in lmap and e2 != day.isoformat() and v and len(v) > 3 and v[2] and v[3]) / 1e7
+                z_rec.append((ts, s, sh[3] * spot / 1e7, sh[5] * spot / 1e7, fv))
             b = oi_base.get(s)
             if b and b.get("ce") is not None and b.get("pe") is not None:
                 cu_rec.append((ts, s, frac * (b["ce"] + b["pe"]) / 2 * spot / 1e7))
@@ -1620,6 +1691,7 @@ def day_book(oi_tape: list, oi_base: dict, fut_close: dict, day: dt.date,
     return dict(day=day,
                 ser=ser if ser is not None else bucket_fut_series(oi_tape, oi_base, fut_close, day),
                 cp=piv(cp_rec, ["v"])["v"], cpu=piv(cu_rec, ["v"])["v"],
+                **{f"z{k}": v for k, v in piv(z_rec, ["ce", "pe", "fv"]).items()},
                 quad=piv(q_rec, list(_QCOLS)), open=opn, last=last, front=front,
                 is_expiry=front == day, left=_sessions_left(day, front) if front else None)
 
@@ -1659,10 +1731,12 @@ def _overnight(prev: dict, nxt: dict, mem: list, legs: tuple, unit: str) -> floa
         a, b = prev["last"].get(s), nxt["open"].get(s)
         if not a or not b or not a.get(unit):
             continue
+        per = a.get("lots") or {}
         for leg, sign in legs:
             for k, oi in a[leg].items():
-                if k in b[leg]:
-                    tot += sign * (b[leg][k] - oi) * a[unit]
+                if k in b[leg]:                  # each contract at its own expiry's lot
+                    tot += sign * (b[leg][k] - oi) * a[unit] * (per.get(k, a.get("lot")) / a["lot"]
+                                                                  if a.get("lot") else 1.0)
     return tot
 
 
@@ -2106,8 +2180,8 @@ def oi_flow_blocks(oi_tape: list, buckets: dict, weights: dict, oi_base: dict,
         by_block[ts.floor(f"{minutes}min")] = (ts, e)        # last reading in each block
     blocks = sorted(by_block)
     flow, price, oflow = [], [], []
-    lots: dict = {}
-    seen: dict = {}                  # stock -> (block, time, its OI row, its futures detail)
+    lm = _LotMap(oi_base)
+    seen: dict = {}                  # stock -> (block, time, its OI row in SHARES, its futures detail)
     for i, b in enumerate(blocks):
         ts, e = by_block[b]
         prow = {"end": ts}
@@ -2144,7 +2218,11 @@ def oi_flow_blocks(oi_tape: list, buckets: dict, weights: dict, oi_base: dict,
                 c = e["d"].get(s)
                 if c is None:
                     continue                                  # absent: keep its last reading
-                fc = e["x"].get(s, {}).get("F", {})
+                xs = e["x"].get(s, {})
+                fc = xs.get("F", {})
+                c = _x_shares(xs, c, lm.get(s, fc))           # SHARES, each expiry at its own lot
+                if c is None or c[1] is None:
+                    continue
                 prev = seen.get(s)
                 seen[s] = (b, ts, c, fc)
                 # compared with THIS STOCK's own last reading: a stock NSE skipped in one
@@ -2156,15 +2234,11 @@ def oi_flow_blocks(oi_tape: list, buckets: dict, weights: dict, oi_base: dict,
                 k = _near(fc, day)
                 if not k or k not in fa:
                     continue
-                d_oi = c[1] - a[1]                            # contracts, all months
+                d_oi = c[1] - a[1]                            # shares, all months
                 p0, p1 = fa[k][3], fc[k][3]
                 if not p0 or not p1:
                     continue
-                if s not in lots:
-                    lots[s] = _lot(fc, oi_base.get(s), s)
-                lot = lots[s]
-                if not lot:
-                    continue
+                lot = 1                                       # c is already in shares
                 # OPTIONS: calls / puts opened or closed in the block, every strike and
                 # expiry, valued at the CASH price (option notional = contracts x lot x
                 # underlying — exposure, NOT premium paid; deep out-of-the-money contracts
@@ -2174,6 +2248,8 @@ def oi_flow_blocks(oi_tape: list, buckets: dict, weights: dict, oi_base: dict,
                 mv = ("price unchanged" if p1 == p0 else "price up" if p1 > p0 else
                       "price down")
                 for leg, j in (("Calls", 3), ("Puts", 5)):
+                    if c[j] is None or a[j] is None:
+                        continue
                     d_o = c[j] - a[j]
                     if d_o:
                         oacc[(leg, mv)][0] += d_o * lot * spot / 1e7
@@ -2669,34 +2745,34 @@ def pressure_level(oi_tape: list, buckets: dict, oi_base: dict, fut_close: dict,
     empty = dict(net=pd.DataFrame(), parts=pd.DataFrame(), price=pd.DataFrame())
     if not rows:
         return empty
-    lots: dict = {}
-    base0: dict = {}                     # since="open": stock -> (chg, ltp) at first sight
+    lm = _LotMap(oi_base)
+    base0: dict = {}                     # since="open": stock -> (chg in shares, ltp) at first sight
     cur: dict = {}                       # stock -> (quadrant, rupees, price %)
     side: dict = {}                      # stock -> +1 / -1, held inside the band
     net_rows, part_rows, px_rows = [], [], []
     for e in rows:
         ts = pd.Timestamp(e["t"])
         for s, d in e["d"].items():
-            F = e["x"].get(s, {}).get("F", {})
+            x = e["x"].get(s, {})
+            F = x.get("F", {})
             k = _near(F, day)
             if not k:
                 continue
             ltp = F[k][3]
             prev = F[k][4] if len(F[k]) > 4 and F[k][4] else fut_close.get(s, {}).get(k)
-            if s not in lots or lots[s] is None:
-                lots[s] = _lot(F, oi_base.get(s), s)
-            if not lots[s] or not ltp:
+            sh = _x_shares(x, d, lm.get(s, F))              # shares, each expiry at its own lot
+            if not sh or sh[1] is None or not ltp:
                 continue
             if since == "open":
                 if s not in base0:
-                    base0[s] = (d[1], ltp)
-                d_oi, p0 = d[1] - base0[s][0], base0[s][1]
+                    base0[s] = (sh[1], ltp)
+                d_oi, p0 = sh[1] - base0[s][0], base0[s][1]
             else:
-                d_oi, p0 = d[1], prev
+                d_oi, p0 = sh[1], prev
             if not p0:
                 continue
             dp = ltp / p0 - 1
-            cr = abs(d_oi) * lots[s] * ltp / 1e7
+            cr = abs(d_oi) * ltp / 1e7
             # HYSTERESIS, not a dead band: a stock takes a side once its price is more than
             # `band` % from the baseline and KEEPS it until price is more than `band` % on the
             # other side. A plain dead band only split each flip into two half-jumps (bull ->
@@ -2769,21 +2845,20 @@ def call_put_series(oi_tape: list, buckets: dict, oi_base: dict, day: dt.date) -
     if not rows:
         return pd.DataFrame()
     last: dict = {}                     # stock -> latest (calls - puts) Rs Cr
-    lots: dict = {}
+    lm = _LotMap(oi_base)
     out = []
     for e in rows:
         for s, d in e["d"].items():
             x = e["x"].get(s, {})
             F = x.get("F", {})
-            if s not in lots or lots[s] is None:
-                lots[s] = _lot(F, oi_base.get(s), s)
-            if not lots[s]:
+            sh = _x_shares(x, d, lm.get(s, F))              # shares, each expiry at its own lot
+            if not sh or sh[3] is None or sh[5] is None:
                 continue
             k = _near(F, day)
             spot = x.get("S") or (F[k][3] if k else None)
             if not spot:
                 continue
-            last[s] = (d[3] - d[5]) * lots[s] * spot / 1e7
+            last[s] = (sh[3] - sh[5]) * spot / 1e7
         row = {"t": pd.Timestamp(e["t"])}
         for lbl, mem in buckets.items():
             have = [last[s] for s in mem if s in last]
@@ -7041,6 +7116,13 @@ def _draw(st, code: str, snap: dict | None = None) -> None:
     labels = [b["label"] for b in snap["buckets"]]
     buckets = {l: list(snap["stocks"].loc[snap["stocks"]["bucket"] == l, "symbol"])
                for l in labels}
+    # the Index F&O page's 🧭 F&O trade horizon table, one per bucket (user, 22 Dec 2026)
+    hz = st.expander("🧭 Bucket trade horizon — futures and options per bucket", expanded=True)
+    try:
+        from . import bucket_horizon as bhz
+        bhz.render(hz, snap, labels, buckets)
+    except Exception as exc:                                 # noqa: BLE001 - never break the page
+        hz.caption(f"Bucket trade horizon not shown: {type(exc).__name__}: {exc}")
     st.subheader("Through the session")
     if not snap["have_weights"] or len(snap["tape"]) < 2:
         st.caption("The intraday trend is built from this dashboard's own log, one row per "
@@ -7326,12 +7408,19 @@ def reconcile_oi(days_back: int = 10, today: dt.date | None = None) -> int:
                 lot = _proven_lot([(byexp.get(e), v[0] - v[1]) for e, v in F.items()])
                 if not lot:
                     continue
-                d = last["d"][s]
+                per = {}                                      # each expiry's own lot (revisions)
+                for e, v in F.items():
+                    a_, p_ = byexp.get(e), v[0] - v[1]
+                    r_ = a_ / p_ if a_ and p_ > 0 else None
+                    per[e] = round(r_) if r_ and r_ >= 1 and abs(r_ - round(r_)) < 0.02 else lot
+                sh = _x_shares((last.get("x") or {}).get(s), last["d"][s], per)
+                if not sh:
+                    continue
                 for leg, j in (("fut", 1), ("ce", 3), ("pe", 5)):
                     b, e_ = pv.get((s, leg)), ev.get((s, leg))
-                    if not b:
+                    if not b or sh[j] is None:
                         continue
-                    res[leg].append((d[j] * lot / b * 100, ((e_ or 0) - b) / b * 100))
+                    res[leg].append((sh[j] / b * 100, ((e_ or 0) - b) / b * 100))
             t_last = last["t"][11:19]
             row = dict(day=day.isoformat(), code=code, last_reading=t_last,
                        full_day=t_last >= RECONCILE_FULL_DAY.strftime("%H:%M:%S"),

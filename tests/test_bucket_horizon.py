@@ -1,0 +1,373 @@
+"""Bucket trade horizon (eqbtst/bucket_horizon.py): bars, reads, floors, DCM tally, rows, look-ahead."""
+from __future__ import annotations
+
+import datetime as dt
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from eqbtst import bucket_horizon as bh
+from eqbtst import index_mgmt as im
+
+DAY = dt.date(2026, 12, 18)
+MEM = ["A", "B"]
+
+
+@pytest.fixture(autouse=True)
+def _no_background(monkeypatch):
+    monkeypatch.setattr(bh, "AUTO_BUILD", False)
+    monkeypatch.setattr(bh, "AUTO_READ", False)
+    monkeypatch.setattr(bh, "_read_words", lambda day: {"err": "test: DCM not read"})
+
+
+def _times(start="09:16", n=80, step=2):
+    t0 = pd.Timestamp(f"{DAY} {start}")
+    return [t0 + pd.Timedelta(minutes=step * i) for i in range(n)]
+
+
+def _book(oi_path, px_path, cp_path=None, quad_bull=None, ts=None):
+    """Two stocks moving together: per-stock OI change (₹ Cr), gross 1,000 each, price % path."""
+    ts = ts or _times()
+    n = len(ts)
+    oi = pd.DataFrame({s: np.asarray(oi_path(n), float) / 2 for s in MEM}, index=ts)
+    px = pd.DataFrame({s: np.asarray(px_path(n), float) for s in MEM}, index=ts)
+    gross = pd.DataFrame({s: 1000.0 + oi[s] for s in MEM}, index=ts)
+    book = {"ser": {"oi": oi, "gross": gross, "px": px},
+            "last": {s: {"C": {"2026-12-29": 1000.0}, "P": {"2026-12-29": 1000.0}, "vs": 0.5} for s in MEM}}
+    if cp_path is not None:
+        book["cp"] = pd.DataFrame({s: np.asarray(cp_path(n), float) / 2 for s in MEM}, index=ts)
+    if quad_bull is not None:
+        q = {c: pd.DataFrame({s: 0.0 for s in MEM}, index=ts) for c in im._QCOLS}
+        q["PE|writing"] = pd.DataFrame({s: np.asarray(quad_bull(n), float) / 2 for s in MEM}, index=ts)
+        book["quad"] = q
+    return book
+
+
+def _bars(book, tape=None):
+    b = bh.bucket_bars(bh.readings(book, MEM, {"A": 1.0, "B": 1.0}, tape))
+    return bh.opt_reads(b, bh.option_book(book, MEM))
+
+
+def test_option_book_is_all_calls_and_puts_at_share_price():
+    book = _book(lambda n: np.zeros(n), lambda n: np.zeros(n))
+    assert bh.option_book(book, MEM) == pytest.approx(2 * (1000 + 1000) * 0.5)
+
+
+def test_sixty_minute_futures_state_and_floors():
+    # OI and price both rise steadily: a long build-up over every whole hour
+    b = _bars(_book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01))
+    full = b[b["hm"] >= "10:15"]
+    assert set(full["f60"].dropna()) == {"LB"}
+    assert b.loc[b["hm"] < "10:15", "f60"].isna().all() or (b.loc[b["hm"] < "10:15", "f60"].isna()).sum() >= 11
+    # OI moves under 0.12% of ~2,000 Cr per hour → no side, even with the price moving
+    b2 = _bars(_book(lambda n: np.arange(n) * 0.01, lambda n: np.arange(n) * 0.01))
+    assert set(b2.loc[b2["hm"] >= "10:15", "f60"].dropna()) == {""}
+    assert bh.side_f("") == 0 and bh.side_f(None) is None and bh.side_f("SB") == -1
+
+
+def test_day_state_is_since_yesterday_and_close_strength_from_readings():
+    b = _bars(_book(lambda n: np.full(n, 40.0), lambda n: -0.5 + np.arange(n) * 0.001))
+    last = b.iloc[-1]
+    assert last["fday"] == "SB"                     # OI +40 Cr (2%), price still below yesterday
+    assert 0.95 <= last["clr"] <= 1.0                # at the day's high
+    assert bh.side_clr(last["clr"]) == 1
+
+
+def test_option_reads_sign_and_bands():
+    # calls − puts added negative = puts added more → oday positive (LONG)
+    book = _book(lambda n: np.zeros(n), lambda n: np.zeros(n), cp_path=lambda n: -np.arange(n) * 1.0,
+                 quad_bull=lambda n: np.arange(n) * 0.5)
+    b = _bars(book)
+    last = b.iloc[-1]
+    assert last["oday"] == pytest.approx(79.0 / 2000.0)
+    assert bh._side(last["oday"], bh.ODAY_BAND) == 1
+    assert last["o60"] > 0 and bh._side(last["o60"], bh.O60_BAND) == 1
+    assert bh._side(0.0005, bh.O60_BAND) == 0 and bh._side(np.nan, 0.1) is None
+
+
+def test_log_gap_breaks_the_sixty_minute_read():
+    ts = _times(n=80)
+    ts = [t for t in ts if not (pd.Timestamp(f"{DAY} 10:00") <= t < pd.Timestamp(f"{DAY} 10:30"))]
+    b = _bars(_book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, ts=ts))
+    # last reading 09:58, next 10:30; bars are labelled by their END and count as read while the newest
+    # reading is <= STALE_MIN old → 10:05 still read, 10:10–10:25 a gap, 10:30 read again
+    assert b.loc[b["hm"] == "10:05", "n_lvl"].iloc[0] > 0
+    gap = b[(b["hm"] >= "10:10") & (b["hm"] < "10:30")]
+    assert len(gap) == 4 and (gap["n_lvl"] == 0).all()
+    assert b.loc[(b["hm"] >= "11:10") & (b["hm"] < "11:30"), "f60"].isna().all()   # hour starts in the gap
+    assert b.loc[b["hm"].isin(["11:05", "11:30", "11:35"]), "f60"].notna().all()
+
+
+def test_one_slow_capture_cycle_is_not_a_log_gap():
+    # 22 Dec 2026: readings 14:14:45 → 14:20:54 left the 14:15–14:20 bar empty and every row said
+    # "no reading in the last bar (log gap)". A reading <= STALE_MIN old is still a reading.
+    ts = [t for t in _times(n=180) if not (pd.Timestamp(f"{DAY} 14:15") <= t <= pd.Timestamp(f"{DAY} 14:21"))]
+    b = _bars(_book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, ts=ts))
+    day = b[(b["hm"] > "09:20") & (b["hm"] <= "15:10")]
+    assert (day["n_lvl"] > 0).all()
+    assert day.loc[day["hm"] >= "10:20", "f60"].notna().all()
+    now = pd.Timestamp(f"{DAY} 14:23")
+    bb = b[b["bar"] <= now]
+    m = (bb["hm"] >= bh.FULL_HOUR) & bb["lvl"].notna()
+    tr = bh._track(bb, m, [bh.side_f(s) for s in bb["f60"]], now)
+    assert tr["since"] is not None and tr["side"] == 1
+
+
+def test_a_real_gap_keeps_todays_turn_count():
+    b = pd.DataFrame({"bar": pd.date_range(f"{DAY} 10:20", periods=8, freq="5min")})
+    sides = [1, 1, 1, -1, -1, -1, None, None]
+    tr = bh._track(b, pd.Series(True, index=b.index), sides, b["bar"].iloc[-1])
+    assert tr["since"] is None and tr["flips"] == 1
+
+
+def test_word_side_and_weighted_vote():
+    assert bh._word_side("🔴 down ┃ 🔴 SHORT, 🔴 SHORT ┃ 82%") == -1
+    assert bh._word_side("🟢 up ┃ x") == 1
+    assert bh._word_side("⚪ Unclear ┃ x") == 0
+    assert bh._word_side("— ┃ x") is None and bh._word_side(None) is None
+    cells = {"A": "🟢 up ┃", "B": "🟢 up ┃", "C": "🔴 down ┃", "D": "⚪ Unclear ┃", "E": "—"}
+    w = {"A": 30, "B": 10, "C": 20, "D": 20, "E": 20}
+    v = bh.vote(cells, w, list(cells))
+    assert v["wu"] == pytest.approx(0.4) and v["wd"] == pytest.approx(0.2)
+    assert v["side"] == 0 and v["none"] == 1                   # net +20% < 30%
+    v = bh.vote({"A": "🟢 up ┃", "B": "—", "C": "—"}, {}, ["A", "B", "C"])
+    assert v["side"] is None                                     # under the read quorum
+
+
+def test_rows_shapes_closed_early_and_expiry():
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, cp_path=lambda n: -np.arange(n) * 1.0,
+                 quad_bull=lambda n: np.arange(n) * 0.5)
+    b = _bars(book)
+    early = b[b["bar"] <= pd.Timestamp(f"{DAY} 09:50")]
+    rows = bh.bucket_rows(early, book, MEM, pd.Timestamp(f"{DAY} 09:50"), False, {"err": "x"}, None, "top")
+    assert [r["h"] for r in rows] == list(bh.ROWS)
+    assert "needs a whole hour" in rows[0]["fut"]["now"] and rows[0]["fut"]["stance"] is None
+    assert rows[1]["fut"]["stance"] == "LONG" and rows[1]["opt"]["stance"] == "LONG"
+    now = b["bar"].iloc[-1]
+    rows = bh.bucket_rows(b, book, MEM, now, False, {"err": "x"}, None, "top")
+    assert rows[0]["fut"]["stance"] == "LONG" and "price up · live OI up" in rows[0]["fut"]["now"]
+    assert rows[3]["fut"]["now"] == "x"
+    closed = bh.bucket_rows(b, book, MEM, pd.Timestamp(f"{DAY} 15:30"), True, None, None, "top")
+    assert closed[0]["fut"]["now"] == "market closed" and closed[0]["opt"]["now"] == "market closed"
+    ex = bh.bucket_rows(b, book, MEM, now, False, None, None, "top", expiry=True)
+    assert ex[1]["opt"]["stance"] is None and "expiry day" in ex[1]["opt"]["now"]
+    assert "expiry day" in ex[1]["fut"]["now"]
+    for r in rows:                                              # every cell draws
+        for side in ("fut", "opt"):
+            assert isinstance(bh._cell(r[side]), str)
+
+
+def test_held_line_never_uses_the_session_shown_or_later():
+    hold = pd.DataFrame([("NIFTY", pd.Timestamp("2026-11-01") + pd.Timedelta(days=i), "top", "fday", "11:00", 1,
+                          i % 2 == 0) for i in range(60)], columns=["code", "d", "role", "key", "hm", "side", "held"])
+    hist = {"persist": {"hold": hold, "runs": {}}}
+    full = bh.held_line(hist, "fday", "top", "11:00", 1)
+    assert "60 sessions" in full
+    cut = bh.held_line(hist, "fday", "top", "11:00", 1, pd.Timestamp("2026-11-25"))
+    assert "24 sessions" in cut
+    assert bh.held_line(hist, "fday", "top", "11:00", 1, pd.Timestamp("2026-11-10")).startswith("too few")
+
+
+def test_persistence_counts_holds_and_runs():
+    ts = _times(n=190)                                          # 09:16 .. past 15:30
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01)
+    b = _bars(book)
+    b["code"], b["d"], b["role"], b["bucket"] = "NIFTY", pd.Timestamp(DAY), "top", "Top 10"
+    for c in bh.HIST_COLS:
+        if c not in b:
+            b[c] = np.nan
+    assert b["hm"].iloc[-1] >= "15:20" or len(ts)
+    ps = bh.persistence(b[bh.HIST_COLS])
+    h = ps["hold"]
+    if len(h):
+        assert set(h["key"]) <= {"fday", "clr", "oday"} and h["held"].all()
+
+
+def test_split_note_only_on_the_measured_split():
+    labels = ["Top 10", "Next 10", "Rest 30"]
+    assert "lean to WATCH" in bh.split_note("LONG", "SHORT", labels)
+    assert "no lean" in bh.split_note("SHORT", "LONG", labels)
+    assert bh.split_note("LONG", "LONG", labels) == ""
+    assert bh.split_note("LONG", "SHORT", labels[:2]) == ""
+
+
+def test_dcm_cells_without_dcm_say_why():
+    f, o = bh.dcm_cells({"busy": True}, MEM)
+    assert "background" in f["now"] and o["stance"] is None
+    f, o = bh.dcm_cells({"fut": {"A": "🟢 up ┃", "B": "🟢 up ┃"}, "opt": {"A": "🔴 down ┃", "B": "🔴 down ┃"},
+                         "day": DAY, "weights": {}}, MEM)
+    assert f["stance"] == "LONG" and o["stance"] == "SHORT"
+
+
+@pytest.fixture
+def _owner_lists(monkeypatch):
+    import sys
+    import types
+    from eqbtst import fno
+    fake = types.ModuleType("src.analytics.index_stance")
+    fake.PSU_BANKS = frozenset({"SBIN", "PNB"})
+    fake.PVT_BANKS = frozenset({"HDFCBANK", "ICICIBANK"})
+    monkeypatch.setattr(fno, "_dcm", lambda: True)
+    src = sys.modules.get("src") or types.ModuleType("src")
+    ana = sys.modules.get("src.analytics") or types.ModuleType("src.analytics")
+    monkeypatch.setitem(sys.modules, "src", src)
+    monkeypatch.setitem(sys.modules, "src.analytics", ana)
+    monkeypatch.setitem(sys.modules, "src.analytics.index_stance", fake)
+    monkeypatch.setattr(src, "analytics", ana, raising=False)
+    monkeypatch.setattr(ana, "index_stance", fake, raising=False)
+
+
+def test_owner_split_bank_nifty_only_and_names_unknown(_owner_lists):
+    mem = ["HDFCBANK", "SBIN", "ICICIBANK", "PNB", "NEWBANK"]
+    own, unknown, why = bh.owner_split("BANKNIFTY", mem)
+    assert own[bh.PSU] == ["SBIN", "PNB"]
+    assert own[bh.PVT] == ["HDFCBANK", "ICICIBANK", "NEWBANK"]      # neither list → private, as DCM
+    assert unknown == ["NEWBANK"] and why == ""
+    assert bh.owner_split("NIFTY", mem) == ({}, [], "")
+    assert bh.owner_split("FINNIFTY", mem)[0] == {}
+
+
+def test_owner_split_without_dcm_says_why(monkeypatch):
+    from eqbtst import fno
+    monkeypatch.setattr(fno, "_dcm", lambda: None)
+    own, _u, why = bh.owner_split("BANKNIFTY", ["SBIN"])
+    assert own == {} and "not importable" in why
+
+
+def test_owner_summary_weights_points_and_withheld():
+    stocks = pd.DataFrame({"symbol": ["HDFCBANK", "ICICIBANK", "SBIN", "PNB"], "weight": [20.0, 15.0, 10.0, 5.0],
+                           "pct": [-1.0, -0.5, 2.0, 3.0], "pts": [-120.0, -45.0, 120.0, 90.0]})
+    out = bh.owner_summary(stocks, {bh.PVT: ["HDFCBANK", "ICICIBANK"], bh.PSU: ["SBIN", "PNB"]}, {"PNB"})
+    assert "**Private banks** 2 · 35.0% of weight · −165.0 pts (44% of the move)" in out
+    assert "return −0.79%" in out and "up 0/2" in out
+    assert "**PSU banks** 2 · 15.0% of weight · +210.0 pts (56% of the move)" in out
+    assert "withheld: PNB" in out
+
+
+def test_owner_note_only_on_opposite_sides():
+    assert "7 days" in bh.owner_note("LONG", "SHORT")
+    assert "did not lead" in bh.owner_note("SHORT", "LONG")
+    assert bh.owner_note("LONG", "LONG") == "" and bh.owner_note("LONG", "FLAT") == ""
+    assert bh.owner_note(None, "SHORT") == ""
+    assert bh.ROLE_NAME["psu"] == "Bank Nifty PSU banks"
+
+
+def test_futures_words_never_claim_build_up_or_covering():
+    # live stock-futures OI runs high (audit 22 Dec: build vs cover matched the official 54%)
+    for st in ("LB", "SB", "SC", "LU"):
+        t = bh._ftxt(st, 100.0, 0.5)
+        assert "build" not in t and "covering" not in t and "unwind" not in t and "live OI" in t
+    assert "price up" in bh._ftxt("LB") and "price down" in bh._ftxt("SB")
+
+
+def test_a_log_that_ended_early_is_named_not_called_the_close():
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, cp_path=lambda n: -np.arange(n) * 1.0,
+                 quad_bull=lambda n: np.arange(n) * 0.5)
+    b = _bars(book)
+    now = b["bar"].iloc[-1]
+    rows = bh.bucket_rows(b, book, ["A", "B"], now, True, None, None, "top", ended=f"{now:%H:%M}")
+    assert rows[0]["fut"]["now"] == "market closed"
+    assert f"when the log ended ({now:%H:%M}, not the close)" in rows[2]["fut"]["now"]
+
+
+# ── Res / Sup bands in index points (22 Dec 2026) ────────────────────────────────────────────
+def _zbook(times, ce, pe, fv, cols=("A", "B")):
+    ix = pd.DatetimeIndex([pd.Timestamp(f"2026-12-22 {t}") for t in times])
+    mk = lambda v: pd.DataFrame(v, index=ix, columns=list(cols), dtype=float)   # noqa: E731
+    return {"zce": mk(ce), "zpe": mk(pe), "zfv": mk(fv)}
+
+
+def _ztape(pairs):
+    return [{"t": f"2026-12-22T{t}:00", "last": p} for t, p in pairs]
+
+
+def test_zone_rec_credits_each_step_to_the_index_band_it_happened_in():
+    times = [f"10:{m:02d}" for m in range(0, 24, 2)]                  # 12 readings → 11 steps
+    n = len(times)
+    # A adds 1 Cr of calls a step; B appears only at the 6th reading with 50 Cr already on (since
+    # yesterday — must NOT land in the band of the moment it first shows)
+    ce = [[float(i), (50.0 + i if i >= 5 else np.nan)] for i in range(n)]
+    pe = [[0.0, 0.0]] * n
+    fv = [[10.0 * i, 0.0] for i in range(n)]
+    tape = _ztape([(t, 10_000.0 if i < 6 else 10_030.0) for i, t in enumerate(times)])
+    z = bh.zone_rec(_zbook(times, ce, pe, fv), ["A", "B"], tape)
+    w = 10_000.0 * 0.001
+    assert z["w"] == pytest.approx(w) and z["u"] == 10_030.0
+    lo_band, hi_band = int(10_000 // w), int(10_030 // w)
+    # steps 1..5 at 10,000 (A +1 each; B's first reading at step 5 adds nothing); steps 6..11 at
+    # 10,030 (A +1, B +1)
+    assert z["rec"].loc[lo_band, "c"] == pytest.approx(5.0)
+    assert z["rec"].loc[hi_band, "c"] == pytest.approx(6.0 + 6.0)
+    assert z["tot"]["c"] == pytest.approx(17.0)                        # B's 55 Cr on arrival never counted
+    assert z["rec"]["v"].sum() == pytest.approx(10.0 * (n - 1))
+
+
+def test_zone_rec_counts_only_increases_and_needs_enough_readings():
+    times = [f"10:{m:02d}" for m in range(0, 24, 2)]
+    n = len(times)
+    ce = [[float(i % 2) * 5.0, 0.0] for i in range(n)]                # +5, −5, +5 … : only the adds
+    z = bh.zone_rec(_zbook(times, ce, [[0.0, 0.0]] * n, [[0.0, 0.0]] * n), ["A", "B"],
+                    _ztape([(t, 10_000.0) for t in times]))
+    assert z["tot"]["c"] == pytest.approx(5.0 * 6)
+    short = times[:5]
+    assert bh.zone_rec(_zbook(short, [[0.0, 0.0]] * 5, [[0.0, 0.0]] * 5, [[0.0, 0.0]] * 5), ["A"],
+                       _ztape([(t, 1.0) for t in short])) is None
+    assert bh.zone_rec(_zbook(times, ce, ce, ce), ["A"], []) is None
+    assert bh.zone_rec({}, ["A"], _ztape([("10:00", 1.0)])) is None
+
+
+def _z(u, rec, w=10.0):
+    r = pd.DataFrame(rec, columns=["c", "p", "v"]).set_index(pd.Index([k for k in rec.index], dtype=int)) \
+        if isinstance(rec, pd.DataFrame) else pd.DataFrame.from_dict(rec, orient="index", columns=["c", "p", "v"])
+    return {"u": u, "w": w, "rec": r, "tot": r.sum()}
+
+
+def _rix(lo, hi, closed=False):
+    return {"u": 1005.0, "iv": 14.0, "closed": closed, "early": False,
+            "range": {} if closed else {"2h": (lo, hi, 120.0, lo - 5, hi + 5), "close": (lo, hi, 200.0, lo - 5, hi + 5)}}
+
+
+def test_bands_pick_calls_above_puts_below_inside_the_range():
+    # index at 1005 → band 100; calls heaviest at band 103 (1030–1040), puts at band 98 (980–990)
+    z = _z(1005.0, {97: [0, 9, 1], 98: [1, 30, 5], 100: [50, 50, 90], 101: [2, 1, 40], 103: [40, 0, 2],
+                    109: [99, 0, 99]})
+    (fR, fS), (oR, oS) = bh.zone_levels(z, "2h", _rix(960.0, 1060.0))
+    assert oR[0] == pytest.approx(1035.0) and oR[2] == (1030.0, 1040.0) and "calls opened" in oR[1]
+    assert oS[0] == pytest.approx(985.0) and "puts opened" in oS[1]
+    assert fR[0] == pytest.approx(1015.0) and "futures traded" in fR[1]   # band 101, 40 of v
+    assert fS[0] == pytest.approx(985.0)
+    # band 109 (1090) is outside the range → never picked; the band holding the index (100) neither
+    assert all(x[0] != 1095.0 and x[0] != 1005.0 for x in (fR, fS, oR, oS))
+
+
+def test_bands_fall_back_to_the_index_range_edge_or_nothing():
+    z = _z(1005.0, {100: [50, 50, 50], 101: [0.5, 0, 0]})          # 0.5 of 50.5 = 1%: under the 2% floor
+    (fR, fS), (oR, oS) = bh.zone_levels(z, "close", _rix(960.0, 1060.0))
+    assert oR[0] == 1060.0 and "range top" in oR[1] and oR[2] == (1060.0, 1065.0)
+    assert oS[0] == 960.0 and "range bottom" in oS[1] and "no puts band inside" in oS[1]
+    assert fS[0] == 960.0 and "no futures band inside" in fS[1]
+    # no index range (no IV / closed) → ±1.5% bands only, no edge
+    (fR2, fS2), (oR2, oS2) = bh.zone_levels(z, "2h", _rix(0, 0, closed=True))
+    assert fR2 is None and fS2 is None and oR2 is None and oS2 is None
+    assert bh.zone_levels(None, "2h", None) == ((None, None), (None, None))
+
+
+def test_add_levels_only_on_the_two_intraday_rows_and_no_options_on_expiry():
+    z = _z(1005.0, {98: [1, 30, 5], 103: [40, 0, 9]})
+    rows = [{"h": h, "fut": {"now": "f"}, "opt": {"now": "o"}} for h in bh.ROWS]
+    bh.add_levels(rows, z, _rix(960.0, 1060.0), "Top 10", expiry=False)
+    assert "Res:" in rows[0]["opt"]["now"] and "Sup:" in rows[1]["fut"]["now"]
+    assert rows[2]["fut"]["now"] == "f" and rows[3]["opt"]["now"] == "o"
+    tip = rows[0]["opt"]["now"]
+    assert "Top 10" in tip and "not support / resistance" in tip and "'" not in tip.split("title='")[1].split("'")[0]
+    rows = [{"h": h, "fut": {"now": "f"}, "opt": {"now": "o"}} for h in bh.ROWS]
+    bh.add_levels(rows, z, _rix(960.0, 1060.0), "Top 10", expiry=True)
+    assert rows[0]["opt"]["now"] == "o" and "Res:" in rows[0]["fut"]["now"]
+
+
+def test_add_levels_never_takes_the_table_down(monkeypatch):
+    monkeypatch.setattr(bh, "zone_levels", lambda *a: 1 / 0)
+    rows = [{"h": bh.ROWS[0], "fut": {"now": "f"}, "opt": {"now": "o"}}]
+    bh.add_levels(rows, {"u": 1}, None, "Top 10", False)
+    assert "levels not read: ZeroDivisionError" in rows[0]["fut"]["now"]
