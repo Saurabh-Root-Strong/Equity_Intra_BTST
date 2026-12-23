@@ -897,6 +897,54 @@ def add_levels(rows: list, z: dict | None, r: dict | None, bk: str, expiry: bool
     return rows
 
 
+# ── the index since each call (user, 23 Dec 2026: Index F&O's "Since 10:20: ▼ 14 pts · with the call") ──
+def since_path(code: str, day: dt.date, tape: list | None, now) -> list:
+    """[(time, index level)] behind the 'Since HH:MM' lines — the SAME log Index F&O measures from (the
+    index's options log), so one start time gives one number on both pages; this page's own index tape
+    only when that log is missing or fell short. Never a mix: the logs' clocks differ, and one move read
+    from each differed by up to ~20 pts on Nifty / ~40 on Bank Nifty (14–23 Dec 2026).
+    The stances are as of `now` (the last stock F&O reading): a path running more than STALE_MIN past it
+    (that log stopped) is cut there; one ending more than STALE_MIN before it says nothing."""
+    from . import fno_master as fm
+    chain = []
+    try:
+        from . import index_fno as f
+        from . import opt_outlook as oo
+        _rows, L = oo.rows_for(code, day, oo.history(), None)
+        chain = f.chain_log(code, day, L["prim"]) if L and L.get("prim") else []
+    except Exception:                                        # noqa: BLE001 - the page's own tape is left
+        chain = []
+    own = []
+    for e in tape or []:
+        t = pd.Timestamp(e["t"])
+        own.append({"t": t.tz_localize(None) if t.tz is not None else t, "s": e.get("last")})
+    path = fm.index_path(chain, own)
+    if not path or now is None:
+        return path
+    now, lim = pd.Timestamp(now), pd.Timedelta(minutes=STALE_MIN)
+    if path[-1][0] > now + lim:
+        path = [x for x in path if x[0] <= now]
+    return path if path and path[-1][0] >= now - lim else []
+
+
+def add_since(rows: list, path: list) -> list:
+    """Index F&O's own line (fno_master.since_html) under the Now cells of the two intraday rows (in
+    place). It draws nothing for a row without a call: closed, a log gap, stock expiry day's options."""
+    from . import fno_master as fm
+    for row in rows:
+        if row["h"] not in ZONE_ROWS:
+            continue
+        for k in ("fut", "opt"):
+            if row.get(k) is None:
+                continue
+            try:
+                html = fm.since_html(row[k], path)
+            except Exception as exc:                         # noqa: BLE001 - one bad cell, not the table
+                html = f"<div style='opacity:.6;font-size:0.76rem'>move not read: {type(exc).__name__}</div>"
+            row[k]["now"] = row[k].get("now", "") + html
+    return rows
+
+
 # ── page ─────────────────────────────────────────────────────────────────────────────────────
 INFO = {
     "Next 1–2 hours": "Futures: the bucket's last 60 min — its index-weighted futures price move (the side) and "
@@ -922,6 +970,9 @@ HELP = (
     "(a turn counts after 10 min, times are when the screen could first show it, the strip is the day "
     "bar by bar). These are DESCRIPTIONS of what the bucket is doing — see the measured results "
     "below before trading a row.\n\n"
+    "**Since HH:MM** = how far the INDEX (not the bucket) has moved since that row's stance came on screen, "
+    "same log and arithmetic as Index F&O. 'With the call' = it moved the stance's way so far; it is what "
+    "happened, not what comes next.\n\n"
     "**Live stock-futures OI is provisional**: NSE's live count runs HIGH (audited 22 Dec against NSE's "
     "end-of-day file, 41 sessions x 4 indices: the day's OI change agreed in sign on 61% of stocks; "
     "official OI fell on 47% of stock-days, live on 8%). So the futures cells name the PRICE side and "
@@ -978,6 +1029,10 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
     expiry = bool(snap.get("is_expiry"))
     # Res / Sup bands (in index points) only while the session runs — as on Index F&O, a closed row has none
     rix = None if closed else index_read(snap.get("code", ""), day)
+    try:                                                     # a finished day keeps its line: the move to the close
+        path = since_path(snap.get("code", ""), day, tape, now)
+    except Exception:                                        # noqa: BLE001 - the tables draw without it
+        path = []
 
     def one(bk: str, mem_all: list, role: str, header_bg: str = fo.HEADER_BG):
         mem = [s_ for s_ in mem_all if s_ not in held_out]
@@ -991,6 +1046,7 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
             except Exception:                                # noqa: BLE001 - the table draws without bands
                 z = None
             add_levels(rows, z, rix, bk, expiry)
+        add_since(rows, path)
         _table(st, bk, mem, rows, header_bg)
         return (rows[1]["fut"] or {}).get("stance")
 

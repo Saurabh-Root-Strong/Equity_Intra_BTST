@@ -371,3 +371,64 @@ def test_add_levels_never_takes_the_table_down(monkeypatch):
     rows = [{"h": bh.ROWS[0], "fut": {"now": "f"}, "opt": {"now": "o"}}]
     bh.add_levels(rows, {"u": 1}, None, "Top 10", False)
     assert "levels not read: ZeroDivisionError" in rows[0]["fut"]["now"]
+
+
+# ── 'Since HH:MM: ▼ 14 pts · with the call' (23 Dec 2026) ────────────────────────────────────
+def _srow(stance, hm="10:20"):
+    since = pd.Timestamp(f"2026-12-22 {hm}") if hm else None
+    return {"stance": stance, "now": "n", "track": {"since": since}}
+
+
+def _chain(monkeypatch, rows, boom=False):
+    from eqbtst import index_fno as f, opt_outlook as oo
+    monkeypatch.setattr(oo, "history", lambda: {})
+    monkeypatch.setattr(oo, "rows_for", (lambda *a, **k: 1 / 0) if boom else (lambda *a, **k: ([], {"prim": "e"})))
+    monkeypatch.setattr(f, "chain_log", lambda *a: rows)
+
+
+_SD = dt.date(2026, 12, 22)
+_C = [{"t": f"2026-12-22T10:{m:02d}:00", "u": 25_000.0 - m} for m in range(0, 60)]
+_T = _ztape([(f"10:{m:02d}", 30_000.0 + m) for m in range(0, 60)])
+
+
+def test_since_path_is_index_fnos_log_and_the_tape_only_as_fallback(monkeypatch):
+    now = pd.Timestamp("2026-12-22 10:58")
+    _chain(monkeypatch, _C)
+    assert all(u < 26_000 for _t, u in bh.since_path("NIFTY", _SD, _T, now))
+    for rows, boom in (([], False), (_C[:20], False), (_C, True)):       # missing / stopped / not readable
+        _chain(monkeypatch, rows, boom)
+        p = bh.since_path("NIFTY", _SD, _T, now)
+        assert len(p) == 60 and all(u >= 30_000 for _t, u in p)
+    _chain(monkeypatch, [])
+    assert bh.since_path("NIFTY", _SD, [], now) == []
+
+
+def test_since_path_stays_with_the_time_the_stances_are_from(monkeypatch):
+    _chain(monkeypatch, _C)
+    p = bh.since_path("NIFTY", _SD, _T, pd.Timestamp("2026-12-22 10:30"))  # stock F&O log stopped 10:30
+    assert p[-1][0] == pd.Timestamp("2026-12-22 10:30")
+    p = bh.since_path("NIFTY", _SD, _T, pd.Timestamp("2026-12-22 10:55"))  # a few minutes fresher: kept
+    assert p[-1][0] == pd.Timestamp("2026-12-22 10:59")
+    assert bh.since_path("NIFTY", _SD, _T, pd.Timestamp("2026-12-22 11:30")) == []   # index price 31 min old
+
+
+def test_since_line_on_the_two_intraday_rows_judged_per_side():
+    path = [(pd.Timestamp("2026-12-22 10:19"), 25_000.0), (pd.Timestamp("2026-12-22 11:10"), 24_986.0)]
+    rows = [{"h": h, "fut": _srow("SHORT"), "opt": _srow("LONG")} for h in bh.ROWS]
+    bh.add_since(rows, path)
+    for r in rows[:2]:
+        assert "Since 10:20:" in r["fut"]["now"] and "▼ 14 pts" in r["fut"]["now"]
+        assert "with the call" in r["fut"]["now"] and "against the call" in r["opt"]["now"]
+    assert all(r[k]["now"] == "n" for r in rows[2:] for k in ("fut", "opt"))
+    # no call → no line: closed / not read, a log gap now, no index path
+    for cell, p in ((_srow(None), path), (_srow("SHORT", None), path), ({"stance": None, "now": "n"}, path),
+                    (_srow("SHORT"), [])):
+        row = [{"h": bh.ROWS[0], "fut": cell, "opt": None}]
+        assert bh.add_since(row, p)[0]["fut"]["now"] == "n"
+
+
+def test_since_line_failure_stays_in_its_cell(monkeypatch):
+    from eqbtst import fno_master as fm
+    monkeypatch.setattr(fm, "since_html", lambda *a: 1 / 0)
+    rows = [{"h": bh.ROWS[0], "fut": _srow("SHORT"), "opt": _srow("LONG")}]
+    assert "move not read: ZeroDivisionError" in bh.add_since(rows, [1])[0]["fut"]["now"]

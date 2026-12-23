@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import datetime as dt
 
+import pandas as pd
+
 from . import fut_outlook as fo
 from . import oi_levels as lvl
 from . import opt_outlook as oo
@@ -79,6 +81,66 @@ def _level(lv: dict | None, h: str | None, fz: dict | None = None) -> tuple:
     return fl, ol
 
 
+def index_path(chain: list | None, fut: list | None) -> list:
+    """[(time, index level)] of the session from ONE log. The two logs hold the same index, but the
+    futures log's clock runs ~30 s behind the options log's (22–23 Dec 2026: Bank Nifty up to 177 pts
+    apart at 'the same' second, no bias), so a move is never taken from one log to the other. The
+    options log is the denser one; the futures log is used when that one is missing, or stopped /
+    started more than STALE_MIN minutes short of it."""
+    def path(rows, key):
+        out = []
+        for r in rows or []:
+            try:
+                t, u = pd.Timestamp(r["t"]), float(r.get(key) or 0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if u > 0 and dt.time(9, 15) <= t.time() <= dt.time(15, 30):      # NaN fails u > 0
+                out.append((t, u))
+        return sorted(out)
+    c, f = path(chain, "u"), path(fut, "s")
+    if not c or not f:
+        return c or f
+    lim = pd.Timedelta(minutes=fo.STALE_MIN)
+    return f if f[-1][0] - c[-1][0] > lim or c[0][0] - f[0][0] > lim else c
+
+
+def since_call(r: dict | None, path: list) -> dict | None:
+    """The index from the moment the row's stance came on screen (the 'since HH:MM' of its Stance
+    cell = when it was CONFIRMED, not backdated to its first read) to the last reading. None when the
+    row has no call, a log gap runs now, or nothing was read within STALE_MIN before the call."""
+    tr = (r or {}).get("track") or {}
+    t0 = tr.get("since")
+    if not (r or {}).get("stance") or t0 is None or tr.get("daily") or not path:
+        return None
+    before = [x for x in path if x[0] <= t0]
+    if not before or t0 - before[-1][0] > pd.Timedelta(minutes=fo.STALE_MIN):
+        return None
+    u0 = before[-1][1]
+    after = [x for x in path if x[0] > t0]
+    t1, u1 = after[-1] if after else before[-1]
+    mv = [u - u0 for _t, u in after] + [0.0]
+    return {"t0": t0, "u0": u0, "t1": t1, "u1": u1, "pts": u1 - u0, "pct": (u1 / u0 - 1) * 100,
+            "up": max(mv), "dn": min(mv), "stance": r["stance"]}
+
+
+def since_html(r: dict | None, path: list) -> str:
+    """'Since 10:20: ▼ 45 pts (−0.18%) · with the call' — the line under Res / Sup (user, 23 Dec 2026)."""
+    m = since_call(r, path)
+    if not m:
+        return ""
+    n = round(m["pts"])
+    side = {"LONG": 1, "SHORT": -1}.get(m["stance"], 0)
+    mv = (f"<b style='color:{'#a5d6a7' if n > 0 else '#ef9a9a'}'>{'▲' if n > 0 else '▼'} {abs(n):,} pts</b> "
+          f"({m['pct']:+.2f}%)" if n else "<b>0 pts</b>")
+    word = "" if not n or not side else (" · with the call" if n * side > 0 else " · against the call")
+    tip = (f"Index {m['u0']:,.1f} when {m['stance']} came on screen at {m['t0']:%H:%M} → {m['u1']:,.1f} at "
+           f"{m['t1']:%H:%M}. Furthest since then: ▲ {m['up']:,.0f} / ▼ {abs(m['dn']):,.0f} pts. Index points on both "
+           "sides (like Res / Sup), not futures or premium points; costs not taken off. It restarts "
+           "when the stance turns. What has happened, not what comes next.")
+    return (f"<div title='{fo._tip(tip)}' style='cursor:help;margin-top:4px;font-size:0.82rem;line-height:1.45'>"
+            f"Since {m['t0']:%H:%M}: {mv}{word}</div>")
+
+
 def _stance(r: dict | None, none_word: str) -> str:
     return fo.stance_html(r) if r else f"<span style='opacity:.55'>— {none_word}</span>"
 
@@ -90,6 +152,7 @@ def _now(r: dict | None) -> str:
 def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None = None) -> None:
     """`fut_rows` come already cut by the page's ⏱ timer; `upto` ('HH:MM') cuts the options logs
     at the same minute, so both sides show the same moment."""
+    from . import index_fno as f
     fh, oh = fo.history(), oo.history()
     frows = fo.rows_for(code, fut_rows or [], day, fh) if fut_rows else []
     orows, L = oo.rows_for(code, day, oh, upto)
@@ -98,10 +161,14 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     except Exception as exc:                                 # noqa: BLE001 - the table still draws
         lv = {"err": f"{type(exc).__name__}: {exc}"[:120]}
     try:
-        from . import index_fno as f
         fz = lvl.fut_zones(f.fut_clean(fut_rows or [], day), day)
     except Exception:                                        # noqa: BLE001
         fz = None
+    try:
+        ch = f.chain_log(code, day, L["prim"]) if L and L.get("prim") else []
+        path = index_path(f.rewind(ch, upto) if upto and ch else ch, fut_rows)
+    except Exception:                                        # noqa: BLE001 - the table still draws
+        path = []
     rows = master(frows, orows)
     st.markdown("**F&O trade horizon** — the futures and options tables' Stance and Now, side by side",
                 help=HELP)
@@ -119,6 +186,8 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
         nf = "options only" if r["h"] == "To expiry" else "no futures read"
         no = "no options read"
         fl, ol = _level(lv, LEVEL_ROWS.get(r["h"]), fz)
+        if r["h"] in LEVEL_ROWS:                             # how far the index went since each call
+            fl, ol = fl + since_html(r["fut"], path), ol + since_html(r["opt"], path)
         cells.append(
             f"<tr><td style='{td};cursor:help' title='{fo._tip(INFO.get(r['h'], ''))}'><b>{r['h']}</b> "
             "<span style='opacity:.6'>ⓘ</span></td>"
