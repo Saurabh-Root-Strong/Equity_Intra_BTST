@@ -126,3 +126,9 @@ def test_since_line_sits_under_the_two_intraday_rows_only(monkeypatch):
     fm.render(st, "NIFTY", DAY, [{"t": str(t), "s": u, "F": {}} for t, u in P])
     html = next(x for x in st.out if "<table" in x)
     assert html.count("Since 10:20:") == 4 and html.count("▼ 45 pts") == 4        # fut + opt, 2 rows
+    # the index level: last line of the Now cell, right below 'Since', in the 1–2 hour row only
+    assert html.count("Index <b>25,325</b>") == 2
+    row1 = html[html.index("<b>Next 1–2 hours</b>"):html.index("<b>Rest of today</b>")]
+    cells = row1.split("<td ")
+    assert "Index <b>" not in cells[1] + cells[3] and row1.count("Index <b>") == 2
+    assert all(c.index("Since 10:20:") < c.index("Index <b>") for c in (cells[2], cells[4]))

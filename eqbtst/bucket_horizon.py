@@ -881,8 +881,102 @@ def index_read(code: str, day: dt.date) -> dict | None:
         return None
 
 
-def add_levels(rows: list, z: dict | None, r: dict | None, bk: str, expiry: bool) -> list:
-    """Res / Sup under the Now cells of the Next 1–2 hours and Rest of today rows (in place)."""
+# ── Entry zone / Exit zone / SL of a bucket's call (user, 23 Dec 2026: "same index, since, entry exit
+# zone apply in Index Management as well") — Index F&O's own lines (call_plan.zones / html) on the bucket's
+# bands. LOCKED like there: bands, index range and index price are all cut at the minute the bucket's stance
+# was confirmed, so the SL never slides away with the price.
+# MEASURED (scratchpad bh/plan_study.py, this code on every confirmed bucket call before 15:00; 32 dates
+# 15 Oct–22 Dec x 4 indices x every bucket; outcome = the index, 2 h or to the close; 90% ranges resample
+# whole dates): 6,717 plans (many overlap: buckets of one index share its path). Median risk 27 bp vs room
+# to the exit 19 bp — exits come first more often because they are nearer, not because the call is right.
+PLAN_MEASURED = ("MEASURED 23 Dec 2026 on these bucket calls (32 dates, 4 indices, every bucket, about 6,700 plans, many "
+                 "overlapping): no edge. Taken at the call price: exit zone first 47 in 100, SL first 28, neither in "
+                 "time 25, average -0.4 bp before costs (range -1.5 to +0.8); the SL was the further one (typical "
+                 "risk 27 bp for 19 bp of room). Waiting for the entry zone: filled 52 in 100, then SL first 67 and "
+                 "exit zone 15, average -1.6 bp (-2.7 to -0.6) - worse than not waiting. It bounds the loss; "
+                 "it does not make the call right.")
+
+
+def upto_call(book: dict, tape: list | None, t0) -> tuple:
+    """(book, tape) as they stood at t0 — only what zone_rec reads."""
+    out = {}
+    for key, _c in _ZCOL:
+        fr = book.get(key)
+        if fr is not None and len(fr):
+            out[key] = fr[_naive(fr.index) <= t0]
+    tp = []
+    for e in tape or []:
+        t = pd.Timestamp(e["t"])
+        if (t.tz_localize(None) if t.tz is not None else t) <= t0:
+            tp.append(e)
+    return out, tp
+
+
+class CallPlans:
+    """Zones at a call time, for every bucket of one redraw: what depends on the time only (index range,
+    log cuts) is read once per call time. `at(mem, t0, h, side)` → {'fut', 'opt', 'early'}."""
+
+    def __init__(self, code: str, day: dt.date, book: dict, tape: list | None, path: list):
+        self.book, self.tape, self.path = book, tape, path
+        self._t: dict = {}
+        self._z: dict = {}
+        try:
+            from . import index_fno as f
+            from . import opt_outlook as oo
+            _rows, L = oo.rows_for(code, day, oo.history(), None)
+            self.prim, self.bars = (L or {}).get("prim"), (L or {}).get("b")
+            self.chain = f.chain_log(code, day, self.prim) if self.prim else []
+        except Exception:                                    # noqa: BLE001 - bands within ±1.5% are left
+            self.prim, self.bars, self.chain = None, None, []
+
+    def _at(self, t0) -> tuple:
+        if t0 not in self._t:
+            from . import call_plan as cp
+            b = self.bars[self.bars["bar"] <= t0] if self.bars is not None and len(self.bars) else None
+            try:
+                rd = olv.read(cp.cut(self.chain, t0), b, self.prim)
+            except Exception:                                # noqa: BLE001
+                rd = None
+            if rd and t0 - rd["t"] > pd.Timedelta(minutes=STALE_MIN):
+                rd = None                                    # that log had stopped: an old range is not this call's
+            before = [u for t, u in self.path if t <= t0]
+            self._t[t0] = (rd, *upto_call(self.book, self.tape, t0), before[-1] if before else None)
+        return self._t[t0]
+
+    def at(self, mem: list, t0, h: str, side: int) -> dict:
+        from . import call_plan as cp
+        rd, book, tape, u = self._at(t0)
+        key = (tuple(mem), t0)
+        if key not in self._z:
+            z = zone_rec(book, mem, tape)
+            # above / below = against the price the ✓ / ✗ marks and the points are read from (one log)
+            self._z[key] = dict(z, u=u) if z and u else z
+        fut, opt = zone_levels(self._z[key], h, rd)
+        return {"fut": cp.zones(side, *fut), "opt": cp.zones(side, *opt), "early": bool(rd and rd.get("early"))}
+
+
+def plan_html(cell: dict, k: str, h: str, mem: list, plans: CallPlans | None, bk: str) -> str:
+    """The three lines for a LONG / SHORT cell; '' = no call, or zones not readable (Res / Sup stay)."""
+    from . import call_plan as cp
+    c = cp.call_of(cell)
+    if c is None or plans is None or not plans.path:
+        return ""
+    try:
+        side, t0 = c
+        P = plans.at(mem, t0, h, side)
+        what = ("where its stock futures TRADED most" if k == "fut" else
+                "where its stock calls (above) / puts (below) were opened most")
+        z = dict(P[k], src=f"{bk}, bands of the INDEX price {what} up to then. {P[k]['src']}")
+        # call_plan's evidence is about the index's own futures / options calls: these are the buckets'
+        return cp.html(z, plans.path, t0, P["early"]).replace(olv._plain(cp.MEASURED), olv._plain(PLAN_MEASURED))
+    except Exception:                                        # noqa: BLE001 - Res / Sup are left
+        return ""
+
+
+def add_levels(rows: list, z: dict | None, r: dict | None, bk: str, expiry: bool,
+               mem: list | None = None, plans: CallPlans | None = None) -> list:
+    """Under the Now cells of the Next 1–2 hours and Rest of today rows (in place): a LONG / SHORT →
+    Entry zone / Exit zone / SL set at the call; FLAT or no stance → the live Res / Sup."""
     for row in rows:
         h = ZONE_ROWS.get(row["h"])
         if not h:
@@ -892,7 +986,8 @@ def add_levels(rows: list, z: dict | None, r: dict | None, bk: str, expiry: bool
         except Exception as exc:                             # noqa: BLE001 - one bad cell, not the table
             fl = ol = f"<div style='opacity:.6;font-size:0.76rem'>levels not read: {type(exc).__name__}</div>"
         for k, html in (("fut", fl), ("opt", ol)):
-            if html and row.get(k) is not None:
+            if row.get(k) is not None:
+                html = plan_html(row[k], k, h, mem or [], plans, bk) or html
                 row[k]["now"] = row[k].get("now", "") + html
     return rows
 
@@ -945,6 +1040,17 @@ def add_since(rows: list, path: list) -> list:
     return rows
 
 
+def add_index(rows: list, path: list) -> list:
+    """'Index 25,460 at 13:12', last line of the Next 1–2 hours Now cells, as on Index F&O (in place)."""
+    from . import fno_master as fm
+    for row in rows:
+        if row["h"] == ROWS[0]:
+            for k in ("fut", "opt"):
+                if row.get(k) is not None:
+                    row[k]["now"] = row[k].get("now", "") + fm.index_line(path)
+    return rows
+
+
 # ── page ─────────────────────────────────────────────────────────────────────────────────────
 INFO = {
     "Next 1–2 hours": "Futures: the bucket's last 60 min — its index-weighted futures price move (the side) and "
@@ -970,6 +1076,12 @@ HELP = (
     "(a turn counts after 10 min, times are when the screen could first show it, the strip is the day "
     "bar by bar). These are DESCRIPTIONS of what the bucket is doing — see the measured results "
     "below before trading a row.\n\n"
+    "**Entry zone / Exit zone / SL** (LONG or SHORT, while the session runs): index levels fixed when that "
+    "row's stance came on screen and kept until it turns. LONG: entry = the band below, exit = the band "
+    "above, SL = below the entry zone; SHORT the other way round. FLAT shows the live Res / Sup. "
+    "Measured on 32 dates (about 6,700 plans): no edge — at the call price the exit "
+    "came first 47 in 100, the SL 28 (the exit is usually nearer), −0.4 bp on average before costs; WAITING for "
+    "the entry zone did worse (then SL first 67, exit 15, −1.6 bp). Use it to size the loss, not as a reason to trade.\n\n"
     "**Since HH:MM** = how far the INDEX (not the bucket) has moved since that row's stance came on screen, "
     "same log and arithmetic as Index F&O. 'With the call' = it moved the stance's way so far; it is what "
     "happened, not what comes next.\n\n"
@@ -1033,6 +1145,7 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
         path = since_path(snap.get("code", ""), day, tape, now)
     except Exception:                                        # noqa: BLE001 - the tables draw without it
         path = []
+    plans = None if closed else CallPlans(snap.get("code", ""), day, book, tape, path)
 
     def one(bk: str, mem_all: list, role: str, header_bg: str = fo.HEADER_BG):
         mem = [s_ for s_ in mem_all if s_ not in held_out]
@@ -1045,8 +1158,8 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
                 z = zone_rec(book, mem, tape)
             except Exception:                                # noqa: BLE001 - the table draws without bands
                 z = None
-            add_levels(rows, z, rix, bk, expiry)
-        add_since(rows, path)
+            add_levels(rows, z, rix, bk, expiry, mem, plans)
+        add_index(add_since(rows, path), path)
         _table(st, bk, mem, rows, header_bg)
         return (rows[1]["fut"] or {}).get("stance")
 

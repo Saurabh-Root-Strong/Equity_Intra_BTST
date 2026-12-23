@@ -17,6 +17,7 @@ import datetime as dt
 
 import pandas as pd
 
+from . import call_plan as cp
 from . import fut_outlook as fo
 from . import oi_levels as lvl
 from . import opt_outlook as oo
@@ -141,6 +142,27 @@ def since_html(r: dict | None, path: list) -> str:
             f"Since {m['t0']:%H:%M}: {mv}{word}</div>")
 
 
+INDEX_ROW = "Next 1–2 hours"                # the one row that shows the index level (user, 23 Dec 2026)
+
+
+def index_line(path: list) -> str:
+    """'Index 25,436 at 12:42', the last line of the Now cell, right below 'Since …' — the level
+    that line's points run to."""
+    if not path:
+        return ""
+    t, u = path[-1]
+    return (f"<div style='font-size:0.82rem;line-height:1.45'>Index <b>{u:,.0f}</b> "
+            f"<span style='opacity:.7'>at {t:%H:%M}</span></div>")
+
+
+def _call_lines(row: dict, key: str, live: str, plan: dict, path: list) -> str:
+    """What sits under a Now cell: LONG / SHORT → Entry zone / Exit zone / SL set at the call;
+    FLAT or no stance → the live Res / Sup. Then the index move since the call."""
+    c = cp.call_of(row)
+    body = cp.html(plan.get(key), path, c[1], plan.get("early", False)) if c and plan.get(key) else live
+    return body + since_html(row, path)
+
+
 def _stance(r: dict | None, none_word: str) -> str:
     return fo.stance_html(r) if r else f"<span style='opacity:.55'>— {none_word}</span>"
 
@@ -166,9 +188,18 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
         fz = None
     try:
         ch = f.chain_log(code, day, L["prim"]) if L and L.get("prim") else []
-        path = index_path(f.rewind(ch, upto) if upto and ch else ch, fut_rows)
+        ch = f.rewind(ch, upto) if upto and ch else ch
+        path = index_path(ch, fut_rows)
     except Exception:                                        # noqa: BLE001 - the table still draws
-        path = []
+        ch, path = [], []
+    over = bool(path) and path[-1][0].time() >= dt.time(15, 29)       # no entry / exit zones after the close
+
+    def plan(r: dict | None, h: str) -> dict:
+        try:
+            return {} if over else cp.at_call(r, h, f.fut_clean(fut_rows or [], day), ch, (L or {}).get("b"),
+                                              (L or {}).get("prim"), day)
+        except Exception:                                    # noqa: BLE001 - falls back to Res / Sup
+            return {}
     rows = master(frows, orows)
     st.markdown("**F&O trade horizon** — the futures and options tables' Stance and Now, side by side",
                 help=HELP)
@@ -187,7 +218,11 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
         no = "no options read"
         fl, ol = _level(lv, LEVEL_ROWS.get(r["h"]), fz)
         if r["h"] in LEVEL_ROWS:                             # how far the index went since each call
-            fl, ol = fl + since_html(r["fut"], path), ol + since_html(r["opt"], path)
+            h = LEVEL_ROWS[r["h"]]
+            fl = _call_lines(r["fut"], "fut", fl, plan(r["fut"], h), path)
+            ol = _call_lines(r["opt"], "opt", ol, plan(r["opt"], h), path)
+        if r["h"] == INDEX_ROW:
+            fl, ol = fl + index_line(path), ol + index_line(path)
         cells.append(
             f"<tr><td style='{td};cursor:help' title='{fo._tip(INFO.get(r['h'], ''))}'><b>{r['h']}</b> "
             "<span style='opacity:.6'>ⓘ</span></td>"

@@ -249,6 +249,21 @@ def _zone_txt(x: tuple, u: float | None) -> str:
     return f"zone {lo:,.0f}–{hi:,.0f}{inside}"
 
 
+def _away(x: tuple, u: float | None, top: bool) -> str:
+    """' +63 pts' (Res) / ' −14 pts' (Sup), short enough to stay on the level's line — the room from the index now to the level (user, 23 Dec 2026: is Res / Sup a
+    target or a stop? → show the room on each side, so a poor-value entry is plain). '' when the price
+    is unknown, inside the zone (the line says so already) or past the level."""
+    if u is None or not np.isfinite(u) or x[2][0] <= u <= x[2][1]:
+        return ""
+    d = round((x[0] - u) if top else (u - x[0]))
+    return f" <b style='white-space:nowrap;font-size:0.76rem'>{'+' if top else '−'}{d:,} pts</b>" if d > 0 else ""
+
+
+ROOM_TIP = ("Not a target or a stop by itself. In a SHORT: Sup = where the fall may pause, above the Res zone = "
+            "the idea is wrong; in a LONG the other way round. + / − pts = index points from now to the level; "
+            "futures trade at a gap to the index. ")
+
+
 def _edge(rng: tuple, top: bool, what: str) -> tuple:
     """A range edge as a level: the 80% edge, its zone out to the 90% edge."""
     if len(rng) < 5:                                        # no 90% edge given: a zero-width zone
@@ -354,14 +369,14 @@ def _rs(R: tuple | None, S: tuple | None, u: float | None, tip: str, warn: str =
     Res: x (zone a–b) / Sup: y (zone c–d). Where each came from and what was measured → hover."""
     if not R and not S:
         return ""
-    def lev(x, word, col):
+    def lev(x, word, col, top):
         if not x:
             return f"<span style='opacity:.6'>{word}: —</span>"
-        return f"<b style='color:{col}'>{word}: {x[0]:,.0f}</b> <span style='opacity:.85'>({_zone_txt(x, u)})</span>"
+        return f"<b style='color:{col}'>{word}: {x[0]:,.0f}</b> <span style='opacity:.85;font-size:0.76rem'>({_zone_txt(x, u)})</span>{_away(x, u, top)}"
     w = f"<div style='opacity:.7;font-size:0.74rem'>{warn}</div>" if warn else ""
-    return (f"<div title='{_plain(tip)}' style='cursor:help;margin-top:6px;padding-top:5px;"
+    return (f"<div title='{_plain(ROOM_TIP + tip)}' style='cursor:help;margin-top:6px;padding-top:5px;"
             f"border-top:1px dashed #3a3f4b;font-size:0.82rem;line-height:1.45'>"
-            f"<div>{lev(R, 'Res', '#ef9a9a')}</div><div>{lev(S, 'Sup', '#a5d6a7')}</div>{w}</div>")
+            f"<div>{lev(R, 'Res', '#ef9a9a', True)}</div><div>{lev(S, 'Sup', '#a5d6a7', False)}</div>{w}</div>")
 
 
 def _src(R, S) -> str:

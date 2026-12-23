@@ -432,3 +432,76 @@ def test_since_line_failure_stays_in_its_cell(monkeypatch):
     monkeypatch.setattr(fm, "since_html", lambda *a: 1 / 0)
     rows = [{"h": bh.ROWS[0], "fut": _srow("SHORT"), "opt": _srow("LONG")}]
     assert "move not read: ZeroDivisionError" in bh.add_since(rows, [1])[0]["fut"]["now"]
+
+
+# ── Entry zone / Exit zone / SL of a bucket's call + the index level (23 Dec 2026) ───────────
+def _plan_setup(monkeypatch, chain=(), boom=False):
+    """30 readings 10:00–10:58 at 10,000 then 10,030 / 9,970: calls added high, puts added low."""
+    _chain(monkeypatch, list(chain), boom)
+    times = [f"10:{m:02d}" for m in range(0, 60, 2)]
+    px = [10_005.0 if i < 5 else 10_035.0 if i < 10 else 9_975.0 if i < 15 else 10_005.0 for i in range(30)]
+    up = lambda a, b: [[float(max(0, min(i, b) - a)), 0.0] for i in range(30)]                 # noqa: E731
+    book = _zbook(times, up(4, 9), up(9, 14), [[float(i), 0.0] for i in range(30)])
+    return book, _ztape(list(zip(times, px)))
+
+
+def _path(tape):
+    return [(pd.Timestamp(e["t"]), e["last"]) for e in tape]
+
+
+def test_plan_is_locked_at_the_call_and_mirrored_by_side(monkeypatch):
+    book, tape = _plan_setup(monkeypatch)
+    t0 = pd.Timestamp("2026-12-22 10:40")
+    plans = bh.CallPlans("NIFTY", _SD, book, tape, _path(tape))
+    a, b = plans.at(["A"], t0, "2h", 1)["opt"], plans.at(["A"], t0, "2h", -1)["opt"]
+    assert a["entry"] == b["exit"] and a["exit"] == b["entry"]
+    assert a["entry"][1] < 10_005 < a["exit"][0] and a["sl"] == a["entry"][0] and b["sl"] == b["entry"][1]
+    # everything AFTER the call changes: the zones do not
+    late = {k: v.copy() for k, v in book.items() if isinstance(v, pd.DataFrame)}
+    for k in late:
+        late[k].loc[bh._naive(late[k].index) > t0] += 9_999.0
+    tp2 = [e if pd.Timestamp(e["t"]) <= t0 else dict(e, last=9_000.0) for e in tape]
+    assert bh.CallPlans("NIFTY", _SD, late, tp2, _path(tp2)).at(["A"], t0, "2h", 1) == plans.at(["A"], t0, "2h", 1)
+
+
+def test_long_short_cells_get_the_plan_flat_keeps_res_sup(monkeypatch):
+    book, tape = _plan_setup(monkeypatch)
+    plans = bh.CallPlans("NIFTY", _SD, book, tape, _path(tape))
+    z = bh.zone_rec(book, ["A"], tape)
+    rows = [{"h": h, "fut": _srow("FLAT", "10:40"), "opt": _srow("SHORT", "10:40")} for h in bh.ROWS]
+    bh.add_levels(rows, z, None, "Top 10", False, ["A"], plans)
+    for r in rows[:2]:
+        assert "Res:" in r["fut"]["now"] and "Entry zone" not in r["fut"]["now"]
+        o = r["opt"]["now"]
+        assert all(w in o for w in ("Entry zone:", "Exit zone:", "SL:", "above")) and "Res:" not in o
+        tip = o.split("title='")[1].split("'")[0]                       # the buckets' own evidence, whole hover
+        assert "Top 10, bands of the INDEX price" in tip and "6,700 plans" in tip and "1,600 plans" not in tip
+    assert rows[2]["opt"]["now"] == rows[3]["opt"]["now"] == "n"
+
+
+def test_plan_falls_back_to_res_sup_never_breaks_the_cell(monkeypatch):
+    book, tape = _plan_setup(monkeypatch, boom=True)                     # index options log not readable
+    plans = bh.CallPlans("NIFTY", _SD, book, tape, _path(tape))
+    assert "Entry zone" in bh.plan_html(_srow("LONG", "10:40"), "opt", "2h", ["A"], plans, "Top 10")
+    assert "too few readings at 10:05" in bh.plan_html(_srow("LONG", "10:05"), "opt", "2h", ["A"], plans, "Top 10")
+    for cell in (_srow("FLAT"), _srow("LONG", None), _srow(None), {"stance": None, "now": "n"}):
+        assert bh.plan_html(cell, "fut", "2h", ["A"], plans, "x") == ""
+    assert bh.plan_html(_srow("LONG", "10:40"), "fut", "2h", ["A"], None, "x") == ""             # closed
+    monkeypatch.setattr(plans, "at", lambda *a: 1 / 0)
+    assert bh.plan_html(_srow("LONG", "10:40"), "fut", "2h", ["A"], plans, "x") == ""
+
+
+def test_an_index_log_that_had_stopped_gives_no_range_at_the_call(monkeypatch):
+    chain = [{"t": f"2026-12-22T10:{m:02d}:00", "u": 10_005.0, "k": []} for m in range(0, 20)]
+    book, tape = _plan_setup(monkeypatch, chain=chain)
+    plans = bh.CallPlans("NIFTY", _SD, book, tape, _path(tape))
+    assert plans._at(pd.Timestamp("2026-12-22 10:25"))[0] is not None
+    assert plans._at(pd.Timestamp("2026-12-22 10:40"))[0] is None
+
+
+def test_index_level_is_the_last_line_of_the_1_2_hour_row_only():
+    path = [(pd.Timestamp("2026-12-22 13:12"), 25_460.2)]
+    rows = bh.add_index([{"h": h, "fut": {"now": "f"}, "opt": {"now": "o"}} for h in bh.ROWS], path)
+    assert "Index <b>25,460</b>" in rows[0]["fut"]["now"] and "at 13:12" in rows[0]["opt"]["now"]
+    assert all(r["fut"]["now"] == "f" for r in rows[1:])
+    assert bh.add_index([{"h": bh.ROWS[0], "fut": {"now": "f"}, "opt": None}], [])[0]["fut"]["now"] == "f"

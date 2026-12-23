@@ -149,7 +149,7 @@ def test_master_table_draws_a_level_line_under_the_two_intraday_rows(monkeypatch
     fm.render(st, "NIFTY", dt.date(2026, 12, 22), [{"t": "x"}], upto="11:00")
     html = next(x for x in st.out if "<table" in x)
     # Res / Sup sit inside the Now cells of the two intraday rows — no separate rows
-    assert html.count("Res:") == 4 and html.count("Sup:") == 4 and "min-width:720px" in html   # fut + opt, 2 rows
+    assert html.count("Res:") == 3 and html.count("Sup:") == 3 and html.count("no entry / exit zones") == 1 and "min-width:720px" in html   # 3 cells without a call; the LONG has no readings
     assert "📏" not in html and html.count("<tr>") == len(fm.ROWS) + 2           # 2 header rows + 1 per horizon
     assert "next 2 h range" in html and "to the close (270 min) range" in html
     assert "\n" not in html
@@ -260,3 +260,15 @@ def test_range_edge_zone_runs_to_the_90pct_edge():
     assert R[0] == 25100 and R[2] == (25100.0, 25140.0) and "above the zone ~12" in R[1]
     assert S[0] == 24900 and S[2] == (24850.0, 24900.0) and "below it ~23 in 100" in S[1]
     assert "price in the zone now" in lv._zone_txt((25000, "", (24990.0, 25010.0)), 25000.0)
+
+
+def test_each_level_shows_the_room_from_the_index_now():
+    R, S = (25418, "", (25406.0, 25431.0)), (25342, "", (25330.0, 25355.0))
+    t = _txt(lv._rs(R, S, 25356.0, "tip"))
+    assert "Res: 25,418 (zone 25,406–25,431) +62 pts" in t and "Sup: 25,342 (zone 25,330–25,355) −14 pts" in t
+    t = _txt(lv._rs(R, S, 25350.0, "tip"))                       # inside the zone: said once, no distance
+    assert "price in the zone now" in t and t.count(" pts") == 1 and "+68 pts" in t
+    for u in (None, float("nan")):
+        assert " pts" not in _txt(lv._rs(R, S, u, "tip"))
+    assert lv._away(R, 25500.0, True) == "" and lv._away(S, 25300.0, False) == ""      # already past it
+    assert "Not a target or a stop" in lv._rs(R, None, 25356.0, "tip")
