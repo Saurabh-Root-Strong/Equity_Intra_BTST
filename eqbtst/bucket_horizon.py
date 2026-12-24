@@ -338,6 +338,9 @@ def _track(b: pd.DataFrame, mask, sides: list, now) -> dict | None:
     return fo.track(list(b.loc[mask, "bar"]), [s for s, m in zip(sides, mask) if m], now)
 
 
+NO_QUADS = "no buyer/writer read for this bucket yet"
+
+
 def bucket_rows(b: pd.DataFrame, book: dict, mem: list, now, closed: bool,
                 words: dict | None, hist: dict | None, role: str, expiry: bool = False,
                 ended: str | None = None, half: bool = False) -> list:
@@ -385,7 +388,7 @@ def bucket_rows(b: pd.DataFrame, book: dict, mem: list, now, closed: bool,
                 if closed:
                     opt = {"now": "market closed", "stance": None}
                 elif last is None or "onet" not in b:
-                    opt = {"now": "no buyer/writer read for this bucket yet", "stance": None}
+                    opt = {"now": NO_QUADS, "stance": None}
                 elif hm < W["first"]:
                     opt = {"now": early, "stance": None}
                 elif not np.isfinite(last.get(ok, np.nan)):
@@ -921,13 +924,13 @@ def zone_lines(z: dict | None, h: str, r: dict | None, bk: str, options: bool = 
     return fl, ol
 
 
-def index_read(code: str, day: dt.date) -> dict | None:
+def index_read(code: str, day: dt.date, upto: str | None = None) -> dict | None:
     """The Index F&O page's index read (spot, ATM IV, range per horizon) — the bands' range. None when
     the index's option chain is not logged or not readable."""
     try:
         from . import opt_outlook as oo
-        _rows, L = oo.rows_for(code, day, oo.history(), None)
-        return olv.for_page(code, day, L, None)
+        _rows, L = oo.rows_for(code, day, oo.history(), upto)
+        return olv.for_page(code, day, L, upto)
     except Exception:                                        # noqa: BLE001 - levels fall back to ±1.5%
         return None
 
@@ -974,14 +977,15 @@ class CallPlans:
     """Zones at a call time, for every bucket of one redraw: what depends on the time only (index range,
     log cuts) is read once per call time. `at(mem, t0, h, side)` → {'fut', 'opt', 'early'}."""
 
-    def __init__(self, code: str, day: dt.date, book: dict, tape: list | None, path: list):
+    def __init__(self, code: str, day: dt.date, book: dict, tape: list | None, path: list,
+                 upto: str | None = None):
         self.book, self.tape, self.path = book, tape, path
         self._t: dict = {}
         self._z: dict = {}
         try:
             from . import index_fno as f
             from . import opt_outlook as oo
-            _rows, L = oo.rows_for(code, day, oo.history(), None)
+            _rows, L = oo.rows_for(code, day, oo.history(), upto)
             self.prim, self.bars = (L or {}).get("prim"), (L or {}).get("b")
             self.chain = f.chain_log(code, day, self.prim) if self.prim else []
         except Exception:                                    # noqa: BLE001 - bands within ±1.5% are left
@@ -1052,7 +1056,7 @@ def add_levels(rows: list, z: dict | None, r: dict | None, bk: str, expiry: bool
 
 
 # ── the index since each call (user, 23 Dec 2026: Index F&O's "Since 10:20: ▼ 14 pts · with the call") ──
-def since_path(code: str, day: dt.date, tape: list | None, now) -> list:
+def since_path(code: str, day: dt.date, tape: list | None, now, upto: str | None = None) -> list:
     """[(time, index level)] behind the 'Since HH:MM' lines — the SAME log Index F&O measures from (the
     index's options log), so one start time gives one number on both pages; this page's own index tape
     only when that log is missing or fell short. Never a mix: the logs' clocks differ, and one move read
@@ -1064,8 +1068,9 @@ def since_path(code: str, day: dt.date, tape: list | None, now) -> list:
     try:
         from . import index_fno as f
         from . import opt_outlook as oo
-        _rows, L = oo.rows_for(code, day, oo.history(), None)
+        _rows, L = oo.rows_for(code, day, oo.history(), upto)
         chain = f.chain_log(code, day, L["prim"]) if L and L.get("prim") else []
+        chain = f.rewind(chain, upto) if upto else chain
     except Exception:                                        # noqa: BLE001 - the page's own tape is left
         chain = []
     own = []
@@ -1208,7 +1213,8 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
     except ValueError:
         pass
     now = last_t
-    wall = im._now()
+    upto = snap.get("rewound")                               # the page's ⏱ timer: every log here is cut there too
+    wall = snap.get("view_now") or im._now()
     # CLOSED = the log reached the close, OR the session is over (a past day, or after 15:30 today).
     # Audit 22 Dec: 16 Dec's OI log stopped at 15:06 (8 Dec 15:18; Oct–Nov sessions as early as 10:52)
     # and the old rule — last reading >= 15:29 only — drew those days as LIVE at 15:06 forever.
@@ -1231,16 +1237,16 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
     held_out = set(snap.get("withheld") or ())              # F&O ban / corporate action: off the charts too
     expiry = bool(snap.get("is_expiry"))
     # Res / Sup bands (in index points) only while the session runs — as on Index F&O, a closed row has none
-    rix = None if closed else index_read(snap.get("code", ""), day)
+    rix = None if closed else index_read(snap.get("code", ""), day, upto)
     try:                                                     # a finished day keeps its line: the move to the close
-        path = since_path(snap.get("code", ""), day, tape, now)
+        path = since_path(snap.get("code", ""), day, tape, now, upto)
     except Exception:                                        # noqa: BLE001 - the tables draw without it
         path = []
     from . import day_quiet as dq
     quiet = dq.line(snap.get("code", ""), day, path)         # the index's day, as on Index F&O
     if quiet:
         st.markdown(quiet, unsafe_allow_html=True)
-    plans = None if closed else CallPlans(snap.get("code", ""), day, book, tape, path)
+    plans = None if closed else CallPlans(snap.get("code", ""), day, book, tape, path, upto)
     drawn: list = []                                         # the tables so far
     half = False                                             # read off the switch in the FIRST table's header
 
@@ -1258,8 +1264,13 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
         b = bucket_bars(fr)
         if not b.empty:
             b = opt_reads(b, option_book(book, mem))
-        rows = bucket_rows(b, book, mem, now, closed, words, hist, role, expiry=expiry, ended=ended,
-                           half=half)
+        # 'on earlier days …' was counted on all months together: not said about one month
+        rows = bucket_rows(b, book, mem, now, closed, words, None if snap.get("expiry") else hist, role,
+                           expiry=expiry, ended=ended, half=half)
+        if snap.get("expiry"):
+            for r_ in rows:
+                if (r_["opt"] or {}).get("now") == NO_QUADS:
+                    r_["opt"]["now"] = "buyers and writers were not logged per month before 28 Dec 2026"
         if not closed:
             try:
                 z = zone_rec(book, mem, tape)

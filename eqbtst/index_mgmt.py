@@ -626,7 +626,8 @@ def _years(t0: dt.datetime, expiry: dt.date) -> float:
 
 
 def option_flow(opts: list, fut: dict, lots: dict, now: dt.datetime,
-                prev_close_at: dt.datetime, mode: str = "iv", memory: dict | None = None) -> dict:
+                prev_close_at: dt.datetime, mode: str = "iv", memory: dict | None = None,
+                by_exp: dict | None = None) -> dict:
     """{"CE"|"PE": {quadrant: [contracts, Rs Cr], "unread": [contracts, Rs Cr]}} for ONE
     stock, every option changed since yesterday's close.
 
@@ -714,6 +715,11 @@ def option_flow(opts: list, fut: dict, lots: dict, now: dt.datetime,
             q = "short covering" if side > 0 else "long unwind"
         out[leg][q][0] += doi[i]
         out[leg][q][1] += cr
+        if by_exp is not None:                       # the same judgement, kept per expiry too
+            m = by_exp.setdefault(exp[i], {l: {k: [0.0, 0.0] for k in (*OPT_QUADS, "unread")}
+                                           for l in ("CE", "PE")})
+            m[leg][q][0] += doi[i]
+            m[leg][q][1] += cr
     return out
 
 
@@ -798,11 +804,18 @@ def stock_option_flow(d: dict, base: dict | None, sym: str, now: dt.datetime,
         for k in [k for k in _OPT_MEM if k[0] != now.date()]:
             _OPT_MEM.pop(k, None)                     # a new session starts with no memory
         mem = _OPT_MEM.setdefault((now.date(), sym), {})
-    out = {}
+    out, by = {}, {}
+
+    def packed(r):
+        return {leg: [[round(r[leg][q][0]), round(r[leg][q][1], 2)]
+                      for q in (*OPT_QUADS, "unread")] for leg in ("CE", "PE")}
     for mode in ("iv", "premium"):
-        r = option_flow(opts, fut, lots, now, prev_close_at, mode, mem if mode == "iv" else None)
-        out[mode] = {leg: [[round(r[leg][q][0]), round(r[leg][q][1], 2)]
-                           for q in (*OPT_QUADS, "unread")] for leg in ("CE", "PE")}
+        out[mode] = packed(option_flow(opts, fut, lots, now, prev_close_at, mode,
+                                       mem if mode == "iv" else None, by if mode == "iv" else None))
+    # every month but the front one, which is the total minus these (index_view._month_quads): the
+    # page's Expiry pick, since 24 Dec 2026
+    front = min(F)
+    out["iv_by_exp"] = {e: packed(m) for e, m in by.items() if e != front}
     return out
 
 
@@ -3261,6 +3274,9 @@ def _archive_oi_base(symbols: tuple, day: dt.date) -> dict:
                 pe=float(o.loc[o["option_type"] == "PE", "oi"].sum()),
                 fut_by_exp={pd.Timestamp(r.expiry_date).date(): float(r.oi)
                             for r in f.itertuples()},
+                **{f"{t.lower()}_by_exp": {pd.Timestamp(r.expiry_date).date(): float(r.oi)
+                                           for r in o[o["option_type"] == t].itertuples()}
+                   for t in ("CE", "PE")},
                 date=pd.Timestamp(prev).date())
         _CTX[key] = out
     except Exception:                                        # noqa: BLE001
@@ -3268,6 +3284,15 @@ def _archive_oi_base(symbols: tuple, day: dt.date) -> dict:
         # the last good base rather than blanking every OI column for that redraw
         out = _CTX.get(key, out)
     return out
+
+
+def _snap_base(snap: dict) -> dict:
+    """Yesterday's open interest behind the page on screen: every month, or the one picked."""
+    base = _archive_oi_base(tuple(sorted(snap["stocks"]["symbol"])), snap["day"])
+    if not snap.get("expiry"):
+        return base
+    from .index_view import month_base
+    return month_base(base, snap["expiry"])
 
 
 _BAN_URL = "https://nsearchives.nseindia.com/content/fo/fo_secban.csv"
@@ -4068,8 +4093,18 @@ def touch(code: str) -> None:
     _st(code)["viewed"] = time.time()
 
 
-def snapshot(code: str) -> dict | None:
-    """The current decomposition from whatever the poller holds. No network."""
+def _one_month(snap: dict, expiry: str) -> dict:
+    """Marks a snapshot built from one expiry's contracts. The 'Options now' word compares call and
+    put % with a usual expiry-cycle drift measured on ALL months, so one month has no such word."""
+    for b in snap["buckets"]:
+        b["opt_read"] = None
+    snap["expiry"] = expiry
+    return snap
+
+
+def snapshot(code: str, expiry: str | None = None) -> dict | None:
+    """The current decomposition from whatever the poller holds. No network. `expiry` (iso): open
+    interest of that contract month only."""
     s = _st(code)
     if not _MINE["owner"]:
         _sync_from_disk(code)
@@ -4087,6 +4122,11 @@ def snapshot(code: str) -> dict | None:
     # again at draw time: an OI sweep may have landed since the last price poll
     cash = _fresh_prices(cash, deriv)
     base = _archive_oi_base(syms, day)
+    raw_last = meta["oi_tape"][-1] if meta["oi_tape"] else None
+    if expiry:
+        from . import index_view as iv
+        base, deriv = iv.month_base(base, expiry), iv.month_deriv(deriv, expiry)
+        meta["oi_tape"] = iv.month_tape(code, day, meta["oi_tape"], expiry)
     corp = dict(_archive_corp(syms, day))
     ban = fetch_ban_list(day)
     for sym in (ban or ()):
@@ -4113,6 +4153,9 @@ def snapshot(code: str) -> dict | None:
                 oi_nse_from=min(stamps) if stamps else None,
                 oi_nse_to=max(stamps) if stamps else None,
                 oi_base_date=next((b["date"] for b in base.values()), None))
+    if expiry:
+        _one_month(snap, expiry)
+        snap["raw_last"] = raw_last
     return snap
 
 
@@ -4297,26 +4340,61 @@ def _deriv_from_log(oi_tape: list) -> dict:
     return out
 
 
-def session_snapshot(code: str, day: dt.date) -> dict | None:
+_RAW_LOGS: dict = {}
+RAW_LOGS_N = 2          # one day's parsed logs are ~100 MB; the timer moves over the same ones
+
+
+def _day_logs(code: str, day: dt.date) -> tuple:
+    """(usable price readings, open-interest readings) of one session, parsed once per file version
+    (path, size and time: a repaired log can keep its size)."""
+    def version(kind):
+        p = _path(kind, code, day)
+        for f in (p, p.with_suffix(".jsonl.gz")):
+            try:
+                return str(f), f.stat().st_size, f.stat().st_mtime_ns
+            except OSError:
+                continue
+        return None
+    sizes = (version("tape"), version("oi"))
+    hit = _RAW_LOGS.get((code, day))
+    if hit and hit[0] == sizes:
+        return hit[1]
+    out = ([r for r in _load_jsonl(_path("tape", code, day))
+            if r.get("p") and r.get("last") and r.get("prev")], _load_jsonl(_path("oi", code, day)))
+    _RAW_LOGS.pop((code, day), None)
+    while len(_RAW_LOGS) >= RAW_LOGS_N:
+        _RAW_LOGS.pop(next(iter(_RAW_LOGS)))
+    _RAW_LOGS[(code, day)] = (sizes, out)
+    return out
+
+
+def session_snapshot(code: str, day: dt.date, upto: str | None = None,
+                     expiry: str | None = None) -> dict | None:
     """A finished session as the page saw it at its LAST logged reading — not the close,
     unless the log reached it. No network, nothing written, nothing later than `day` used:
     the normal-value yardstick stops before `day`, weights never come from after it, and no
-    lot size is remembered. None when the day has no price log."""
-    hit = _REPLAY_CACHE.get((code, day))
+    lot size is remembered. None when the day has no price log.
+    `upto` ('HH:MM'): as it stood at that minute — both logs are cut first, so nothing later is used
+    (None too when nothing was logged by then). `expiry` (iso): that contract month's open interest."""
+    from . import index_view as iv
+    ckey = (code, day, upto, expiry)
+    hit = _REPLAY_CACHE.get(ckey)
     sizes = (_log_size("tape", code, day), _log_size("oi", code, day))
     if hit and hit[1] == sizes and time.time() - hit[0] < ARCHIVE_TTL_S:
         return hit[2]
-    tape = [r for r in _load_jsonl(_path("tape", code, day))
-            if r.get("p") and r.get("last") and r.get("prev")]
+    tape, oi_tape = (iv.cut(x, upto) for x in _day_logs(code, day))
     if not tape:
         return None
-    oi_tape = _load_jsonl(_path("oi", code, day))
+    raw_last = oi_tape[-1] if oi_tape else None
+    if expiry:
+        oi_tape = iv.month_tape(code, day, oi_tape, expiry)
     try:
         meta = json.loads((DATA_DIR / f"meta_{code}_{day:%Y%m%d}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         meta = None
     row = tape[-1]
     as_of = dt.datetime.fromisoformat(row["t"])
+    at = dt.datetime.combine(day, dt.time.fromisoformat(upto)) if upto else None
     prevs = (meta or {}).get("prev") or {}
     stocks = {}
     for s, pct in row["p"].items():
@@ -4332,6 +4410,8 @@ def session_snapshot(code: str, day: dt.date) -> dict | None:
     weights, wday = _weights_for(code, day, meta)
     syms = tuple(sorted(stocks))
     base = _archive_oi_base(syms, day)
+    if expiry:
+        base = iv.month_base(base, expiry)
     corp = dict((meta or {}).get("corp") or _archive_corp(syms, day))
     for s in (meta or {}).get("ban") or ():
         if s in stocks:
@@ -4351,12 +4431,16 @@ def session_snapshot(code: str, day: dt.date) -> dict | None:
                 oi_nse_to=max(stamps) if stamps else None,
                 oi_base_date=next((b["date"] for b in base.values()), None),
                 withheld=set(corp), live=False, replay=True, as_of=as_of,
-                coverage=session_coverage(tape, oi_tape, day),
+                coverage=session_coverage(tape, oi_tape, day, at),
+                rewound=upto, view_now=at,
                 # rewritten after its session (see _save_meta): that day's ban list is lost
                 ban_unknown=meta is None or bool(meta_day and meta_day > day.isoformat()))
-    for k in [k for k in _REPLAY_CACHE if k != (code, day)][:-(REPLAY_CACHE_N - 1)]:
+    if expiry:
+        _one_month(snap, expiry)
+        snap["raw_last"] = raw_last
+    for k in [k for k in _REPLAY_CACHE if k != ckey][:-(REPLAY_CACHE_N - 1)]:
         _REPLAY_CACHE.pop(k, None)
-    _REPLAY_CACHE[(code, day)] = (time.time(), sizes, snap)
+    _REPLAY_CACHE[ckey] = (time.time(), sizes, snap)
     return snap
 
 
@@ -5099,7 +5183,7 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
                                 key=f"im_flow_block_{snap['code']}",
                                 label_visibility="collapsed") or 5
     res = oi_flow_blocks(snap["oi_tape"], buckets, snap.get("weights") or {},
-                         _archive_oi_base(syms, snap["day"]),
+                         _snap_base(snap),
                          _archive_fut_close(syms, snap["day"]), snap["day"], minutes=mins)
     fl, pr = res["flow"], res["price"]
     if fl.empty or pr.empty:
@@ -5107,7 +5191,7 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
                    "minutes from 09:15). Nothing is back-filled.")
         return
     lv = pressure_level(snap["oi_tape"], {bk: buckets[bk]},
-                        _archive_oi_base(syms, snap["day"]),
+                        _snap_base(snap),
                         _archive_fut_close(syms, snap["day"]), snap["day"], since="open",
                         band=PRESSURE_BAND)
     nb = net_blocks(lv["net"][bk], mins) if not lv["net"].empty else pd.DataFrame()
@@ -5209,9 +5293,9 @@ def _running_end(snap: dict, flow_end: pd.Series, mins: int):
     """The block still being filled (live session only), else None."""
     if flow_end is None or not len(flow_end):
         return None
-    now = _now()
+    now = snap.get("view_now") or _now()                     # rewound: the block the timer sits in
     last_end = pd.Timestamp(flow_end.max())
-    return (last_end if snap.get("live") and snap["day"] == now.date()
+    return (last_end if (snap.get("live") or snap.get("view_now")) and snap["day"] == now.date()
             and now.time() <= dt.time(15, 31)
             and now < last_end.floor(f"{mins}min") + pd.Timedelta(minutes=mins) else None)
 
@@ -5419,7 +5503,7 @@ def _option_positioning_view(st, snap: dict, labels: list, buckets: dict,
         st.caption("Off on the monthly expiry day: expiring options are settled through the "
                    "session, so their open interest and prices move on schedule, not on views.")
         return
-    mode = st.segmented_control(
+    mode = "iv" if snap.get("expiry") else st.segmented_control(
         "Options judged on", ["iv", "premium"], default="iv",
         format_func=lambda v: ("volatility — time decay and the stock's move taken out"
                                if v == "iv" else "premium — as most sites show it"),
@@ -5429,6 +5513,9 @@ def _option_positioning_view(st, snap: dict, labels: list, buckets: dict,
         if snap["day"] < OPT_READ_FROM:
             st.info("This table starts on 3 Nov 2026, when the per-contract option read "
                     "began. Earlier sessions have only call and put totals (the chart above).")
+        elif snap.get("expiry") and snap["oi_tape"]:
+            st.info("Buyers and writers were not logged per contract month before 28 Dec 2026. Pick **All "
+                    "months together** under Expiry to see this table for this session.")
         elif snap["oi_tape"]:
             st.warning(
                 f"**No options table yet for {snap['day']:%d %b}.** The program recording "
@@ -5573,8 +5660,8 @@ def _block_x_axis(ts, n: int = 14):
 
 def _running_block(snap: dict, mins: int):
     """Start of the block still being filled (live session only), else None."""
-    now = _now()
-    if not (snap.get("live") and snap["day"] == now.date() and now.time() <= dt.time(15, 31)):
+    now = snap.get("view_now") or _now()
+    if not ((snap.get("live") or snap.get("view_now")) and snap["day"] == now.date() and now.time() <= dt.time(15, 31)):
         return None
     origin = dt.datetime.combine(snap["day"], dt.time(9, 15))
     step = dt.timedelta(minutes=mins)
@@ -5789,7 +5876,7 @@ def _bfut_ser(snap: dict) -> dict:
     """bucket_fut_series for this snapshot, worked out once per redraw (both charts use it)."""
     if "_bfut_ser" not in snap:
         syms = tuple(sorted(snap["stocks"]["symbol"]))
-        snap["_bfut_ser"] = bucket_fut_series(snap["oi_tape"], _archive_oi_base(syms, snap["day"]),
+        snap["_bfut_ser"] = bucket_fut_series(snap["oi_tape"], _snap_base(snap),
                                               _archive_fut_close(syms, snap["day"]), snap["day"])
     return snap["_bfut_ser"]
 
@@ -5798,23 +5885,30 @@ def _screen_book(snap: dict) -> dict:
     """day_book of the session on screen, from the page's own readings (once per redraw)."""
     if "_wbook" not in snap:
         syms = tuple(sorted(snap["stocks"]["symbol"]))
-        snap["_wbook"] = day_book(snap["oi_tape"], _archive_oi_base(syms, snap["day"]),
+        snap["_wbook"] = day_book(snap["oi_tape"], _snap_base(snap),
                                   _archive_fut_close(syms, snap["day"]), snap["day"],
                                   ser=_bfut_ser(snap))
+        if snap.get("expiry"):
+            from .index_view import front_of
+            front = front_of(snap.get("raw_last"), snap["day"])
+            if front:
+                snap["_wbook"]["cycle_front"] = dt.date.fromisoformat(front)
     return snap["_wbook"]
 
 
-def _past_book(code: str, day: dt.date) -> dict | None:
+def _past_book(code: str, day: dt.date, expiry: str | None = None) -> dict | None:
     """day_book of a finished session from its log, kept until the log changes size. Read
-    with the lot memory off (_replay): an old day must not be lent today's lot, nor stamp one."""
+    with the lot memory off (_replay): an old day must not be lent today's lot, nor stamp one.
+    `expiry`: the same for one contract month, in its own files."""
     import pickle
+    bkey = (code, day, expiry) if expiry else (code, day)
     size = _log_size("oi", code, day)
-    hit = _WIN_BOOKS.get((code, day))
+    hit = _WIN_BOOKS.get(bkey)
     if hit and hit[0] == size:
         return hit[1]
     # ~3 s to build from the log (JSON + two archive reads): a 20-session cycle took a
     # minute cold, so a finished session's book is also kept on disk (our own file, ~1 MB)
-    f = DATA_DIR / "winbook" / f"{code}_{day:%Y%m%d}.pkl"
+    f = DATA_DIR / "winbook" / (f"{code}_{day:%Y%m%d}" + (f"_{expiry}" if expiry else "") + ".pkl")
     book = None
     try:
         with open(f, "rb") as fh:
@@ -5831,8 +5925,15 @@ def _past_book(code: str, day: dt.date) -> dict | None:
         syms = tuple(sorted({s for e in oi_tape for s in (e.get("d") or {})}))
         try:
             with _replay():
-                book = day_book(oi_tape, _archive_oi_base(syms, day),
-                                _archive_fut_close(syms, day), day)
+                base = _archive_oi_base(syms, day)
+                front = None
+                if expiry:
+                    from . import index_view as iv
+                    front = iv.front_of(oi_tape[-1], day)
+                    base, oi_tape = iv.month_base(base, expiry), [iv.one_month(e, expiry) for e in oi_tape]
+                book = day_book(oi_tape, base, _archive_fut_close(syms, day), day)
+                if front:                                    # 'This cycle' is the calendar's, not the pick's
+                    book["cycle_front"] = dt.date.fromisoformat(front)
         except Exception as exc:                             # noqa: BLE001 - one bad day
             _log_error("window", f"{code} {day}: {exc!r}")
             return None
@@ -5847,17 +5948,18 @@ def _past_book(code: str, day: dt.date) -> dict | None:
                 os.replace(tmp, f)
                 cut = (_now().date() - dt.timedelta(days=WIN_DISK_DAYS)).strftime("%Y%m%d")
                 for old in f.parent.glob(f"{code}_*.pkl"):
-                    if old.stem.split("_")[-1] < cut:
+                    if old.stem.split("_")[1] < cut:
                         old.unlink(missing_ok=True)
             except OSError:
                 pass
     for k in [k for k in _WIN_BOOKS if k != (code, day)][:-(WIN_BOOK_N - 1) or None]:
         _WIN_BOOKS.pop(k, None)
-    _WIN_BOOKS[(code, day)] = (size, book)
+    _WIN_BOOKS[bkey] = (size, book)
     return book
 
 
-def window_books(code: str, day: dt.date, window: str, screen: dict) -> list:
+def window_books(code: str, day: dt.date, window: str, screen: dict,
+                 expiry: str | None = None) -> list:
     """[(session, day_book)] oldest first, ending on the session on screen; logged sessions
     only (one with no open-interest log is simply missing — the overnight link spans it and
     says so). 'This cycle' = the sessions on which the screen day's nearest futures expiry
@@ -5871,11 +5973,13 @@ def window_books(code: str, day: dt.date, window: str, screen: dict) -> list:
     for d in past:
         if len(out) >= n:
             break
-        b = _past_book(code, d)
+        b = _past_book(code, d, expiry) if expiry else _past_book(code, d)
         if b is None:
             continue
-        if window == "This cycle" and (screen.get("front") is None
-                                       or b.get("front") != screen["front"]):
+        fronts = [x.get("cycle_front", x.get("front")) for x in (screen, b)]
+        if window == "This cycle" and (fronts[0] is None or fronts[0] != fronts[1]):
+            break
+        if expiry and not b.get("last"):                     # this contract was not listed yet
             break
         out.append((d, b))
     return list(reversed(out))
@@ -5884,7 +5988,7 @@ def window_books(code: str, day: dt.date, window: str, screen: dict) -> list:
 def _load_window(st, snap: dict, window: str) -> list:
     """window_books with a spinner: a session not read before takes ~3 s once."""
     with st.spinner(f"Reading the sessions for '{window}' — a session not opened before takes a few seconds, once…"):
-        return window_books(snap["code"], snap["day"], window, _screen_book(snap))
+        return window_books(snap["code"], snap["day"], window, _screen_book(snap), snap.get("expiry"))
 
 
 def _win_block_options(n_sessions: int) -> list:
@@ -6425,7 +6529,7 @@ def _pressure_chart(st, snap: dict, labels: list, buckets: dict) -> None:
             books = _load_window(st, snap, window)
             mins = _win_block_pick(w2, f"im_press_wblk_{snap['code']}_{window}", window,
                                    len(books))
-    base, fc = _archive_oi_base(syms, snap["day"]), _archive_fut_close(syms, snap["day"])
+    base, fc = _snap_base(snap), _archive_fut_close(syms, snap["day"])
     lv = pressure_level(snap["oi_tape"], buckets, base, fc, snap["day"], since=since,
                         band=PRESSURE_BAND)
     ser = session_series(snap["oi_tape"], [], buckets, snap.get("weights") or {}, base, fc, {},
@@ -6530,7 +6634,7 @@ def _call_put_chart(st, snap: dict, labels: list, buckets: dict, price: pd.DataF
                    "session and their open interest collapses on schedule.")
         return
     syms = tuple(sorted(snap["stocks"]["symbol"]))
-    base = _archive_oi_base(syms, snap["day"])
+    base = _snap_base(snap)
     cp = call_put_series(snap["oi_tape"], buckets, base, snap["day"])
     if cp.empty or len(cp) < 2 or price.empty:
         st.caption("Needs a few open-interest readings logged during the session.")
@@ -6539,11 +6643,12 @@ def _call_put_chart(st, snap: dict, labels: list, buckets: dict, price: pd.DataF
     # bucket-days in a cycle's first week and on 2% the day before expiry — the calendar,
     # not anyone's view. cp_cycle_rate() measures that drift in rupees from the archive.
     left = snap.get("sessions_left")
-    rates = cp_cycle_rate(syms, snap["day"]) if left else None
+    one = bool(snap.get("expiry"))                           # the drift was measured on all months together
+    rates = cp_cycle_rate(syms, snap["day"]) if left and not one else None
     rate = rates.get(min(int(left), CP_RATE_CAP)) if rates else None
     usual = call_put_usual(snap["oi_tape"], buckets, base, snap["day"], rate)
     m1, m2 = st.columns([3, 1])
-    mode = m1.segmented_control(
+    mode = "raw" if one else m1.segmented_control(
         "Calls minus puts", ["adjusted", "raw"], default="adjusted",
         format_func=lambda v: ("minus the usual expiry-cycle drift" if v == "adjusted"
                                else "as traded"),
@@ -6671,7 +6776,7 @@ def _options_flow_chart(st, snap: dict, res: dict, bk: str, mins: int,
         if m2 != mins:
             syms = tuple(sorted(snap["stocks"]["symbol"]))
             res = oi_flow_blocks(snap["oi_tape"], buckets, snap.get("weights") or {},
-                                 _archive_oi_base(syms, snap["day"]),
+                                 _snap_base(snap),
                                  _archive_fut_close(syms, snap["day"]), snap["day"],
                                  minutes=m2)
             mins = m2
@@ -6758,7 +6863,7 @@ def _session_charts(st, snap: dict, labels: list, buckets: dict) -> None:
     cash_prev = {r.symbol: r.ltp / (1 + r.pct / 100) for r in st_.itertuples()
                  if r.ltp and r.pct is not None}
     ser = session_series(snap["oi_tape"], snap["tape"], buckets, snap.get("weights") or {},
-                         _archive_oi_base(syms, snap["day"]),
+                         _snap_base(snap),
                          _archive_fut_close(syms, snap["day"]), cash_prev, snap["day"])
     _flow_chart(st, snap, labels, buckets)
     oi = ser["fut_oi"]
@@ -6797,7 +6902,7 @@ def _session_charts(st, snap: dict, labels: list, buckets: dict) -> None:
                fmt="+.0f" if col2 == "basis" else "+.2f")
     st.caption(tip2)
     exp_note = (" Today is the monthly expiry, so the NEXT month's contract is followed — the "
-                "expiring one is pinned to cash." if snap.get("is_expiry") else "")
+                "expiring one is pinned to cash." if snap.get("is_expiry") and not snap.get("expiry") else "")
     st.caption(f"One point per open-interest reading ({len(oi)} today). A bucket is drawn "
                f"only when at least {SERIES_QUORUM:.0%} of its stocks are in a reading. Price "
                "lines follow the near-month contract all day." + exp_note +
@@ -6839,11 +6944,12 @@ def _draw_no_log(st, code: str, day: dt.date) -> None:
                "log. Every date back to 2018 is on Daily Cash Market → Index & Large Cap.")
 
 
-def _draw(st, code: str, snap: dict | None = None) -> None:
+def _draw(st, code: str, snap: dict | None = None, expiry: str | None = None) -> None:
     replay = snap is not None
     if not replay:
         touch(code)
-        snap = snapshot(code)
+        snap = snapshot(code, expiry)
+    rewound = snap.get("rewound") if snap else None
     if snap is None or snap.get("empty"):
         st.warning("NSE's live feed is not answering"
                    + (f" — {snap['err']}." if snap and snap.get("err") else ".")
@@ -6854,7 +6960,14 @@ def _draw(st, code: str, snap: dict | None = None) -> None:
 
     # ── freshness line: which session, how old, what is still loading ────────────────
     when = f"{snap['ts']:%d %b %H:%M:%S}"
-    if replay:
+    if rewound:
+        st.caption(f"⏱ **Rewound to {rewound}, {snap['day']:%a %d %b}** — rebuilt from the {len(snap['tape'])} price "
+                   f"and {len(snap['oi_tape'])} open-interest readings up to then (last price {snap['as_of']:%H:%M:%S}"
+                   + (f", last open interest {snap['deriv_ts']:%H:%M:%S}" if snap["deriv_ts"] else
+                      ", no open interest yet")
+                   + "). On this page 'now' is that minute. Pull the slider to 'latest' to come back.\n\n"
+                   "**The log up to then:** " + coverage_text(snap["coverage"]))
+    elif replay:
         cov = snap["coverage"]
         st.info(f"📼 **Recording of {snap['day']:%A %d %b %Y}, not live.** Everything below is as "
                 f"of the last logged reading, **{snap['as_of']:%H:%M}**. On this page 'today' "
@@ -6875,6 +6988,12 @@ def _draw(st, code: str, snap: dict | None = None) -> None:
     else:
         st.caption(f":gray[●] **Market closed** — showing the session of **{when}** "
                    "as NSE last published it.")
+    if snap.get("expiry"):
+        from . import index_view as iv
+        st.info(iv.month_note(snap["expiry"], snap["day"], iv.front_of(snap.get("raw_last"), snap["day"]),
+                              iv.fut_share(snap.get("raw_last"), snap["expiry"]),
+                              lambda e: _sessions_left(snap["day"], e),
+                              any(e.get("q") for e in snap["oi_tape"])))
     if not replay:
         # the log behind the charts, always in view: a table can look complete when it is
         # only NSE's closing figures with nothing behind them (30 Oct 2026, never logged)
@@ -6921,7 +7040,8 @@ def _draw(st, code: str, snap: dict | None = None) -> None:
     c[4].metric("Sessions to expiry",
                 "—" if snap["sessions_left"] is None else
                 ("today" if snap["is_expiry"] else str(snap["sessions_left"])),
-                help="How many trading days are left until this month's stock futures and "
+                help="How many trading days are left until "
+                     + ("the picked" if snap.get("expiry") else "this month's") + " stock futures and "
                      "options contracts end"
                      + (f" ({snap['front_expiry']:%d %b %Y})" if snap["front_expiry"] else "")
                      + ". Holidays and weekends are not counted.\n\n"
@@ -6934,13 +7054,13 @@ def _draw(st, code: str, snap: dict | None = None) -> None:
     if snap["regime"]:
         _at = ("so far" if snap["live"] else
                f"at {snap['as_of']:%H:%M}, the last reading"
-               if replay and snap["coverage"]["grade"] != "complete" else "at the close")
+               if rewound or (replay and snap["coverage"]["grade"] != "complete") else "at the close")
         st.markdown(f"**{snap['regime']}**"
                     + (f" · state {_at}: *{snap['state']}*" if snap["state"] else ""))
 
     # ── bucket table ─────────────────────────────────────────────────────────────────
     st.subheader("Weight buckets — who is moving the index")
-    if replay:
+    if replay and not rewound:                               # the close is the future of a rewound page
         _off = official_close_read(code, snap["day"])
         if _off is not None:
             with st.expander(f"Official close of {snap['day']:%d %b}, for comparison — "
@@ -6951,7 +7071,7 @@ def _draw(st, code: str, snap: dict | None = None) -> None:
                 st.caption("NSE's end-of-day files. The table below is the log's last reading. "
                            "Futures words can differ even on a full day: NSE's live futures "
                            "open interest runs high.")
-    else:
+    elif not replay:
         _time_strip(st, snap)
     eod_day, eod = previous_close_read(code, snap["day"] if replay else None)
     eod_rows = {r.label: r for r in eod.rows} if eod is not None else {}
@@ -7041,7 +7161,7 @@ def _draw(st, code: str, snap: dict | None = None) -> None:
                       "the one settling today; options are switched off."
                       if snap["is_expiry"] else ""))
         rs = reconcile_summary(snap["code"])
-        _dr = reconcile_day(snap["code"], snap["day"]) if replay else None
+        _dr = reconcile_day(snap["code"], snap["day"]) if replay and not rewound else None
         if _dr and _dr.get("fut"):
             st.caption(f"Checked against that day's official file (log's last reading "
                        f"{_dr['last_reading'][:5]}): stock direction matched "
@@ -7292,6 +7412,18 @@ def _session_picker(st, code: str) -> dt.date | None:
     return None if pick == "live" else dt.date.fromisoformat(pick)
 
 
+def _screen_logs(code: str, day: dt.date | None) -> tuple:
+    """(session on screen, its price readings, its open-interest readings) for the page's controls."""
+    if day is not None:
+        return (day, *_day_logs(code, day))
+    s = _st(code)
+    if not _MINE["owner"]:
+        _sync_from_disk(code)
+    with _LOCK:
+        c = s["cash"]
+        return ((c["ts"] or c["fetched"]).date() if c else None), list(s["tape"]), list(s["oi_tape"])
+
+
 def render_page(st) -> None:
     """The Index Management lane. `st` is injected so this module never imports streamlit."""
     st.title("🏛️ Index Management — who is moving the index right now")
@@ -7304,33 +7436,50 @@ def render_page(st) -> None:
                                 format_func=lambda c: DISPLAY[c], key="im_index") or "NIFTY"
     ensure_poller()                      # capture keeps running whatever session is on screen
     day = _session_picker(st, code)
-    if day is not None:
+    if day is None:
+        touch(code)
+        if _st(code)["cash"] is None:
+            if _claim():
+                with st.spinner("Reading NSE…"):
+                    poll_cash(code)      # two quick calls so the first paint is not empty
+            else:
+                _sync_from_disk(code)    # another process is capturing: read its log
+    shown, tape, oi_tape = _screen_logs(code, day)
+    from . import index_view as iv
+    upto, expiry = iv.controls(st, shown, tape, oi_tape,
+                               lambda e: _sessions_left(shown, e))
+    if day is not None or upto:
+        # today's own logs rewound may use the lot memory (it was there at that minute); a past day may not
+        guard = _replay if shown < _now().date() else contextlib.nullcontext
+
         @st.fragment
         def _past():                     # a chart switch re-runs only this, no 15s redraw
             try:
-                with _replay():
-                    snap = session_snapshot(code, day)
-                    if snap is None:
-                        _draw_no_log(st, code, day)
-                    else:
+                with guard():
+                    snap = session_snapshot(code, shown, upto, expiry)
+                    if snap is not None:
                         _draw(st, code, snap)
+                    elif upto and tape:
+                        st.info(f"⏱ Nothing was logged by {upto} on {shown:%d %b} (first reading "
+                                f"{str(tape[0].get('t', ''))[11:16]}). Move the timer later.")
+                    else:
+                        _draw_no_log(st, code, shown)
             except Exception as exc:                         # noqa: BLE001
-                st.error(f"Could not rebuild {day:%d %b}: {type(exc).__name__}: {exc}")
+                st.error(f"Could not rebuild {shown:%d %b}: {type(exc).__name__}: {exc}")
 
         _past()
+        if day is None:
+            @st.fragment(run_every="120s")
+            def _keep():                 # a rewound page is still a viewer: its index stays in the OI sweep
+                touch(code)
+
+            _keep()
         return
-    touch(code)
-    if _st(code)["cash"] is None:
-        if _claim():
-            with st.spinner("Reading NSE…"):
-                poll_cash(code)          # two quick calls so the first paint is not empty
-        else:
-            _sync_from_disk(code)        # another process is capturing: read its log
 
     @st.fragment(run_every="15s")
     def _live():
         try:
-            _draw(st, code)
+            _draw(st, code, expiry=expiry)
         except Exception as exc:                             # noqa: BLE001
             st.error(f"Index Management could not draw this refresh: "
                      f"{type(exc).__name__}: {exc}")
