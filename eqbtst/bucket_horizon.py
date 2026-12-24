@@ -10,6 +10,8 @@ WHAT EACH ROW READS (5-min bars, the bucket summed from its stocks — this page
                    months) x the bucket's index-weighted futures price move → build-up / covering.
                    options: the last 60 min change of the buyer/writer read (bullish − bearish ₹ Cr,
                    option_positioning, OI x IV) as a share of the bucket's whole option book.
+  Next 30 min – 1 hour (behind the 30m–1h switch, off by default, user 24 Dec 2026)
+                   the same two reads against 30 minutes ago, with their own floors.
   Rest of today    futures: the day so far vs yesterday's close (same two numbers).
                    options: puts − calls added since yesterday (₹ notional), share of the book.
   Tonight (BTST)   futures: the bucket's close-strength (where its futures price sits in the day's
@@ -34,6 +36,12 @@ writer read from 3 Nov; bands set from the reads' spread BEFORE outcomes were lo
     +44 bp, up 74 in 100 (324 checks, 36 index-days, 19 dates; date-clustered 90% range +3..+85);
     both halves (Oct–Nov +65, Dec +16) and all 4 indices positive; all checks +9 bp. About 40 cells
     were tested, one regime, 19 dates: a lean to WATCH, not an edge. Top SHORT / Rest LONG: +2 bp.
+MEASURED 24 Dec 2026, the 30-min row (futures 41 dates, options 31, 4 indices, every size bucket; entry at
+the reading after a confirmed turn; outcome = the INDEX; 90% ranges resample whole dates):
+  * How long: median 20 min; 30 min or more 39 in 100 (futures) / 36 (options); an hour 12 / 8.
+  * Direction: nothing. After 30 min futures +0.4 bp [-0.7, +1.5], with the call 52 in 100; options -0.4
+    [-1.2, +0.4], 49. After 60 min +0.1 [-1.2, +1.5], 50; options +0.4 [-0.7, +1.5], 48. No bucket stood
+    out, and LONG and SHORT changed sign between the two halves of the days.
 """
 from __future__ import annotations
 
@@ -43,10 +51,13 @@ import numpy as np
 import pandas as pd
 
 from . import fut_outlook as fo
+from . import half_hour as hh
 from . import oi_levels as olv
 
 BAR, B60 = fo.BAR, fo.B60
+B30 = hh.W                       # bars in the 'Next 30 min – 1 hour' row's look-back
 FULL_HOUR, BTST_RAW = fo.FULL_HOUR, fo.BTST_RAW
+FULL_HALF = hh.FULL              # 09:45: the first check with 30 minutes of trading behind it
 SESSION = (dt.time(9, 15), dt.time(15, 30))
 # A bar counts as READ when the series' newest reading is at most STALE_MIN old at the bar's end — not
 # only when a reading falls inside the bar. User, 22 Dec 2026: at 14:23 every row said "no reading in the
@@ -64,6 +75,12 @@ FDAY_OI = 0.001           # the day's futures OI change under 0.1% = no side (In
 PX_FLOOR = 0.02           # futures price moved under 0.02 points of % = no side (index_mgmt.BFUT_PX_FLOOR)
 O60_BAND = 0.001          # 60-min buyer/writer change under 0.1% of the option book = FLAT (25th pct)
 ODAY_BAND = 0.006         # puts − calls added under 0.6% of the option book = FLAT (25th pct)
+# The 30-min row's own floors (24 Dec 2026, 42 sessions, set from the SPREAD of the reads before any outcome
+# was looked at). Half the window sees half the OI change and 0.66x the price move, so the hour's floors
+# would leave it FLAT 42 in 100 (futures) / 31 (options); these give 22 / 24 against the hour's 20 / 24.
+F30_OI = F60_OI / 2
+PX30_FLOOR = 0.014
+O30_BAND = 0.00075
 NEXT_VOTE = 0.3           # DCM words: net weight share for a side (index_stance.OI_VOTE)
 STUDY = {"sessions": 41, "from": "13 Oct", "to": "21 Dec 2026", "dates": 19, "idx_days": 36,
          "split_mean_bp": 44, "split_up": 74, "split_ci": (3, 85), "all_bp": 9, "rev_bp": 2, "cells": 40}
@@ -166,13 +183,13 @@ def bucket_bars(fr: pd.DataFrame) -> pd.DataFrame:
     return add_reads(b)
 
 
-def _fstate(dl, dp, g, floor: float):
+def _fstate(dl, dp, g, floor: float, px_floor: float = PX_FLOOR):
     """₹ OI change x price move → LB / SB / SC / LU, '' = moved under the floors (FLAT), None = unknown."""
     out = []
     for a, p, gg in zip(dl, dp, g):
         if not (np.isfinite(a) and np.isfinite(p)):
             out.append(None)
-        elif (np.isfinite(gg) and gg > 0 and abs(a) < floor * gg) or abs(p) < PX_FLOOR or a == 0:
+        elif (np.isfinite(gg) and gg > 0 and abs(a) < floor * gg) or abs(p) < px_floor or a == 0:
             out.append("")
         else:
             out.append(("LB" if p > 0 else "SB") if a > 0 else ("SC" if p > 0 else "LU"))
@@ -185,24 +202,28 @@ def _side(x, band):
     return 1 if x >= band else (-1 if x <= -band else 0)
 
 
+STATE_COLS = ("f60", "f30", "fday")      # futures states: text or None
+
+
 def add_reads(b: pd.DataFrame) -> pd.DataFrame:
     """The row reads per bar, from the past only (NaN / None where not readable)."""
     b = b.copy()
     nan = pd.Series(np.nan, index=b.index)
     seen = {c: b.get(f"n_{c}", nan).fillna(0) > 0 for c in ("lvl", "onet", "cp", "px")}
     if "lvl" in b:
-        dl, dp = b["lvl"] - b["lvl"].shift(B60), b["px"] - b["px"].shift(B60)
-        ends = seen["lvl"] & seen["lvl"].shift(B60, fill_value=False)
-        st = _fstate(dl, dp, b["gross"], F60_OI)
-        b["f60"] = [s if e else None for s, e in zip(st, ends)]
-        b["f60_dl"], b["f60_dp"] = dl, dp
+        for key, n, floor, px_floor in (("f60", B60, F60_OI, PX_FLOOR), ("f30", B30, F30_OI, PX30_FLOOR)):
+            dl, dp = b["lvl"] - b["lvl"].shift(n), b["px"] - b["px"].shift(n)
+            ends = seen["lvl"] & seen["lvl"].shift(n, fill_value=False)
+            st = _fstate(dl, dp, b["gross"], floor, px_floor)
+            b[key] = [s if e else None for s, e in zip(st, ends)]
+            b[f"{key}_dl"], b[f"{key}_dp"] = dl, dp
         b["fday"] = _fstate(b["lvl"], b["px"], b["gross"], FDAY_OI)
     else:
-        b["f60"] = b["fday"] = None
-        b["f60_dl"] = b["f60_dp"] = np.nan
+        b["f60"] = b["f30"] = b["fday"] = None
+        b["f60_dl"] = b["f60_dp"] = b["f30_dl"] = b["f30_dp"] = np.nan
     if "clr" not in b:
         b["clr"] = np.nan
-    for c in ("f60", "fday"):
+    for c in STATE_COLS:
         b[c] = b[c].astype(object)
     return b
 
@@ -221,19 +242,28 @@ def side_clr(x) -> int | None:
 
 
 def opt_reads(b: pd.DataFrame, obook: float) -> pd.DataFrame:
-    """Option shares of the book: o60 = 60-min buyer/writer change, oday = puts − calls added."""
+    """Option shares of the book: o60 / o30 = 60- / 30-min buyer/writer change, oday = puts − calls added."""
     b = b.copy()
-    if "onet" in b and obook > 0:
-        ends = (b["n_onet"] > 0) & (b["n_onet"].shift(B60, fill_value=0) > 0)
-        b["o60"] = ((b["onet"] - b["onet"].shift(B60)) / obook).where(ends)
-    else:
-        b["o60"] = np.nan
+    for key, n in (("o60", B60), ("o30", B30)):
+        if "onet" in b and obook > 0:
+            ends = (b["n_onet"] > 0) & (b["n_onet"].shift(n, fill_value=0) > 0)
+            b[key] = ((b["onet"] - b["onet"].shift(n)) / obook).where(ends)
+        else:
+            b[key] = np.nan
     b["oday"] = (-b["cp"] / obook) if "cp" in b and obook > 0 else np.nan
     return b
 
 
 # ── the rows ─────────────────────────────────────────────────────────────────────────────────
 ROWS = ("Next 1–2 hours", "Rest of today", "Tonight → tomorrow's open (BTST)", "Next 1–2 days (DCM)")
+HALF = hh.ROW                            # 'Next 30 min – 1 hour', under the first row when its switch is on
+# The two rows that look back a fixed time: reads, bars, first check, options line, and how each says it.
+WINDOWS = {
+    ROWS[0]: dict(f="f60", o="o60", n=B60, mins=60, first=FULL_HOUR, band=O60_BAND,
+                  need="a whole hour", ends="the last hour"),
+    HALF: dict(f="f30", o="o30", n=B30, mins=30, first=FULL_HALF, band=O30_BAND,
+               need="30 minutes", ends="the last 30 minutes"),
+}
 ROLE = ("top", "next", "rest")          # a bucket's place in its index (Nifty Top 10 = Bank Top 2)
 # A SECOND CUT, BY OWNER (Bank Nifty only, user 22 Dec 2026): the same members as private banks and
 # government-owned (PSU) banks. The lists are DCM's (index_stance.PSU_BANKS / PVT_BANKS — called, never
@@ -275,7 +305,7 @@ FUT_OI_NOTE = ("Futures OI in these tables is NSE's live running count. Checked 
 
 def _ftxt(state, dl=np.nan, dp=np.nan) -> str:
     """'🔴 price down · live OI up · futures −0.38%, OI +₹236 Cr'."""
-    if state is None:
+    if side_f(state) is None:                    # None, or the NaN pandas makes of it in a text column
         return "not read (log gap)"
     word = (f"{'🟢' if STATE_SIDE[state] > 0 else '🔴'} {FUT_WORD[state]}" if state in FUT_WORD
             else "⚪ moved under the floors")
@@ -310,10 +340,11 @@ def _track(b: pd.DataFrame, mask, sides: list, now) -> dict | None:
 
 def bucket_rows(b: pd.DataFrame, book: dict, mem: list, now, closed: bool,
                 words: dict | None, hist: dict | None, role: str, expiry: bool = False,
-                ended: str | None = None) -> list:
+                ended: str | None = None, half: bool = False) -> list:
     """[{h, fut: row, opt: row}] for one bucket — a row is fut_outlook's shape (stance, track,
     now, backed), so fut_outlook.stance_html draws it. `ended` = the time a finished session's
-    log stopped short of the close (its reads are as of then). Never raises."""
+    log stopped short of the close (its reads are as of then). `half` = with the 30 min – 1 hour
+    row, second. Never raises."""
     out = []
     hm = pd.Timestamp(now).strftime("%H:%M") if now is not None else ""
     last = b.iloc[-1] if len(b) else None
@@ -333,43 +364,43 @@ def bucket_rows(b: pd.DataFrame, book: dict, mem: list, now, closed: bool,
                                                     pd.Timestamp(now).normalize() if now is not None else None))
         return r
 
-    for h in ROWS:
+    for h in (ROWS[0], HALF, *ROWS[1:]) if half else ROWS:
         fut = opt = None
         try:
-            if h == ROWS[0]:
+            if h in WINDOWS:
+                W = WINDOWS[h]
+                fk, ok, mins = W["f"], W["o"], W["mins"]
+                early = f"{hm} — the {mins}-min read needs {W['need']} of trading (from {W['first']})"
                 if last is None or "lvl" not in b:
                     fut = {"now": "no futures readings for this bucket", "stance": None}
                 elif closed:
                     fut = {"now": "market closed", "stance": None}
-                elif hm < FULL_HOUR:
-                    fut = {"now": f"{hm} — the 60-min read needs a whole hour of trading (from {FULL_HOUR})",
-                           "stance": None}
+                elif hm < W["first"]:
+                    fut = {"now": early, "stance": None}
                 else:
-                    m = (b["hm"] >= FULL_HOUR) & b["lvl"].notna()
-                    sides = [side_f(s) if k else None for s, k in zip(b["f60"], seen_f)]
-                    fut = mk(side_f(last["f60"]), _track(b, m, sides, now),
-                             f"last 60 min: {_ftxt(last['f60'], last['f60_dl'], last['f60_dp'])}", "f60")
+                    m = (b["hm"] >= W["first"]) & b["lvl"].notna()
+                    sides = [side_f(s) if k else None for s, k in zip(b[fk], seen_f)]
+                    fut = mk(side_f(last[fk]), _track(b, m, sides, now),
+                             f"last {mins} min: {_ftxt(last[fk], last[fk + '_dl'], last[fk + '_dp'])}", fk)
                 if closed:
                     opt = {"now": "market closed", "stance": None}
                 elif last is None or "onet" not in b:
                     opt = {"now": "no buyer/writer read for this bucket yet", "stance": None}
-                elif hm >= FULL_HOUR and not np.isfinite(last.get("o60", np.nan)):
-                    opt = {"now": "no buyer/writer read at both ends of the last hour (log gap)", "stance": None}
-                elif closed:
-                    opt = {"now": "market closed", "stance": None}
-                elif hm < FULL_HOUR:
-                    opt = {"now": f"{hm} — the 60-min read needs a whole hour of trading (from {FULL_HOUR})",
-                           "stance": None}
+                elif hm < W["first"]:
+                    opt = {"now": early, "stance": None}
+                elif not np.isfinite(last.get(ok, np.nan)):
+                    opt = {"now": f"no buyer/writer read at both ends of {W['ends']} (log gap)", "stance": None}
                 else:
-                    m = (b["hm"] >= FULL_HOUR) & b["o60"].notna()
-                    sides = [_side(x, O60_BAND) if k else None for x, k in zip(b["o60"], seen_o)]
+                    m = (b["hm"] >= W["first"]) & b[ok].notna()
+                    sides = [_side(x, W["band"]) if k else None for x, k in zip(b[ok], seen_o)]
                     t1 = last["bar"]
-                    drv = _drivers(book, mem, t1 - pd.Timedelta(minutes=60), t1)
-                    sd = _side(last["o60"], O60_BAND)
+                    drv = _drivers(book, mem, t1 - pd.Timedelta(minutes=mins), t1)
+                    sd = _side(last[ok], W["band"])
                     opt = mk(sd, _track(b, m, sides, now),
-                             f"last 60 min: buyer/writer read {_rs(last['onet'] - b['onet'].shift(B60).iloc[-1])} "
-                             f"({_pp(last['o60'], 2)} of the option book) · {OPT_WORD.get(sd, '—')}"
-                             + (f" · grew most: {drv}" if drv else ""), "o60")
+                             f"last {mins} min: buyer/writer read "
+                             f"{_rs(last['onet'] - b['onet'].shift(W['n']).iloc[-1])} "
+                             f"({_pp(last[ok], 2)} of the option book) · {OPT_WORD.get(sd, '—')}"
+                             + (f" · grew most: {drv}" if drv else ""), ok)
             elif h == ROWS[1]:
                 if last is None or "lvl" not in b:
                     fut = {"now": "no futures readings for this bucket", "stance": None}
@@ -489,7 +520,7 @@ def dcm_cells(words: dict | None, mem: list) -> tuple:
 import threading as _threading
 import time as _time
 
-HIST_COLS = ["code", "d", "role", "bucket", "bar", "hm", "f60", "fday", "clr", "o60", "oday",
+HIST_COLS = ["code", "d", "role", "bucket", "bar", "hm", "f60", "f30", "fday", "clr", "o60", "o30", "oday",
              "n_lvl", "n_onet", "n_cp", "n_px", "ix"]
 AUTO_BUILD = True
 RETRY_S = 300
@@ -500,7 +531,7 @@ _H_THREAD = "bucket-horizon-build"
 
 def _cache_path():
     from .index_mgmt import DATA_DIR
-    return DATA_DIR / "bucket_horizon_v4.parquet"    # v4: each contract at its own lot; v3: read = newest reading <= STALE_MIN old; v2: + PSU / private
+    return DATA_DIR / "bucket_horizon_v5.parquet"    # v5: + 30-min reads; v4: each contract at its own lot; v3: read = newest reading <= STALE_MIN old; v2: + PSU / private
 
 
 def session_frame(code: str, d: dt.date) -> pd.DataFrame:
@@ -534,10 +565,24 @@ def session_frame(code: str, d: dt.date) -> pd.DataFrame:
     if not parts:
         return pd.DataFrame()
     x = pd.concat(parts, ignore_index=True)
-    for c in ("f60", "fday"):
+    for c in STATE_COLS:
         x[c] = [s if isinstance(s, str) else None for s in x[c]]
         x[c] = x[c].astype(object)
     return x
+
+
+RETRY_DAYS = 10
+
+
+def drop_unread(old: pd.DataFrame, today: dt.date) -> pd.DataFrame:
+    """Leaves out recent sessions stored without one futures or option read, so they are built again.
+    22 Dec 2026: Fin Nifty and Midcap were built before NSE's end-of-day file for the day was in, came
+    out empty, and would have stayed empty for good."""
+    if old.empty:
+        return old
+    read = (old[["n_lvl", "n_cp"]].fillna(0) > 0).any(axis=1).groupby([old["code"], old["d"]]).transform("any")
+    recent = old["d"] >= pd.Timestamp(today) - pd.Timedelta(days=RETRY_DAYS)
+    return old[read | ~recent]
 
 
 def build_history(today: dt.date | None = None) -> pd.DataFrame:
@@ -545,6 +590,7 @@ def build_history(today: dt.date | None = None) -> pd.DataFrame:
     today = today or im._now().date()
     path = _cache_path()
     old = pd.read_parquet(path) if path.exists() else pd.DataFrame(columns=HIST_COLS)
+    old = drop_unread(old, today)
     have = set() if old.empty else set(zip(old["code"], old["d"].dt.date))
     new = []
     for code in fo.CODES:
@@ -559,7 +605,7 @@ def build_history(today: dt.date | None = None) -> pd.DataFrame:
                     new.append(x)
     if new:
         old = pd.concat([o for o in (old, *new) if not o.empty], ignore_index=True)
-        for c in ("f60", "fday"):
+        for c in STATE_COLS:
             old[c] = [s if isinstance(s, str) else None for s in old[c]]
             old[c] = old[c].astype(object)
         tmp = path.with_suffix(".tmp")
@@ -591,6 +637,9 @@ def history() -> dict:
     return {**_H, "busy": busy}
 
 
+RUN_KEYS = tuple(W[k] for W in WINDOWS.values() for k in ("f", "o"))
+
+
 def _sides(g: pd.DataFrame, key: str) -> list:
     if key == "fday":
         return [side_f(s) if k > 0 else None for s, k in zip(g["fday"], g["n_lvl"].fillna(0))]
@@ -598,23 +647,23 @@ def _sides(g: pd.DataFrame, key: str) -> list:
         return [side_clr(x) if k > 0 else None for x, k in zip(g["clr"], g["n_px"].fillna(0))]
     if key == "oday":
         return [_side(x, ODAY_BAND) if k > 0 else None for x, k in zip(g["oday"], g["n_cp"].fillna(0))]
-    if key == "f60":
-        m = (g["hm"] >= FULL_HOUR).to_numpy()
-        return [side_f(s) if (k > 0 and mm) else None for s, k, mm in zip(g["f60"], g["n_lvl"].fillna(0), m)]
-    if key == "o60":
-        m = (g["hm"] >= FULL_HOUR).to_numpy()
-        return [_side(x, O60_BAND) if (k > 0 and mm and np.isfinite(x)) else None
-                for x, k, mm in zip(g["o60"], g["n_onet"].fillna(0), m)]
+    for W in WINDOWS.values():
+        m = (g["hm"] >= W["first"]).to_numpy()
+        if key == W["f"]:
+            return [side_f(s) if (k > 0 and mm) else None for s, k, mm in zip(g[key], g["n_lvl"].fillna(0), m)]
+        if key == W["o"]:
+            return [_side(x, W["band"]) if (k > 0 and mm and np.isfinite(x)) else None
+                    for x, k, mm in zip(g[key], g["n_onet"].fillna(0), m)]
     return []
 
 
 def persistence(h: pd.DataFrame) -> dict:
     """Earlier sessions, same rules: hold = per check the confirmed side and whether it was still
-    the read at the session's last check; runs = minutes each finished confirmed 1–2 h stance
-    lasted (the day's last run is cut by the close, left out)."""
+    the read at the session's last check; runs = minutes each finished confirmed 60- / 30-min
+    stance lasted (the day's last run is cut by the close, left out)."""
     if h is None or h.empty:
         return {"hold": pd.DataFrame(), "runs": {}}
-    rows, runs = [], {"f60": [], "o60": []}          # runs: (session, minutes)
+    rows, runs = [], {k: [] for k in RUN_KEYS}          # runs: (session, minutes)
     for (code, d, role), g in h.groupby(["code", "d", "role"], sort=False):
         g = g.sort_values("bar")
         hm = g["hm"].to_numpy()
@@ -630,7 +679,7 @@ def persistence(h: pd.DataFrame) -> dict:
                     c = raw
                 if c is not None:
                     rows.append((code, d, role, key, h_, c, c == final))
-        for key in ("f60", "o60"):
+        for key in RUN_KEYS:
             conf = fo.settle(_sides(g, key))
             n_ = 0
             for i, c in enumerate(conf):
@@ -648,7 +697,7 @@ def held_line(hist: dict, key: str, role: str, hm: str, side, day=None) -> str:
     Only sessions BEFORE `day` (a past session shown never sees its own future)."""
     ps = (hist or {}).get("persist") or {}
     D = pd.Timestamp(day) if day is not None else None
-    if key in ("f60", "o60"):
+    if key in RUN_KEYS:
         r = (ps.get("runs") or {}).get(key)
         if r is None or not len(r):
             return ""
@@ -656,7 +705,9 @@ def held_line(hist: dict, key: str, role: str, hm: str, side, day=None) -> str:
         if len(r) < 30:
             return ""
         return (f"on earlier days a confirmed stance here lasted {np.median(r):.0f} min (median); "
-                f"{(r >= 60).mean() * 100:.0f} in 100 lasted an hour or more")
+                + (f"{(r >= 30).mean() * 100:.0f} in 100 lasted 30 min or more, "
+                   f"{(r >= 60).mean() * 100:.0f} an hour or more" if key in (WINDOWS[HALF]["f"], WINDOWS[HALF]["o"])
+                   else f"{(r >= 60).mean() * 100:.0f} in 100 lasted an hour or more"))
     hold = ps.get("hold")
     if hold is None or hold.empty or side is None:
         return ""
@@ -743,7 +794,7 @@ ZONE_STUDY = {"sessions": 31, "dates": "13 Oct–22 Dec", "calls": -2.5, "puts":
               "fut_dn": 3.8, "through": "3–5", "same": 62}
 ZONE_SHARE = 0.02          # a band needs >= 2% of what the bucket added / traded today (a few lots is not a level)
 ZONE_MIN_STEPS = 10        # readings needed before any band is named
-ZONE_ROWS = {ROWS[0]: "2h", ROWS[1]: "close"}
+ZONE_ROWS = {ROWS[0]: "2h", HALF: "1h", ROWS[1]: "close"}
 _ZCOL = (("zce", "c"), ("zpe", "p"), ("zfv", "v"))
 
 
@@ -844,7 +895,7 @@ def zone_levels(z: dict | None, h: str, r: dict | None) -> tuple:
 def zone_tip(R, S, bk: str, h: str, r: dict | None, futures: bool) -> str:
     rng = (r or {}).get("range", {}).get(h) if r and not r.get("closed") else None
     span = ("" if not rng else
-            f"{'Next 2 h' if h == '2h' and rng[2] >= olv.H_MIN else f'To the close ({rng[2]:.0f} min)'} index range "
+            f"{'Next 2 h' if h == '2h' and rng[2] >= olv.H_MIN else 'Next 1 h' if h == '1h' and rng[2] >= 60 else f'To the close ({rng[2]:.0f} min)'} index range "
             f"{rng[0]:,.0f} – {rng[1]:,.0f} (ATM IV {r['iv']:.1f}, the Index F&O page's). ")
     what = ("where this bucket's stock futures TRADED most (₹, all live months; NSE's live futures OI runs "
             "high, so where OI was built cannot be read for stocks)" if futures else
@@ -895,6 +946,13 @@ PLAN_MEASURED = ("MEASURED 23 Dec 2026 on these bucket calls (32 dates, 4 indice
                  "risk 27 bp for 19 bp of room). Waiting for the entry zone: filled 52 in 100, then SL first 67 and "
                  "exit zone 15, average -1.6 bp (-2.7 to -0.6) - worse than not waiting. It bounds the loss; "
                  "it does not make the call right.")
+
+PLAN_MEASURED_1H = ("MEASURED 24 Dec 2026 on these 30-minute bucket calls (33 dates, 4 indices, every bucket, about 6,500 "
+                    "plans, many overlapping), over the next hour: no edge. Taken at the call price: exit zone first 47 "
+                    "in 100, SL first 24, neither in time 29, average +0.2 bp before costs (range -0.4 to +0.9); the SL "
+                    "was the further one (typical risk 23 bp for 14 bp of room). Waiting for the entry zone: filled 49 "
+                    "in 100, then SL first 57 and exit zone 17, average -0.4 bp (-1.0 to +0.2). It bounds the loss; it "
+                    "does not make the call right.")
 
 
 def upto_call(book: dict, tape: list | None, t0) -> tuple:
@@ -968,14 +1026,15 @@ def plan_html(cell: dict, k: str, h: str, mem: list, plans: CallPlans | None, bk
                 "where its stock calls (above) / puts (below) were opened most")
         z = dict(P[k], src=f"{bk}, bands of the INDEX price {what} up to then. {P[k]['src']}")
         # call_plan's evidence is about the index's own futures / options calls: these are the buckets'
-        return cp.html(z, plans.path, t0, P["early"]).replace(olv._plain(cp.MEASURED), olv._plain(PLAN_MEASURED))
+        said = PLAN_MEASURED_1H if h == ZONE_ROWS[HALF] else PLAN_MEASURED
+        return cp.html(z, plans.path, t0, P["early"]).replace(olv._plain(cp.MEASURED), olv._plain(said))
     except Exception:                                        # noqa: BLE001 - Res / Sup are left
         return ""
 
 
 def add_levels(rows: list, z: dict | None, r: dict | None, bk: str, expiry: bool,
                mem: list | None = None, plans: CallPlans | None = None) -> list:
-    """Under the Now cells of the Next 1–2 hours and Rest of today rows (in place): a LONG / SHORT →
+    """Under the Now cells of the rows in ZONE_ROWS (in place): a LONG / SHORT →
     Entry zone / Exit zone / SL set at the call; FLAT or no stance → the live Res / Sup."""
     for row in rows:
         h = ZONE_ROWS.get(row["h"])
@@ -1023,7 +1082,7 @@ def since_path(code: str, day: dt.date, tape: list | None, now) -> list:
 
 
 def add_since(rows: list, path: list) -> list:
-    """Index F&O's own line (fno_master.since_html) under the Now cells of the two intraday rows (in
+    """Index F&O's own line (fno_master.since_html) under the Now cells of the intraday rows (in
     place). It draws nothing for a row without a call: closed, a log gap, stock expiry day's options."""
     from . import fno_master as fm
     for row in rows:
@@ -1058,6 +1117,12 @@ INFO = {
                       "build-up vs covering). Options: the last "
                       "60 min change of the buyer/writer read (bullish − bearish ₹ Cr, OI x IV) as a share of "
                       "the bucket's whole option book. From 10:15; a turn counts after 10 min.",
+    HALF: "The row above with a 30-minute look-back (10:30 against 10:00), and lower 'no side' lines because half "
+          "the time sees half the change: futures OI under "
+          f"{F30_OI * 100:g}% of the bucket's futures OI or price under {PX30_FLOOR:g} points of % = FLAT, options "
+          f"under {O30_BAND * 100:g}% of the option book = FLAT. From {FULL_HALF}; a turn counts after 10 min. "
+          "Measured: a stance here lasted 20 min (median) and the index went with it about 50 in 100 — it says "
+          "what happened, not what comes next.",
     "Rest of today": "Futures: the day so far vs yesterday's close (same two numbers). Options: calls − puts "
                      "added since yesterday's close (₹ notional) as a share of the option book — puts added "
                      "more → LONG (support under), calls more → SHORT (cap above).",
@@ -1074,7 +1139,7 @@ HELP = (
     "The Index F&O page's **F&O trade horizon** table, one per bucket: what the bucket's stock "
     "futures and stock options show now, by horizon. The stance cell is built exactly as on Index F&O "
     "(a turn counts after 10 min, times are when the screen could first show it, the strip is the day "
-    "bar by bar). These are DESCRIPTIONS of what the bucket is doing — see the measured results "
+    "bar by bar). Hover a horizon's name for the table it was worked out from. These are DESCRIPTIONS of what the bucket is doing — see the measured results "
     "below before trading a row.\n\n"
     "**Entry zone / Exit zone / SL** (LONG or SHORT, while the session runs): index levels fixed when that "
     "row's stance came on screen and kept until it turns. LONG: entry = the band below, exit = the band "
@@ -1082,6 +1147,10 @@ HELP = (
     "Measured on 32 dates (about 6,700 plans): no edge — at the call price the exit "
     "came first 47 in 100, the SL 28 (the exit is usually nearer), −0.4 bp on average before costs; WAITING for "
     "the entry zone did worse (then SL first 67, exit 15, −1.6 bp). Use it to size the loss, not as a reason to trade.\n\n"
+    "**30m–1h switch** (in the first table's blue header): adds the 'Next 30 min – 1 hour' row to every table — the 1–2 hour read against 30 "
+    "minutes ago instead of 60. It turns sooner, and is no better as a call: measured on 41 dates (options 31), a "
+    "stance lasted 20 min (median), and the index went with it 52 in 100 after 30 min (futures) and 49 "
+    "(options), about 0 bp on average.\n\n"
     "**Since HH:MM** = how far the INDEX (not the bucket) has moved since that row's stance came on screen, "
     "same log and arithmetic as Index F&O. 'With the call' = it moved the stance's way so far; it is what "
     "happened, not what comes next.\n\n"
@@ -1099,6 +1168,28 @@ HELP = (
     "the bucket's price side. One lean, shown under the tables when it is on: Top LONG while Rest is "
     f"SHORT → index to the close +{STUDY['split_mean_bp']} bp, up {STUDY['split_up']} in 100 "
     f"({STUDY['dates']} dates) — a lean to watch, not an edge.")
+
+
+SWITCH = "bucket_half_hour"              # one switch for every bucket table; the choice is shared with Index F&O's
+
+
+def _switch(st) -> bool:
+    """Off by default. Remembered across an index or lane change under the Index F&O switch's own key, so
+    the row is on (or off) on both pages. `st` is the page's expander, not the streamlit module."""
+    from . import fno_master as fm
+    ss = getattr(st, "session_state", None)
+    if not hasattr(st, "toggle"):
+        return False
+    if not hasattr(ss, "get"):               # an expander answers any name with a function
+        import streamlit
+        ss = streamlit.session_state
+    kept = fm.SWITCH + "_kept"
+    if SWITCH not in ss:
+        ss[SWITCH] = bool(ss.get(kept, False))
+    on = bool(st.toggle("30m–1h", key=SWITCH, help="Show the 'Next 30 min – 1 hour' row in every table below: the "
+                                                   "same read, against 30 minutes ago instead of 60."))
+    ss[kept] = on
+    return on
 
 
 def render(st, snap: dict, labels: list, buckets: dict) -> None:
@@ -1145,14 +1236,30 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
         path = since_path(snap.get("code", ""), day, tape, now)
     except Exception:                                        # noqa: BLE001 - the tables draw without it
         path = []
+    from . import day_quiet as dq
+    quiet = dq.line(snap.get("code", ""), day, path)         # the index's day, as on Index F&O
+    if quiet:
+        st.markdown(quiet, unsafe_allow_html=True)
     plans = None if closed else CallPlans(snap.get("code", ""), day, book, tape, path)
+    drawn: list = []                                         # the tables so far
+    half = False                                             # read off the switch in the FIRST table's header
 
     def one(bk: str, mem_all: list, role: str, header_bg: str = fo.HEADER_BG):
+        nonlocal half
+        from . import bucket_cards as bc
+        # a box per table: the switch is laid over the first one's header, the hover cards over the next ones
+        box = st.container(key=f"bucket_box_{len(drawn)}") if hasattr(st, "container") else st
+        first = not drawn
+        drawn.append(bk)
+        if first:
+            half = _switch(box)
         mem = [s_ for s_ in mem_all if s_ not in held_out]
-        b = bucket_bars(readings(book, mem, snap.get("weights") or {}, tape))
+        fr = readings(book, mem, snap.get("weights") or {}, tape)
+        b = bucket_bars(fr)
         if not b.empty:
             b = opt_reads(b, option_book(book, mem))
-        rows = bucket_rows(b, book, mem, now, closed, words, hist, role, expiry=expiry, ended=ended)
+        rows = bucket_rows(b, book, mem, now, closed, words, hist, role, expiry=expiry, ended=ended,
+                           half=half)
         if not closed:
             try:
                 z = zone_rec(book, mem, tape)
@@ -1160,8 +1267,9 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
                 z = None
             add_levels(rows, z, rix, bk, expiry, mem, plans)
         add_index(add_since(rows, path), path)
-        _table(st, bk, mem, rows, header_bg)
-        return (rows[1]["fut"] or {}).get("stance")
+        _table(box, bk, mem, rows, header_bg, bc.cards(b, fr, book, mem, now, half, expiry), first)
+        day_row = next(x for x in rows if x["h"] == ROWS[1])   # by name: the switch adds a row before it
+        return (day_row["fut"] or {}).get("stance")
 
     allm = list(dict.fromkeys(x for bk in labels for x in (buckets.get(bk) or [])))
     own, unknown, why = owner_split(snap.get("code", ""), allm)
@@ -1296,25 +1404,35 @@ def owner_note(pvt: str | None, psu: str | None) -> str:
             "not a call.")
 
 
-def _table(st, bk: str, mem: list, rows: list, header_bg: str) -> None:
+def _table(st, bk: str, mem: list, rows: list, header_bg: str, cards: dict | None = None,
+           switch: bool = False) -> None:
+    """`cards` = bucket_cards.cards(): what hovering a row's name opens. `switch` = the 30m–1h switch sits
+    in this table's first header cell, so its header rows keep a fixed height and leave room for it."""
+    from . import bucket_cards as bc
+    cards = cards or {}
     td = fo._TD
     th = (f"background:{header_bg};color:#fff;font-weight:700;text-align:left;padding:7px 8px;"
           "border:1px solid #0e1117;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:help")
-    head = (f"<tr><th rowspan='2' style='{th}' title='{fo._tip(', '.join(mem))}'>"
+    if switch:
+        th += f";height:{bc.HEAD_PX}px;box-sizing:border-box"
+    room = f";vertical-align:top;padding-top:{bc.HEAD_PX // 2 - 4}px" if switch else ""
+    head = (f"<tr><th rowspan='2' style='{th}{room}' title='{fo._tip(', '.join(mem))}'>"
             f"{bk} · {len(mem)} stocks</th>"
             f"<th colspan='2' style='{th};text-align:center'>{bk.upper()} FUTURES</th>"
             f"<th colspan='2' style='{th};text-align:center'>{bk.upper()} OPTIONS</th></tr><tr>"
             + "".join(f"<th style='{th}'>{h}</th>" for h in ("Stance", "Now") * 2) + "</tr>")
     cells = []
     for r in rows:
+        c = cards.get(r["h"])
+        tip = "" if c else f" title='{fo._tip(INFO.get(r['h'], ''))}'"
         cells.append(
-            f"<tr><td style='{td};cursor:help' title='{fo._tip(INFO.get(r['h'], ''))}'><b>{r['h']}</b> "
-            "<span style='opacity:.6'>ⓘ</span></td>"
+            f"<tr><td style='{td};cursor:help'{tip}>{bc.horizon_cell(r['h'], c)}</td>"
             f"<td style='{td}'>{_cell(r['fut'])}</td><td style='{td}'>{r['fut'].get('now', '—')}</td>"
             f"<td style='{td};border-left:2px solid {header_bg}'>{_cell(r['opt'])}</td>"
             f"<td style='{td}'>{r['opt'].get('now', '—')}</td></tr>")
     st.markdown(
-        "<div style='width:100%;overflow-x:auto;margin-bottom:14px'>"
+        (bc.SWITCH_CSS + hh.CSS if switch else "")
+        + "<div class='bhwrap' style='width:100%;overflow-x:auto;margin-bottom:14px'>"
         f"<table style='width:100%;min-width:{fo.TABLE_MIN_PX}px;table-layout:fixed;font-size:0.84rem;"
         "line-height:1.35;border-collapse:collapse'>"
         "<colgroup>" + "".join(f"<col style='width:{w}%'>" for w in COL_W) + "</colgroup>"

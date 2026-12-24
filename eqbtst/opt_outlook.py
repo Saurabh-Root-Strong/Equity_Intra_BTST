@@ -117,11 +117,12 @@ def _num(x):
         return np.nan
 
 
-def session_feats(rows: list, day: dt.date) -> pd.DataFrame:
+def session_feats(rows: list, day: dt.date, w: int = W60) -> pd.DataFrame:
     """One expiry's chain readings for one session → per 5-min bar (right-labelled, last reading
     of the bar; n = readings in the bar, 0 = carried): zone OI, 60-min and since-yesterday OI
     change, OI-weighted IV change, who-traded states, net flow, put − call additions, ATM
-    straddle and IV, the index. Only the past at every bar."""
+    straddle and IV, the index. Only the past at every bar. w = bars the '60' columns look back
+    (12 = the 1–2 h row; 6 = the 30 min – 1 h row, eqbtst/half_hour.py): same maths, shorter window."""
     from . import index_fno as f
     rows = [r for r in rows or [] if r.get("k") and r.get("u") and r.get("t")]
     if len(rows) < 2:
@@ -182,26 +183,26 @@ def session_feats(rows: list, day: dt.date) -> pd.DataFrame:
     out = pd.DataFrame({"bar": grid, "n": n, "u": ub, "a": ab, "step": step})
     out["nr"] = fo.fresh_count(t, grid)            # read-or-gap: newest reading <= STALE_MIN old (n kept)
     L = len(grid)
-    sh = lambda x: np.vstack([np.full((W60, x.shape[1]), np.nan), x[:-W60]]) if L > W60 else np.full_like(x, np.nan)  # noqa: E731
+    sh = lambda x: np.vstack([np.full((w, x.shape[1]), np.nan), x[:-w]]) if L > w else np.full_like(x, np.nan)  # noqa: E731
     tot = np.zeros(L)
     for (z, s) in ZS:
         m = zmask[(z, s)]
         oi, iv = B[f"{s}oi"], B[f"{s}iv"]
         oi_then, iv_then = sh(oi), sh(iv)
         base = base_c if s == "c" else base_p
-        w = np.where(m & np.isfinite(oi), oi, 0.0)
-        zoi = w.sum(1)
+        wt = np.where(m & np.isfinite(oi), oi, 0.0)
+        zoi = wt.sum(1)
         d60 = np.where(m & np.isfinite(oi) & np.isfinite(oi_then), oi - oi_then, 0.0).sum(1)
         dd = np.where(m & np.isfinite(oi) & np.isfinite(base[None, :]), oi - base[None, :], 0.0).sum(1)
         dv = iv - iv_then
-        okv = m & np.isfinite(dv) & (w > 0)
-        div60 = np.where(okv.any(1), (np.where(okv, dv * w, 0).sum(1)) / np.maximum(np.where(okv, w, 0).sum(1), 1e-9), np.nan)
+        okv = m & np.isfinite(dv) & (wt > 0)
+        div60 = np.where(okv.any(1), (np.where(okv, dv * wt, 0).sum(1)) / np.maximum(np.where(okv, wt, 0).sum(1), 1e-9), np.nan)
         dvd = iv - iv0[s][None, :]
-        okd = m & np.isfinite(dvd) & (w > 0)
-        divd = np.where(okd.any(1), (np.where(okd, dvd * w, 0).sum(1)) / np.maximum(np.where(okd, w, 0).sum(1), 1e-9), np.nan)
-        div60[:W60] = np.nan
+        okd = m & np.isfinite(dvd) & (wt > 0)
+        divd = np.where(okd.any(1), (np.where(okd, dvd * wt, 0).sum(1)) / np.maximum(np.where(okd, wt, 0).sum(1), 1e-9), np.nan)
+        div60[:w] = np.nan
         p = f"{z}_{s}"
-        out[f"{p}_oi"], out[f"{p}_d60"], out[f"{p}_dd"] = zoi, np.where(np.arange(L) < W60, np.nan, d60), dd
+        out[f"{p}_oi"], out[f"{p}_d60"], out[f"{p}_dd"] = zoi, np.where(np.arange(L) < w, np.nan, d60), dd
         out[f"{p}_v60"], out[f"{p}_vd"] = div60, divd
         tot = tot + zoi
     tot = np.where(tot > 0, tot, np.nan)

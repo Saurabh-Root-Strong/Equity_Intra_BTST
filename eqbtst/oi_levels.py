@@ -33,12 +33,14 @@ import re
 import numpy as np
 import pandas as pd
 
-K_UP = {"2h": 0.64, "close": 0.67}
-K_DN = {"2h": 0.71, "close": 0.74}
+# "1h" = the 30 min – 1 h row, measured 23 Dec 2026 on the same logs (8,486 checks): fitted on the first
+# half of the dates each 80% edge held 74–76 in 100 on the second half, both together 50
+K_UP = {"1h": 0.66, "2h": 0.64, "close": 0.67}
+K_DN = {"1h": 0.72, "2h": 0.71, "close": 0.74}
 # 90% edges (same data, full sample): the outer side of a range-edge ZONE. Fitted on the first half
 # of the dates they held 87–90 in 100 on the second half.
-K_UP90 = {"2h": 0.86, "close": 0.92}
-K_DN90 = {"2h": 0.98, "close": 1.01}
+K_UP90 = {"1h": 0.94, "2h": 0.86, "close": 0.92}
+K_DN90 = {"1h": 1.00, "2h": 0.98, "close": 1.01}
 PAST_EDGE, PAST_ZONE = 23, 12               # in 100: price got past the 80% edge / past the 90% edge
 HELD_EDGE, HELD_BOTH = 77, 54               # in 100, walk-forward (second half of the dates)
 H_MIN = 120
@@ -140,7 +142,7 @@ def read(rows: list, b: pd.DataFrame | None, expiry: str | None = None, ref: str
         rt = pd.Timestamp.combine(t.date(), dt.time.fromisoformat(ref))
         out["stale"] = (rt - t).total_seconds() / 60 >= STALE_MIN
     if not out["closed"] and np.isfinite(iv):
-        for h, m in (("2h", min(H_MIN, left)), ("close", left)):
+        for h, m in (("1h", min(60, left)), ("2h", min(H_MIN, left)), ("close", left)):
             s = iv / 100 * np.sqrt(m / YEAR_MIN)
             out["range"][h] = (u * (1 - K_DN[h] * s), u * (1 + K_UP[h] * s), m,
                                u * (1 - K_DN90[h] * s), u * (1 + K_UP90[h] * s))
@@ -406,7 +408,8 @@ def opt_rs(r: dict | None, h: str) -> str:
         warn.append(f"⚠ before {CAL_FROM}: IV still settling")
     rng_txt = ""
     if rg:
-        span = "next 2 h" if h == "2h" and rg[2] >= H_MIN else f"to the close ({rg[2]:.0f} min)"
+        span = ("next 2 h" if h == "2h" and rg[2] >= H_MIN else "next 1 h" if h == "1h" and rg[2] >= 60
+                else f"to the close ({rg[2]:.0f} min)")
         rng_txt = f"{span} range {rg[0]:,.0f} – {rg[1]:,.0f}. "
     tip = (_src(R, S) + " " + rng_txt + (_range_tip(r) + " " if rg else "No ATM IV in the last 30 min: no range. ")
            + "A strike zone = strike ± 25 pts (closes park on strikes). " + TIP + " Strikes now: "

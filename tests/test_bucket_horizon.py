@@ -505,3 +505,172 @@ def test_index_level_is_the_last_line_of_the_1_2_hour_row_only():
     assert "Index <b>25,460</b>" in rows[0]["fut"]["now"] and "at 13:12" in rows[0]["opt"]["now"]
     assert all(r["fut"]["now"] == "f" for r in rows[1:])
     assert bh.add_index([{"h": bh.ROWS[0], "fut": {"now": "f"}, "opt": None}], [])[0]["fut"]["now"] == "f"
+
+# ── Next 30 min – 1 hour (24 Dec 2026) ───────────────────────────────────────────────────────
+def _half_rows(b, book, now, closed=False, **k):
+    return bh.bucket_rows(b, book, MEM, now, closed, {"err": "x"}, k.pop("hist", None), "top", half=True, **k)
+
+
+def test_half_row_off_changes_nothing_and_on_sits_second():
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, cp_path=lambda n: -np.arange(n) * 1.0,
+                 quad_bull=lambda n: np.arange(n) * 0.5)
+    b = _bars(book)
+    now = b["bar"].iloc[-1]
+    off = bh.bucket_rows(b, book, MEM, now, False, {"err": "x"}, None, "top")
+    on = _half_rows(b, book, now)
+    assert [r["h"] for r in off] == list(bh.ROWS)
+    assert [r["h"] for r in on] == [bh.ROWS[0], bh.HALF, *bh.ROWS[1:]]
+    assert repr([r for r in on if r["h"] != bh.HALF]) == repr(off)
+    assert on[1]["fut"]["now"].startswith("last 30 min: ") and on[1]["fut"]["stance"] == "LONG"
+    assert on[1]["opt"]["now"].startswith("last 30 min: buyer/writer read") and on[1]["opt"]["stance"] == "LONG"
+
+
+def test_half_reads_compare_with_exactly_thirty_minutes_ago():
+    # price and OI rise for 80 min, then fall: 30 min after the peak the hour still reads up, the half hour down
+    up = lambda n: np.where(np.arange(n) < 40, np.arange(n), 80 - np.arange(n)) * 1.0      # noqa: E731
+    b = _bars(_book(lambda n: np.arange(n) * 2.0, lambda n: up(n) * 0.01))
+    i = 14
+    assert b.loc[i, "f30_dl"] == pytest.approx(b.loc[i, "lvl"] - b.loc[i - 6, "lvl"])
+    assert b.loc[i, "f30_dp"] == pytest.approx(b.loc[i, "px"] - b.loc[i - 6, "px"])
+    assert (b["bar"].iloc[i] - b["bar"].iloc[i - bh.B30]) == pd.Timedelta(minutes=30)
+    j = b.index[b["bar"] == pd.Timestamp(f"{DAY} 10:55")][0]
+    assert b.loc[j, "f30"] == "SB" and b.loc[j, "f60"] == "LB"
+
+
+def test_half_floors_are_its_own():
+    # over 30 min: OI +1.5 Cr of ~2,000 (0.075%) — a side here, but under the hour's 0.12% line
+    assert bh._fstate([1.5], [0.05], [2000.0], bh.F30_OI, bh.PX30_FLOOR) == ["LB"]
+    assert bh._fstate([1.5], [0.05], [2000.0], bh.F60_OI) == [""]
+    assert bh._fstate([1.0], [0.05], [2000.0], bh.F30_OI, bh.PX30_FLOOR) == [""]
+    assert bh._fstate([9.0], [0.016], [2000.0], bh.F30_OI, bh.PX30_FLOOR) == ["LB"]
+    assert bh._fstate([9.0], [0.016], [2000.0], bh.F60_OI) == [""]             # the hour's price floor stands
+    assert bh.O30_BAND < bh.O60_BAND
+
+
+def test_half_row_early_gap_closed_and_expiry():
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, quad_bull=lambda n: np.arange(n) * 0.5)
+    b = _bars(book)
+
+    def at(hm, **k):
+        t = pd.Timestamp(f"{DAY} {hm}")
+        return _half_rows(b[b["bar"] <= t], book, t, **k)
+    r = at("09:40")[1]
+    assert all("needs 30 minutes of trading (from 09:45)" in r[k]["now"] and r[k]["stance"] is None for k in ("fut", "opt"))
+    r = at("10:00")                                             # the half hour reads, the hour does not yet
+    assert r[1]["fut"]["stance"] == "LONG" and r[0]["fut"]["stance"] is None
+    r = _half_rows(b, book, pd.Timestamp(f"{DAY} 15:30"), closed=True)[1]
+    assert r["fut"]["now"] == r["opt"]["now"] == "market closed"
+    r = at("11:00", expiry=True)[1]
+    assert r["opt"]["stance"] is None and "expiry day" in r["opt"]["now"] and "expiry day" in r["fut"]["now"]
+    # a log gap at the far end: nothing read 30 minutes ago → no read, no stance
+    g = b[b["bar"] <= pd.Timestamp(f"{DAY} 11:00")].copy()
+    g.loc[g.index[-1 - bh.B30], ["n_lvl", "n_onet"]] = 0
+    g = bh.opt_reads(bh.add_reads(g), bh.option_book(book, MEM))
+    r = _half_rows(g, book, g["bar"].iloc[-1])
+    assert "not read (log gap)" in r[1]["fut"]["now"] and r[1]["fut"]["stance"] is None
+    assert "both ends of the last 30 minutes (log gap)" in r[1]["opt"]["now"]
+    assert r[0]["fut"]["stance"] == "LONG"
+    g.loc[g.index[-1 - bh.B60], "n_lvl"] = 0                    # the hour row says the same of its own gap
+    r = _half_rows(bh.add_reads(g), book, g["bar"].iloc[-1])
+    assert "not read (log gap)" in r[0]["fut"]["now"] and r[0]["fut"]["stance"] is None
+    assert _half_rows(pd.DataFrame(), {}, None)[1]["fut"]["stance"] is None       # no log at all
+
+
+def test_half_held_line_and_persistence_use_earlier_days_only():
+    runs = pd.DataFrame({"d": pd.Timestamp("2026-11-01") + pd.to_timedelta(np.arange(60), "D"), "mins": [20.0, 40.0, 70.0] * 20})
+    hist = {"persist": {"hold": pd.DataFrame(), "runs": {"f30": runs, "f60": runs}}}
+    t = bh.held_line(hist, "f30", "top", "11:00", 1)
+    assert "lasted 40 min (median)" in t and "67 in 100 lasted 30 min or more, 33 an hour or more" in t
+    assert "30 min or more" not in bh.held_line(hist, "f60", "top", "11:00", 1)
+    assert bh.held_line(hist, "f30", "top", "11:00", 1, pd.Timestamp("2026-11-10")) == ""      # 9 earlier runs
+    assert {"f30", "o30"} <= set(bh.HIST_COLS) and set(bh.RUN_KEYS) == {"f60", "o60", "f30", "o30"}
+
+
+def test_half_reads_never_change_when_later_readings_arrive():
+    rng = np.random.default_rng(4)
+    p, q = rng.normal(0, 1.5, 80).cumsum(), rng.normal(0, .02, 80).cumsum()
+    book = _book(lambda n: p[:n], lambda n: q[:n], quad_bull=lambda n: p[:n])
+    full = bh.bucket_bars(bh.readings(book, MEM, {}, None))
+    cut = pd.Timestamp(f"{DAY} 11:00")
+    part = {"ser": {k: v[v.index <= cut] for k, v in book["ser"].items()},
+            "quad": {k: v[v.index <= cut] for k, v in book["quad"].items()}, "last": book["last"]}
+    b = bh.bucket_bars(bh.readings(part, MEM, {}, None))
+    assert list(b["f30"]) == list(full.loc[full["bar"] <= cut, "f30"])
+
+
+def test_half_row_carries_levels_and_since_but_not_the_index_line():
+    z = _z(1005.0, {98: [1, 30, 5], 103: [40, 0, 9]})
+    r = _rix(960.0, 1060.0)
+    r["range"]["1h"] = (980.0, 1040.0, 60)
+    rows = [{"h": h, "fut": {"now": "f"}, "opt": {"now": "o"}} for h in (bh.ROWS[0], bh.HALF)]
+    bh.add_levels(rows, z, r, "Top 10", expiry=False)
+    assert "Res:" in rows[1]["fut"]["now"] and "Next 1 h index range 980 – 1,040" in rows[1]["opt"]["now"]
+    path = [(pd.Timestamp("2026-12-22 10:19"), 25_000.0), (pd.Timestamp("2026-12-22 11:10"), 24_986.0)]
+    rows = [{"h": h, "fut": _srow("SHORT"), "opt": _srow("LONG")} for h in (bh.ROWS[0], bh.HALF)]
+    bh.add_index(bh.add_since(rows, path), path)
+    assert "with the call" in rows[1]["fut"]["now"]
+    assert "Index <b>24,986" in rows[0]["fut"]["now"] and "Index <b>24,986" not in rows[1]["fut"]["now"]
+
+
+class _Sw:
+    def __init__(self, on, ss=None):
+        self.on, self.session_state, self.seen = on, {} if ss is None else ss, None
+
+    def toggle(self, label, key=None, **k):
+        self.seen = self.session_state[key]
+        self.session_state[key] = self.on
+        return self.on
+
+
+def test_switch_is_off_by_default_and_shared_with_index_fno():
+    from eqbtst import fno_master as fm
+    st = _Sw(False)
+    assert bh._switch(st) is False and st.seen is False
+    st = _Sw(True, {fm.SWITCH + "_kept": True})                 # turned on on the Index F&O page
+    assert bh._switch(st) is True and st.seen is True
+    del st.session_state[bh.SWITCH]                             # Streamlit drops an undrawn widget
+    assert bh._switch(st) is True and st.seen is True
+    assert bh.SWITCH != fm.SWITCH and bh._switch(object()) is False
+
+
+def test_switch_works_inside_a_real_expander():
+    from streamlit.testing.v1 import AppTest
+
+    def app():
+        import streamlit as st
+        from eqbtst import bucket_horizon as bh, fno_master as fm
+        st.write(f"on={bh._switch(st.expander('x'))} kept={st.session_state[fm.SWITCH + '_kept']}")
+    at = AppTest.from_function(app, default_timeout=30).run()
+    assert not at.exception and at.markdown[0].value == "on=False kept=False"
+    at.toggle[0].set_value(True).run()
+    assert not at.exception and at.markdown[0].value == "on=True kept=True"
+
+
+def test_split_note_reads_the_day_row_with_the_switch_on(monkeypatch):
+    """The half row sits where 'Rest of today' used to: the notes must still read the day's side."""
+    day = {"Top": "LONG", "Next": "FLAT", "Rest": "SHORT"}
+    notes = {}
+    monkeypatch.setattr(bh, "_table", lambda *a: None)
+    monkeypatch.setattr(bh, "since_path", lambda *a: [])
+    monkeypatch.setattr(im, "_screen_book", lambda snap: {})
+    order = iter(["LONG", "FLAT", "SHORT"] * 2)
+
+    def rows(*a, half=False, **k):
+        side = next(order)
+        mk = lambda h, s: {"h": h, "fut": {"stance": s, "now": ""}, "opt": {"stance": None, "now": ""}}   # noqa: E731
+        return [mk(h, side if h == bh.ROWS[1] else "FLAT") for h in ((bh.ROWS[0], bh.HALF, *bh.ROWS[1:]) if half else bh.ROWS)]
+    monkeypatch.setattr(bh, "bucket_rows", rows)
+    for on in (False, True):
+        st = _Sw(on)
+        st.info = lambda x: notes.__setitem__(on, x)            # noqa: B023
+        st.markdown = st.caption = st.warning = lambda *a, **k: None
+        bh.render(st, {"day": DAY, "code": "NIFTY"}, list(day), {k: MEM for k in day})
+    assert notes[True] == notes[False] and "Top LONG while Rest SHORT" in notes[True]
+
+
+def test_a_recent_session_stored_empty_is_built_again():
+    mk = lambda code, d, n: {"code": code, "d": pd.Timestamp(d), "n_lvl": n, "n_cp": n}                    # noqa: E731
+    old = pd.DataFrame([mk("NIFTY", "2026-12-22", 3.0), mk("NIFTY", "2026-12-22", np.nan), mk("FINNIFTY", "2026-12-22", np.nan),
+                        mk("FINNIFTY", "2026-10-15", np.nan)])
+    left = bh.drop_unread(old, dt.date(2026, 12, 24))
+    assert list(zip(left["code"], left["d"].dt.day)) == [("NIFTY", 22), ("NIFTY", 22), ("FINNIFTY", 15)]
