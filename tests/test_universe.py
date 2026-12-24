@@ -287,19 +287,21 @@ def test_price_cap_filters_rows(monkeypatch):
 
 # ── audit points 1-3 (user, 21 Dec 2026) ────────────────────────────────────────────────────
 def test_gate_needs_a_firm_stance(monkeypatch):
-    """1. A stance under 50% pressure says nothing (measured) -> it opens neither tab."""
+    """1. A stance at 40% pressure or under runs against itself (measured) -> neither tab."""
     v = dict(_VIEWS)
     v["WEAKL"] = ("🟢 LONG 20%", "—", "long", "Banking", 0.20)
-    v["EDGE"] = ("🟢 LONG 50%", "—", "long", "IT", 0.50)              # exactly 50% is firm
+    v["EDGE"] = ("🟢 LONG 41%", "—", "long", "IT", 0.41)              # 41% is more than 40%
+    v["AT40"] = ("🟢 LONG 40%", "—", "long", "Auto", 0.40)            # exactly 40% is not
     v["NAP"] = ("🟢 LONG", "—", "long", "Defence", float("nan"))      # model not fitted
     monkeypatch.setattr(sector_view, "views", lambda d: (v, {"date_used": d}))
     df, (ok, why, meta) = _gate([("WEAKL", "LONG"), ("EDGE", "LONG"), ("NAP", "LONG"),
-                                 ("WEAKL", "SHORT"), ("WEAKL", "—")])
-    assert ok.tolist() == [False, True, True, False, True]
+                                 ("WEAKL", "SHORT"), ("WEAKL", "—"), ("AT40", "LONG")])
+    assert ok.tolist() == [False, True, True, False, True, False]
     assert "near the flip" in why[0] and "Banking" in why[0]
     assert "is 🟢 LONG 20%" in why[3] and "near the flip" not in why[3]   # wrong side says so first
-    assert meta["weak"] == 1 and meta["press_na"] == 1 and meta["blocked"] == 2
-    assert sector_view.GATE_MIN_PRESSURE == 0.50
+    assert "40% or under" in why[5]
+    assert meta["weak"] == 2 and meta["press_na"] == 1 and meta["blocked"] == 3
+    assert sector_view.GATE_MIN_PRESSURE == 0.40
 
 
 def _uni_frame():
@@ -376,7 +378,7 @@ def test_scan_uses_the_three_way_floor_and_grow_only_board():
 
 # ── audit round 2 (21 Dec 2026) ─────────────────────────────────────────────────────────────
 def test_gate_judges_the_percent_the_cell_shows(monkeypatch):
-    v = {"R": ("🟢 LONG 50%", "—", "long", "IT", 0.496), "L": ("🟢 LONG 49%", "—", "long", "X", 0.494)}
+    v = {"R": ("🟢 LONG 41%", "—", "long", "IT", 0.406), "L": ("🟢 LONG 40%", "—", "long", "X", 0.404)}
     monkeypatch.setattr(sector_view, "views", lambda d: (v, {"date_used": d}))
     _, (ok, why, m) = _gate([("R", "LONG"), ("L", "LONG")])
     assert ok.tolist() == [True, False] and m["weak"] == 1

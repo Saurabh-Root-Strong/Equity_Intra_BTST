@@ -1320,18 +1320,19 @@ ARB_COLS = {"carry": st.column_config.TextColumn(
 SECTOR_GATE_HELP = (
     "**ON (default):** the 🟢 LONG tab only takes stocks whose **sector's trend stance is "
     "LONG** on DCM *Sector Performance*, and the 🔴 SHORT tab only stocks whose sector is "
-    "**SHORT**, and only when that stance is **firm: pressure ≥ 50%** (DCM's chance it still "
-    "holds 10 sessions on). A LONG setup in a SHORT or FLAT sector, in a LONG sector under 50% "
+    "**SHORT**, and only when that stance shows **pressure above 40%** (DCM's chance it still "
+    "holds 10 sessions on). A LONG setup in a SHORT or FLAT sector, in a LONG sector at 40% or under "
     "(*near the flip*), or in a stock DCM's sector board does not carry moves to ⚪ No side, and "
     "the `sector gate` column says why. With 🧲 S/R on, the same "
     "rule splits *at SUPPORT* / *at RESISTANCE*.\n\n"
     "The stance is DCM's end-of-day read (the board's as-of close), so it does not change "
     "during the session. The `sector tilt` cell shows it on every row.\n\n"
-    "**Why 50%** (measured on DCM's panel, 2020–26, each sector against the same day's other "
-    "sectors): stances ≥ 50% went their way by +0.17% over the next 10 sessions (t 2.2, 5 of 7 "
-    "years); stances under 50% by −0.17% (t −0.9) — nothing. All of the LONG − SHORT spread "
-    "sits in the firm readings, so a stance near the flip is treated like FLAT. About a quarter "
-    "of LONG/SHORT readings are under 50%.\n\n"
+    "**Why above 40%** (measured on DCM's panel, 2020–26, each sector against the same day's "
+    "other sectors, over the next 10 sessions): 50%+ stances went their way by +0.17% (t 2.2); "
+    "41–49% by +0.11% (t 0.5, positive in 6 of 7 years) — weak, but not the wrong way; **40% "
+    "and under by −0.36% (t −1.75), against their own stance.** So a stance at 40% or under is "
+    "treated like FLAT. Above 40% as a whole: +0.15% (t 2.25), and about 1 in 8 LONG/SHORT "
+    "readings is blocked.\n\n"
     "**Measured (DCM, 2018–26):** one sector's stance earns nothing on its own (t +1.0). "
     "Across sectors, LONG − SHORT sectors = +0.35% over 10 sessions (t 2.1), and the labels "
     "flip ~40 times a year, so costs eat most of it. Inside a subsector, the stocks AHEAD of "
@@ -2273,7 +2274,7 @@ if tf == "Intraday":
             format_func=lambda t: f"{universe.LABEL[t]} ({universe.SCAN_COST[t]} scan)",
             help=universe.HELP)
         _stance_gate = _uc2.toggle(
-            "🧭 **LONG / SHORT only from sectors DCM calls LONG / SHORT (firm ≥ 50%)**", value=True,
+            "🧭 **LONG / SHORT only from sectors DCM calls LONG / SHORT (pressure > 40%)**", value=True,
             key="sec_stance_gate", help=SECTOR_GATE_HELP)
         # One toggle PER TIER (its own key), ON by default for "All" only (user, 21 Dec 2026).
         _px_cap = _uc3.toggle(
@@ -2451,13 +2452,18 @@ if tf == "Intraday":
         if (_sc_tier != "fno" or sc.get("max_price")) and sc.get("n_tier_req"):
             _pxs = (f" → **{sc.get('n_tier', 0) - sc.get('n_px_cut', 0)}** closed under "
                     f"₹{sc['max_price']:,.0f}" if sc.get("max_price") else "")
-            _lq = [x for x in (f"{sc['n_liq_median']} on their 20-day median" if sc.get("n_liq_median") else "",
-                               f"{sc['n_liq_today']} on today's turnover" if sc.get("n_liq_today") else "") if x]
-            st.caption(f"🌐 {universe.LABEL.get(_sc_tier)}: **{sc['n_tier_req']}** names in the "
-                       f"tier → **{sc.get('n_tier', 0)}** traded ≥ ₹"
-                       f"{config.BOARD_LIQ_MIN_LACS / 100:g} Cr (last session, 20-day median or "
-                       f"today{'; ' + ', '.join(_lq) if _lq else ''}){_pxs} → "
-                       f"**{sc['n_scanned']}** priced now.")
+            # Checked in order, a stock counted once, under the FIRST reading that passes it.
+            _nm, _nt = int(sc.get("n_liq_median") or 0), int(sc.get("n_liq_today") or 0)
+            _npass = int(sc.get("n_tier", 0))
+            _nlast = max(_npass - _nm - _nt, 0)
+            _drop = max(int(sc["n_tier_req"]) - _npass, 0)
+            st.caption(f"🌐 {universe.LABEL.get(_sc_tier)}: **{sc['n_tier_req']}** stocks in the "
+                       f"tier → **{_npass}** qualify (EITHER last session's traded value ≥ "
+                       f"₹{config.BOARD_LIQ_MIN_LACS / 100:g} Cr, OR 20-session median traded "
+                       f"value ≥ ₹{config.BOARD_LIQ_MIN_LACS / 100:g} Cr, OR today's so far ≥ "
+                       f"₹{config.BOARD_LIQ_MIN_LACS / 100:g} Cr): **{_nlast}** on last session · "
+                       f"**{_nm}** stocks on their 20-session median only · **{_nt}** on today "
+                       f"so far only · {_drop} dropped{_pxs} → **{sc['n_scanned']}** priced now.")
         _nb = sc.get("n_no_hist", 0) if _sc_tier != "fno" else sc.get("n_blank_intraday", 0)
         if _nb and _sc_tier != "fno":
             # A WIDER UNIVERSE HAS A KNOWN, NOT A TRANSIENT, GAP: names outside NIFTY 500 have
@@ -3592,7 +3598,7 @@ if tf == "Intraday":
                             st.caption(f"🧭 Sector-stance gate ON (DCM, {_gm.get('date_used'):%d %b} "
                                        f"close): **{len(_moved)}** LONG/SHORT setups moved to No "
                                        "side — their sector's stance points the other way, is "
-                                       "FLAT, or is near the flip (under 50%) "
+                                       "FLAT, or is near the flip (40% or under) "
                                        f"({_gm.get('weak', 0)} of them; `sector gate` column)."
                                        + (f" {_gm['press_na']} judged on the stance alone (DCM "
                                           "pressure not fitted)." if _gm.get("press_na") else "") if _gm.get("date_used") else
@@ -4061,7 +4067,7 @@ if tf == "Intraday":
                 st.caption(f"🧭 Sector-stance gate ON: **{_gate_moved}** "
                            + ("level" if _by_level else "LONG/SHORT")
                            + " candidates moved to the third tab — their sector's DCM stance "
-                           "points the other way, is FLAT, or is near the flip (under 50%) "
+                           "points the other way, is FLAT, or is near the flip (40% or under) "
                            f"({_gmL.get('weak', 0) + _gmS.get('weak', 0)} of them; "
                            "`sector gate` column).")
             _lbl_l = ("🟢 LONG · at SUPPORT" if _by_level

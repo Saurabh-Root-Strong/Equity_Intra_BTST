@@ -177,16 +177,18 @@ def prefix(df: pd.DataFrame, as_of, col: str = "sector tilt") -> pd.DataFrame:
 # cannot change between scans and the gate never flickers on the 5 s tick.
 GATE_COL = "sector gate"
 _NEED = {"LONG": "long", "SHORT": "short"}
-# ONLY A FIRM STANCE OPENS A TAB (user, 21 Dec 2026). DCM's pressure = the walk-forward chance the
-# sector keeps its stance 10 sessions on. Measured here on DCM's own panel (2020-26, refit each
-# January, sector excess over the same day's other sectors, signed by the stance):
-#   pressure >= 50%  +0.037%/1 session (t +4.2) · +0.168%/10 non-overlapping (t +2.2, 5 of 7 yrs +)
-#   pressure <  50%  -0.019%/1 session (t -1.3) · -0.172%/10 non-overlapping (t -0.9)
-# i.e. ALL of the LONG-vs-SHORT sector spread sits in the firm readings; a stance under 50% says
-# nothing (DCM: it survives 10 sessions 44% of the time, median 5 sessions left) -- it is a FLAT
-# sector in all but name, so it opens neither tab. 25% of LONG/SHORT sector-days are under 50%.
-# A missing pressure (DCM's model not fitted) falls back to the stance alone, and says so.
-GATE_MIN_PRESSURE = 0.50
+# ONLY A STANCE ABOVE 40% OPENS A TAB (user: 21 Dec 2026 at 50%, 22 Dec 2026 moved to "more than
+# 40%"). DCM's pressure = the walk-forward chance the sector keeps its stance 10 sessions on.
+# Measured on DCM's own panel (2020-26, refit each January, sector excess over the same day's
+# other sectors, signed by the stance; bands on the % the cell shows):
+#   <= 40%  -0.009%/1 session (t -0.4) · -0.357%/10 non-overlapping (t -1.75)   12% of rows
+#   41-49%  -0.006%/1 session (t -0.3) · +0.112%/10 non-overlapping (t +0.5, 6 of 7 yrs +)  12%
+#   >= 50%  +0.036%/1 session (t +4.1) · +0.165%/10 non-overlapping (t +2.2)    76%
+#   >  40%  +0.029%/1 session (t +3.7) · +0.150%/10 non-overlapping (t +2.25)   88%
+# The real dead zone is 40% and under (DCM's "near the flip"): it runs AGAINST its own stance.
+# 41-49% is weak but not wrong-way over 10 sessions, so admitting it costs ~0.015%/10 sessions for
+# ~15% more names. A missing pressure (DCM's model not fitted) falls back to the stance alone.
+GATE_MIN_PRESSURE = 0.40         # a stance must show MORE than this (41%+) to open a tab
 
 
 def gate(df: pd.DataFrame, as_of, side) -> tuple:
@@ -229,12 +231,12 @@ def gate(df: pd.DataFrame, as_of, side) -> tuple:
             pr = float("nan")
         if pr != pr:                                   # model not fitted: the stance alone decides
             n_na += 1
-        # judged on the % the cell SHOWS: 0.496 reads "LONG 50%" and must not be called under 50%
-        elif round(pr * 100) < round(GATE_MIN_PRESSURE * 100):
+        # judged on the % the cell SHOWS: 0.404 reads "LONG 40%" and is blocked, 0.406 reads 41%
+        elif round(pr * 100) <= round(GATE_MIN_PRESSURE * 100):
             allow[i] = False
             n_weak += 1
             why[i] = (f"{sv.upper()} setup · {rec[3]} is {rec[0]} — near the flip "
-                      f"(under {GATE_MIN_PRESSURE:.0%})")
+                      f"({GATE_MIN_PRESSURE:.0%} or under)")
     return allow, why, {"reason": "", "on": True, "date_used": meta.get("date_used"),
                         "blocked": int((~allow).sum()), "weak": n_weak, "press_na": n_na}
 

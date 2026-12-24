@@ -2964,9 +2964,11 @@ def universe_mtf_scan(date=None, allow_offhours: bool = False, tier: str = "fno"
            # which universe this board is, how many names it asked for, and why it fell short
            "tier": tier, "tier_note": _tier_note, "n_tier": _n_liq,
            "max_price": max_price, "n_px_cut": _n_liq - int(len(uni)),
-           # how many passed the liquidity floor only on their 20-session median / only today
-           "n_liq_median": int((_liq_basis.reindex(uni.index) == "median").sum()),
-           "n_liq_today": int((_liq_basis.reindex(uni.index) == "today").sum()),
+           # how many passed the liquidity floor only on their 20-session median / only today --
+           # counted over the SAME set as n_tier (before the price cut), so the banner's
+           # last + median + today adds up to n_tier
+           "n_liq_median": int((_liq_basis == "median").sum()),
+           "n_liq_today": int((_liq_basis == "today").sum()),
            "n_tier_req": int(len(_tier_syms)),
            # names with no PRIOR intraday history: today's 15m reads, 1h/2h/4h cannot. On a
            # wider tier these are the names outside NIFTY 500 (no NSE tape) -- a known gap the
