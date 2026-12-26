@@ -75,7 +75,7 @@ def test_options_table_and_master_carry_the_row():
     assert lean["h"] == ol.ROW and lean["stance"] == "SHORT" and lean["backed"] == ""
     assert "Size only" in lean["verdict"] and rows[4]["h"] == "To expiry (range)"
     m = {r["h"]: r for r in fm.master([], rows)}
-    assert m["Next 1–2 days"]["opt"] is lean and m["To expiry"]["opt"] is rows[4]
+    assert m["Next 1–2 days"]["opt"] is lean
     # no live chain: the DCM row still reads
     none = oo.outlook("BANKNIFTY", DAY, {"hist": None}, {"note": "no live expiry logged"})
     assert none[3]["stance"] == "SHORT" and "BEARISH" in none[3]["now"]

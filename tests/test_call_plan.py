@@ -81,9 +81,9 @@ def test_master_cell_flat_keeps_res_sup_and_index_line():
     path = _p(("12:24", 25403), ("12:42", 25432))
     plan = {"fut": cp.zones(1, R, S)}
     long_ = {"stance": "LONG", "track": {"since": T0}}
-    h = fm._call_lines(long_, "fut", "LIVE", plan, path)
-    assert "LIVE" not in h and "Entry zone" in h and "Since 12:25" in h
-    h = fm._call_lines({"stance": "FLAT", "track": {"since": T0}}, "fut", "LIVE", {}, path)
+    h = fm.zone_lines(long_, "fut", "LIVE", plan, path)
+    assert "LIVE" not in h and "Entry zone" in h and "Since 12:25" in fm.since_html(long_, path)
+    h = fm.zone_lines({"stance": "FLAT", "track": {"since": T0}}, "fut", "LIVE", {}, path)
     assert h.startswith("LIVE") and "Entry zone" not in h
-    assert fm._call_lines(long_, "fut", "LIVE", {}, path).startswith("LIVE")            # zones not read
+    assert fm.zone_lines(long_, "fut", "LIVE", {}, path).startswith("LIVE")            # zones not read
     assert "Index 25,432 at 12:42" in _t(fm.index_line(path)) and fm.index_line([]) == ""

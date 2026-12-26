@@ -8,12 +8,16 @@ changes, so its 'no side' lines are set to leave it FLAT about as often as the 1
 MEASURED 23 Dec 2026 (4 indices; futures 27 sessions, options 113; entry at the reading after the turn):
   FLAT share      futures 22 in 100 at an OI floor of 0.05% (1–2 h row: 20 at 0.1%; 31 with 0.1% here);
                   options 70 at a 2% net line (1–2 h row: 68 at 3%; 80 with 3% here).
-  how long        a confirmed stance lasted 25 min (median) on both sides; 30 min or more 40 in 100
-                  (futures) / 43 (options); an hour or more 11 / 17. Turns a day 9.2 / 6.6 (1–2 h: 7.1 / 5.4).
+                  Since 25 Dec 2026 a price move under 0.02% is FLAT too: 37 in 100 (33 without; 29 sessions),
+                  turns a day 6.4 (6.3), index after 60 min 50 in 100, +0.9 bp [−0.9, +2.9].
+  how long        a confirmed stance lasted 25 min (median; options 20); 30 min or more 40 in 100
+                  (futures); an hour or more 11. Turns a day 9.2 / 6.1 (1–2 h: 7.1 / 5.4).
   direction       NO EDGE. Index went with the call after 30 min: futures 53 in 100, +1.1 bp [−0.6, +2.8];
-                  options 49, −0.8 [−1.6, +0.1]; after 60 min futures 51, +1.3 [−1.0, +3.5]; options 47,
-                  −1.8 [−3.0, −0.6]. A futures round trip costs about 3 bp.
-  IV yardstick    the usual 30-min IV change is 0.82 × the usual 60-min one, its wobble 0.69 ×.
+                  options 48, −0.7 [−1.5, +0.1]; after 60 min futures 51, +1.3 [−1.0, +3.5]; options 47,
+                  −1.5 [−2.6, −0.4]. A futures round trip costs about 3 bp.
+  IV yardstick    half the usual 60-min IV change, √½ of its wobble (opt_outlook.label, mins=30). Until
+                  25 Dec 2026 the change was taken at 0.82 ×, which left the afternoon −0.1 vol pts low
+                  (towards 'writers'); the options figures above are re-measured with the right one.
 """
 from __future__ import annotations
 
@@ -30,23 +34,36 @@ W = 30 // fo.BAR                             # bars looked back
 FULL = "09:45"                               # the first check with 30 minutes of trading behind it
 OI_MIN = fo.OI_MIN / 2
 NET_BAND = 0.02
-IV_DRIFT, IV_WOBBLE = 0.82, 0.69
 HELD = ("on earlier days a confirmed stance here lasted 25 min (median); 40 in 100 lasted 30 min or more, "
         "11 an hour or more")
 CHECKS = 5                                   # checks listed on the hover card
 
 
-def fut_sides(b: pd.DataFrame | None, w: int = W, floor: float = OI_MIN) -> pd.DataFrame:
+def fut_sides(b: pd.DataFrame | None, w: int = W, floor=OI_MIN, mn: int | None = None) -> pd.DataFrame:
     """Per check of the w-bar read: bar, bar0 (compared with), p0, p1, dp, doi, state, side (None = not
-    read near either end). Bars before the first full window are left out."""
+    read near either end). Bars before the first full window are left out.
+    mn (eqbtst/horizon_ladder.py): it speaks mn bars after the first bar the futures were READ on, and a
+    window not full yet starts there (22 Dec 2026: the 09:15 reading held no contract, and every window
+    counted from it stayed unread for hours).
+    floor = a share of all OI, or a function of the minutes looked back."""
     if b is None or not len(b) or "fpx" not in b or "oi" not in b:
         return pd.DataFrame()
-    x = pd.DataFrame({"bar": b["bar"], "bar0": b["bar"].shift(w), "p0": b["fpx"].shift(w), "p1": b["fpx"]})
-    x["dp"], x["doi"] = x["p1"] - x["p0"], b["oi"] - b["oi"].shift(w)
-    small = x["doi"].abs() < np.maximum(floor * b["oi"].abs(), fo.OI_MIN_ABS)
-    x["state"] = fo.oi_state(x["dp"], x["doi"].where(~small, 0.0))
+    b = b.reset_index(drop=True)
+    i = np.arange(len(b))
     nf = b["nfr"].fillna(0) if "nfr" in b else pd.Series(1, index=b.index)
-    ok = (nf > 0) & (nf.shift(w).fillna(0) > 0) & x["dp"].notna() & x["doi"].notna()
+    i0 = 0 if mn is None or not (nf > 0).any() else int((nf > 0).to_numpy().argmax())
+    ok0 = i >= (w if mn is None else i0 + mn)
+    at = np.maximum(i - w, i0)
+
+    def then(col):
+        return b[col].iloc[at].reset_index(drop=True).where(ok0)
+    x = pd.DataFrame({"bar": b["bar"], "bar0": then("bar"), "p0": then("fpx"), "p1": b["fpx"]})
+    x["dp"], x["doi"] = x["p1"] - x["p0"], b["oi"] - then("oi")
+    if callable(floor):
+        floor = floor((x["bar"] - x["bar0"]).dt.total_seconds() / 60)
+    small = x["doi"].abs() < np.maximum(floor * b["oi"].abs(), fo.OI_MIN_ABS)
+    x["state"] = fo.oi_state(x["dp"], x["doi"].where(~small, 0.0), px=x["p1"])
+    ok = (nf > 0) & (nf.iloc[at].reset_index(drop=True).where(ok0, 0) > 0) & x["dp"].notna() & x["doi"].notna()
     x["side"] = pd.Series([fo.STATE_SIDE.get(fo.st_of(s), 0) if k else None for s, k in zip(x["state"], ok)],
                           index=x.index, dtype=object)
     return x[x["bar0"].notna()].reset_index(drop=True)
@@ -59,7 +76,7 @@ def _none(v):
 def _row(now: str, sides: list, bars: list, t_now, held: str = "") -> dict:
     tr = fo.track(bars, sides, t_now) if bars else None
     raw = sides[-1] if sides else None
-    sd = tr["side"] if tr and tr.get("since") is not None and raw is not None else raw
+    sd = tr.get("side") if tr and raw is not None else raw          # nothing complete since a log gap = None
     if tr and tr.get("since") is not None and held:
         tr["held"] = held
     return {"h": ROW, "now": now, "stance": None if sd is None else fo.SIDE_NAME[sd], "track": tr, "backed": ""}
@@ -86,19 +103,11 @@ def fut_row(L: dict | None) -> dict:
         if sides[-1] is None:
             txt = "last 30 min: — (no futures reading near both ends)"
         else:
-            txt = (f"last 30 min: {fo._state_txt(fo.st_of(r['state']))} · futures {r['dp']:+,.1f} pts "
+            txt = (f"last 30 min: {fo._state_txt(fo.st_of(r['state']))}{fo.px_flat(r['dp'], r['p1'])} · futures {r['dp']:+,.1f} pts "
                    f"({r['dp'] / r['p0'] * 100:+.2f}%), OI {r['doi']:+,.0f}")
         return _row(txt, sides, list(x["bar"]), t, HELD)
     except Exception as exc:                                 # noqa: BLE001 - the table still draws
         return _blank(f"not read: {type(exc).__name__}")
-
-
-def scaled_cal(cal: dict | None) -> dict:
-    """The 60-min IV yardstick (usual change, usual wobble) brought to 30 minutes."""
-    if not cal or "d60" not in cal:
-        return cal or {}
-    return {**cal, "d60": cal["d60"] * IV_DRIFT,
-            "t60": {k: max(v * IV_WOBBLE, oo.IV_MIN) for k, v in cal.get("t60", {}).items()}}
 
 
 def opt_bars(chain: list | None, prim: str | None, day: dt.date, cal: dict | None) -> pd.DataFrame:
@@ -110,7 +119,7 @@ def opt_bars(chain: list | None, prim: str | None, day: dt.date, cal: dict | Non
         return x
     lt = x.attrs.get("last_t")
     x["dte"] = (dt.date.fromisoformat(prim) - day).days
-    x = oo.label(x, scaled_cal(cal))
+    x = oo.label(x, cal, mins=fo.BAR * W)
     x.attrs["last_t"] = lt
     return x
 
@@ -127,7 +136,7 @@ def opt_row(b: pd.DataFrame | None, prim: str | None) -> dict:
         if not len(x):
             return _blank(f"{t:%H:%M} — needs 30 minutes of trading (from {FULL})")
         r = x.iloc[-1]
-        sides = [oo.side_of(v, NET_BAND) if k > 0 else None for v, k in zip(x["flow60"], x["nr"])]
+        sides = [oo.side_of(v, NET_BAND) if k > 0 else None for v, k in zip(x["flow60"], oo.window_read(x))]
         txt = (f"last 30 min: {oo.zone_text(r, '60')} · net "
                + oo._side_txt(r["flow60"], NET_BAND, "helps the index up", "pushes it down")
                + f" · expiry {dt.date.fromisoformat(prim):%d %b}")
@@ -160,7 +169,7 @@ def _on_screen(bars: list, sides: list, t_now) -> list:
 def _grid(head: tuple, rows: list) -> str:
     td = "padding:2px 6px;border:1px solid #3a4756;text-align:left;vertical-align:top"
     return ("<table style='width:100%;border-collapse:collapse;font-size:11.5px;margin:4px 0 8px'><tr>"
-            + "".join(f"<th style='{td};background:#263442'>{h}</th>" for h in head) + "</tr>"
+            + "".join(f"<th style='{td};background:#263442;overflow-wrap:normal'>{h}</th>" for h in head) + "</tr>"
             + "".join("<tr>" + "".join(f"<td style='{td}'>{c}</td>" for c in r) + "</tr>" for r in rows)
             + "</table>")
 
@@ -170,8 +179,8 @@ def _when(bar, t_now) -> str:
     return f"{bar:%H:%M}" if bar <= t_now + pd.Timedelta(minutes=1) else f"now {t_now:%H:%M}"
 
 
-def fut_checks(L: dict | None, w: int, floor: float, first: str) -> str:
-    x = fut_sides((L or {}).get("bars"), w, floor)
+def fut_checks(L: dict | None, w: int, floor, first: str, mn: int | None = None) -> str:
+    x = fut_sides((L or {}).get("bars"), w, floor, mn)
     x = x[x["bar"].dt.strftime("%H:%M") >= first] if len(x) else x
     if not len(x):
         return "<div style='opacity:.7'>no futures check yet</div>"
@@ -180,7 +189,7 @@ def fut_checks(L: dict | None, w: int, floor: float, first: str) -> str:
     rows = []
     for i in range(len(x) - 1, max(-1, len(x) - 1 - CHECKS), -1):
         r = x.iloc[i]
-        word = fo.STATE_WORD.get(fo.st_of(r["state"]), "no clear side")
+        word = fo.STATE_WORD.get(fo.st_of(r["state"]), "no clear side" + fo.px_flat(r["dp"], r["p1"]))
         ok = sides[i] is not None
         rows.append((_when(r["bar"], t), f"{r['bar0']:%H:%M}",
                      f"{r['p0']:,.1f} → {r['p1']:,.1f} (<b>{r['dp']:+,.1f}</b>)" if ok else "—",
@@ -189,7 +198,7 @@ def fut_checks(L: dict | None, w: int, floor: float, first: str) -> str:
     return _grid(("Check", "Against", "Futures price", "OI change", "Reading", "Stance shown"), rows)
 
 
-def month_line(rows: list | None, L: dict | None, w: int, first: str, day: dt.date) -> str:
+def month_line(rows: list | None, L: dict | None, w: int, first: str, day: dt.date, mn: int | None = None) -> str:
     """'By month … Dec −194 · Jan +2,545 · Feb +25 → closing in Dec, opening in Jan': the newest check's
     OI change contract by contract (user, 24 Dec 2026: the total hides closing in one month behind
     opening in another). `rows` = cleaned futures readings; the same two moments as the table's top line.
@@ -200,7 +209,7 @@ def month_line(rows: list | None, L: dict | None, w: int, first: str, day: dt.da
     months opening went the call's way after 60 min 45 in 100 (30-min row) / 43 (hour row), all calls 49.
     Hidden closing (OI falls added up reading by reading) and OI change ÷ volume: 46–52 in 100 in every
     third, so neither is shown."""
-    x = fut_sides((L or {}).get("bars"), w)
+    x = fut_sides((L or {}).get("bars"), w, mn=mn)
     x = x[x["bar"].dt.strftime("%H:%M") >= first] if len(x) else x
     if not len(x) or _none(x["side"].iloc[-1]) is None:
         return ""
@@ -231,12 +240,77 @@ def month_words(ch: list, when: str) -> str:
     return f"<div style='margin:-2px 0 8px'><b>OI by month</b>, {when}: {cells} → {word}{roll}</div>"
 
 
-def opt_checks(b: pd.DataFrame | None, band: float, first: str) -> str:
+PEAK_MIN = 0.005             # OI this far under the day's peak = positions closing (first 0.5% fall: 46 of 116
+                             # sessions; the 15-min row said covering / unwinding then 38 times, 3-4 h only 7)
+# NSE's live OI of the NEAREST month against its evening file, last 3-7 days before expiry: % too high (median,
+# 7 days per index, 26 Dec 2026). Later months match. Never too low: live + / evening - on 19 of 81 index-days,
+# the reverse on none. Fin Nifty matches (0.4%), so it has no line.
+NEAR_HIGH = {"NIFTY": 9, "BANKNIFTY": 9, "MIDCPNIFTY": 17}
+NEAR_DAYS = 7
+
+
+def _month(e: str) -> str:
+    return f"{dt.date.fromisoformat(e):%b}"
+
+
+def peak_line(rows: list | None) -> str:
+    """'OI since today's peak: all months at the peak now · Dec -4.6% since 13:15 …' (user, 26 Dec 2026: the
+    long rows compare with the morning, so OI that rose until noon and then falls still reads as a plus
+    there). `rows` = fut_outlook.fill_months(); 5-minute checks, like the tables. '' without two checks."""
+    r = [x for x in rows or [] if x.get("F")]
+    if not r:
+        return ""
+    ms, t = sorted(r[-1]["F"]), pd.DatetimeIndex([x["t"] for x in r])
+    d = pd.DataFrame({m: [x["F"][m][2] for x in r] for m in ms}, index=t)
+    d["px"] = [x["F"][ms[0]][0] for x in r]
+    d = d.resample(f"{fo.BAR}min", label="right", closed="right").last().dropna()
+    if len(d) < 2:
+        return ""
+    d["all"] = d[ms].sum(axis=1)
+
+    def part(col: str, name: str) -> str:
+        s = d[col]
+        i = len(s) - 1 - int(s.to_numpy()[::-1].argmax())                 # the last time it stood at its peak
+        fall, pct = s.iloc[i] - s.iloc[-1], 1 - s.iloc[-1] / s.iloc[i]
+        if pct < fo.OI_MIN or fall < fo.OI_MIN_ABS:
+            return f"{name} at today's peak now"
+        since = f"{min(s.index[i], t[-1]):%H:%M}" + (" (first check)" if i == 0 else "")
+        head = f"{name} <b style='color:#fff'>−{pct * 100:.1f}%</b> ({-fall:+,.0f}) since {since}"
+        if pct < PEAK_MIN:
+            return head + ", small"
+        dp = d["px"].iloc[-1] - d["px"].iloc[i]
+        later = sum(d[m].iloc[-1] - d[m].iloc[i] for m in ms[1:]) if col == ms[0] else 0
+        word = (f"closing, or rolling to {_month(ms[1])}" if later >= fall / 2 else
+                "positions closing" if fo.px_flat(dp, d["px"].iloc[-1]) else
+                "short covering" if dp > 0 else "long unwinding")
+        return f"{head}, price {dp:+,.0f} → <b style='color:#ffcc80'>{word}</b>"
+    parts = [part("all", "all months" if len(ms) > 1 else _month(ms[0]))]
+    if len(ms) > 1:
+        parts.append(part(ms[0], _month(ms[0])))
+    return f"<div style='margin:-2px 0 8px'><b>OI since today's peak</b>: {' · '.join(parts)}</div>"
+
+
+def near_warning(rows: list | None, code: str, day: dt.date) -> str:
+    """In the nearest month's last week: its live OI reads too high. '' otherwise."""
+    F = next((x["F"] for x in reversed(rows or []) if x.get("F")), None)
+    if not F or code not in NEAR_HIGH:
+        return ""
+    n = (dt.date.fromisoformat(min(F)) - day).days
+    if n > NEAR_DAYS:
+        return ""
+    return (f"<div style='margin:-2px 0 8px;color:#ffcc80'>⚠ {_month(min(F))} expires in {n} day{'s' if n != 1 else ''}: "
+            f"NSE's live OI for it has read about {NEAR_HIGH[code]}% too high in this week against the evening file. "
+            "A fall is real; a plus may not be.</div>")
+
+
+def opt_checks(b: pd.DataFrame | None, band, first: str) -> str:
+    """band = the net line, one number or a function of the minutes looked back (needs column 'mins')."""
     x = b[(b["hm"] >= first) & b["flow60"].notna()] if b is not None and len(b) else pd.DataFrame()
     if not len(x):
         return "<div style='opacity:.7'>no options check yet</div>"
     t = pd.Timestamp(b.attrs.get("last_t") if b.attrs.get("last_t") is not None else b["bar"].iloc[-1])
-    sides = [oo.side_of(v, band) if k > 0 else None for v, k in zip(x["flow60"], x["nr"])]
+    lines = band(x["mins"]) if callable(band) else [band] * len(x)
+    sides = [oo.side_of(v, bd) if k > 0 else None for v, k, bd in zip(x["flow60"], oo.window_read(x), lines)]
     shown = _on_screen(list(x["bar"]), sides, t)
     rows = []
     for i in range(len(x) - 1, max(-1, len(x) - 1 - CHECKS), -1):
@@ -260,10 +334,10 @@ def card(mins: int, fut: str, opt: str) -> str:
         f"<b>How this row is worked out</b> — every 5 minutes, now against {mins} minutes ago ({ex}). "
         "Newest first; a 'now' line is the 5-minute check still running, so it cannot turn the stance yet."
         f"<div style='margin-top:6px'><b>FUTURES</b> · price up = LONG, price down = SHORT; OI up = build-up, OI "
-        f"down = covering / unwinding. OI change under {floor * 100:g}% of all OI = FLAT. The size of the price "
-        "move is not judged.</div>" + fut
+        f"down = covering / unwinding. OI change under {floor * 100:g}% of all OI, or a price move "
+        f"under {fo.PX_MIN * 100:g}%, = FLAT.</div>" + fut
         + f"<div><b>OPTIONS</b> · OI change in {mins} min and who made it (OI × IV). Green helps the index up, red "
         f"pushes it down, grey takes no side. Net under {band * 100:g}% of the zones' OI = FLAT.</div>" + opt
         + "<div style='opacity:.85'><b>Stance shown</b> turns only after 2 checks in a row read the new side (10 min). "
         "It says what happened, not what comes next: measured, the index went with the call about 50 in 100"
-        + ("." if hour else ", and a stance here lasted 25 min (median).") + "</div>")
+        + ("." if hour else ", and a stance here lasted 20–25 min (median).") + "</div>")

@@ -6,10 +6,7 @@ import re
 import numpy as np
 import pandas as pd
 
-from eqbtst import fno_master as fm
-from eqbtst import fut_outlook as fo
 from eqbtst import oi_levels as lv
-from eqbtst import opt_outlook as oo
 
 DAY = "2026-12-22"
 NONE8 = [None] * 8
@@ -138,32 +135,29 @@ def test_strikes_outside_the_range_say_so_and_nothing_to_read():
     assert lv.for_page("NIFTY", dt.date(2026, 12, 22), {}) is None
 
 
-def test_master_table_draws_a_level_line_under_the_two_intraday_rows(monkeypatch):
-    from test_fno_master import FR, OR, _St
-    monkeypatch.setattr(fo, "history", lambda: {"intra": None, "eod": None, "lean": None, "busy": False})
-    monkeypatch.setattr(oo, "history", lambda: {"hist": None, "busy": False})
-    monkeypatch.setattr(fo, "rows_for", lambda *a, **k: FR)
-    monkeypatch.setattr(oo, "rows_for", lambda *a, **k: (OR, {"prim": "2026-12-29"}))
+def test_horizon_table_carries_zones_on_three_rows_and_survives_a_failure(monkeypatch):
+    from eqbtst import horizon_ladder as hl
+    day, path = dt.date(2026, 12, 22), [(pd.Timestamp("2026-12-22 11:00"), 25000.0)]
+    flat = {"stance": "FLAT", "track": None, "now": "n"}
     monkeypatch.setattr(lv, "for_page", lambda *a, **k: lv.read([_row("11:00")], _bars("11:00"), "2026-12-29"))
-    st = _St()
-    fm.render(st, "NIFTY", dt.date(2026, 12, 22), [{"t": "x"}], upto="11:00")
-    html = next(x for x in st.out if "<table" in x)
-    # Res / Sup sit inside the Now cells of the two intraday rows — no separate rows
-    assert html.count("Res:") == 3 and html.count("Sup:") == 3 and html.count("no entry / exit zones") == 1 and "min-width:720px" in html   # 3 cells without a call; the LONG has no readings
-    assert "📏" not in html and html.count("<tr>") == len(fm.ROWS) + 2           # 2 header rows + 1 per horizon
-    assert "next 2 h range" in html and "to the close (270 min) range" in html
-    assert "\n" not in html
-    # after the close: one 📏 row only (no 2-h range then)
-    monkeypatch.setattr(lv, "for_page", lambda *a, **k: lv.read([_row("15:29")], _bars("15:29"), "2026-12-29"))
-    st = _St()
-    fm.render(st, "NIFTY", dt.date(2026, 12, 22), [{"t": "x"}])
-    html = next(x for x in st.out if "<table" in x)
-    assert "Res:" not in html                                         # no levels after the close
+    z = hl.Zoner("NIFTY", day, [], [], {}, path, "11:00")
+    for name, span in (("Next 30 min – 1 hour", "next 1 h range"), ("Next 1–2 hours", "next 2 h range"),
+                       ("Rest of today", "to the close (270 min) range")):
+        a, b = z.add(name, flat, flat)
+        assert "Res:" in a["zones"] and "Sup:" in b["zones"] and span in b["zones"] and "\n" not in b["zones"]
+        assert "Res:" not in hl.since_cell(b, path, False)       # on the hover card, not in the cell
+        c = hl.zones_part(a, b)
+        assert a["zones"] in c and b["zones"] in c and hl.zones_part({}, {}) == ""
+    assert "zones" not in z.add("Next 15–30 min", flat, flat)[0] and "zones" not in z.add(hl.DAYS, flat, flat)[1]
+    gone = hl.frozen(flat, "options", pd.Timestamp("2026-12-22 10:00"), pd.Timestamp("2026-12-22 11:00"))
+    assert "zones" in z.add("Next 1–2 hours", flat, gone)[0] and "zones" not in z.add("Next 1–2 hours", flat, gone)[1]
+    # after the close: nothing left to plan
+    late = hl.Zoner("NIFTY", day, [], [], {}, [(pd.Timestamp("2026-12-22 15:29"), 25000.0)], None)
+    assert "zones" not in late.add("Rest of today", flat, flat)[0]
     # a failure in the levels never takes the table down
     monkeypatch.setattr(lv, "for_page", lambda *a, **k: 1 / 0)
-    st = _St()
-    fm.render(st, "NIFTY", dt.date(2026, 12, 22), [{"t": "x"}])
-    assert "levels not read: ZeroDivisionError" in next(x for x in st.out if "<table" in x)
+    z = hl.Zoner("NIFTY", day, [], [], {}, path, "11:00")
+    assert "levels not read: ZeroDivisionError" in z.add("Next 1–2 hours", flat, flat)[1]["zones"]
 
 
 def _fut(hm, s, oi_near, oi_next=None, near="2026-12-29", nxt="2027-01-25"):

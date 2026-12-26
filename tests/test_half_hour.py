@@ -4,7 +4,6 @@ import datetime as dt
 import numpy as np
 import pandas as pd
 
-from eqbtst import fno_master as fm
 from eqbtst import fut_outlook as fo
 from eqbtst import half_hour as hh
 from eqbtst import opt_outlook as oo
@@ -88,11 +87,13 @@ def test_options_net_line_is_two_percent():
     assert "writers +1.2k" in c and "-5.0%" in c
 
 
-def test_iv_yardstick_is_scaled_not_changed_in_place():
-    cal = {"d60": pd.Series([1.0]), "t60": {"8+": 0.10, "0": 0.04}, "td": {"8+": .2}}
-    s = hh.scaled_cal(cal)
-    assert s["d60"].iloc[0] == 0.82 and round(s["t60"]["8+"], 6) == 0.069 and s["t60"]["0"] == oo.IV_MIN and s["td"] == cal["td"]
-    assert cal["t60"]["8+"] == 0.10 and hh.scaled_cal(None) == {}
+def test_usual_iv_change_adds_up_hour_by_hour():
+    cal = {"d60": pd.Series({("12", "8+"): 0.6, ("11", "8+"): 0.2, ("10", "8+"): 0.1})}
+    bar = pd.Series(pd.to_datetime([f"{DAY} 12:20"]))
+    got = [round(float(oo.drift_over(bar, m, 9, cal)[0]), 6) for m in (15, 30, 60, 90, 120, 180)]
+    assert got == [0.15, 0.3, 0.6, 0.7, 0.8, 0.9]
+    assert oo.drift_over(bar, 30, 9, None)[0] == 0 and oo.drift_over(bar, 30, 0, cal)[0] == 0     # not measured = 0
+    assert cal["d60"].iloc[0] == 0.6
 
 
 def _month_rows(near, far):
@@ -124,38 +125,32 @@ def test_month_line_is_silent_when_months_cannot_be_compared():
     assert "Dec" not in h and "Jan" in h
 
 
-class _St:
-    def __init__(self, on):
-        self.out, self.session_state, self.on = [], {}, on
-
-    def markdown(self, x, **k):
-        self.out.append(x)
-
-    caption = markdown
-
-    def toggle(self, label, key=None, **k):
-        self.session_state[key] = self.on
-        return self.on
+# ── OI lines on the ladder's card (user, 26 Dec 2026) ───────────────────────────────────────
+def _oi_rows(near, far, px=None, start="2026-12-24 09:20"):
+    t = pd.date_range(start, periods=len(near), freq="5min")
+    px = [25000.0] * len(near) if px is None else px
+    return [{"t": x.isoformat(), "s": p, "F": {"2026-12-29": [p, 25000.0, float(a), 0.0, 1.0],
+                                               "2027-01-25": [p + 90, 25090.0, float(b), 0.0, 1.0]}}
+            for x, p, a, b in zip(t, px, near, far)]
 
 
-def _html(monkeypatch, on):
-    monkeypatch.setattr(fo, "history", lambda: {"intra": None, "eod": None, "lean": None, "busy": False})
-    monkeypatch.setattr(oo, "history", lambda: {"hist": None, "busy": False})
-    monkeypatch.setattr(fo, "rows_for", lambda *a, **k: [])
-    monkeypatch.setattr(oo, "rows_for", lambda *a, **k: ([], {}))
-    st = _St(on)
-    fm.render(st, "NIFTY", DAY, [{"t": f"{DAY}T10:00:00"}])
-    return st, next(x for x in st.out if "<table" in x)
+def test_peak_line_names_closing_since_the_peak():
+    up = [100000, 101000, 102000, 101000]
+    h = hh.peak_line(_oi_rows(up, [20000] * 4, [25000, 25010, 25020, 24980]))
+    assert h.count("since 09:30") == 2 and h.count("long unwinding") == 2 and "(-1,000)" in h
+    assert "short covering" in hh.peak_line(_oi_rows(up, [20000] * 4, [25000, 25010, 25020, 25060]))
+    assert "positions closing" in hh.peak_line(_oi_rows(up, [20000] * 4))              # price did not move
+    h = hh.peak_line(_oi_rows(up, [20000, 20000, 20000, 25000]))
+    assert "all months at today's peak now" in h and "closing, or rolling to Jan" in h
+    h = hh.peak_line(_oi_rows([100000, 99800], [20000] * 2))
+    assert "small" in h and "since 09:20 (first check)" in h and "→" not in h
+    assert hh.peak_line([]) == hh.peak_line(None) == hh.peak_line(_oi_rows([1000], [1])) == hh.peak_line([{"F": {}}]) == ""
 
 
-def test_switch_adds_the_row_under_the_hour_row(monkeypatch):
-    st, h = _html(monkeypatch, False)
-    assert hh.ROW not in h and "How this row is worked out" in h and "\n" not in h
-    st, h = _html(monkeypatch, True)
-    assert h.index("<b>Next 1–2 hours</b>") < h.index(f"<b>{hh.ROW}</b>") < h.index("<b>Rest of today</b>")
-    assert h.count("How this row is worked out") == 4 and "\n" not in h
-    assert st.session_state[fm.SWITCH + "_kept"] is True
-    del st.session_state[fm.SWITCH]                                  # Streamlit dropped the widget's state
-    seen = {}
-    st.toggle = lambda label, key=None, **k: seen.setdefault("v", st.session_state[key])
-    assert fm._switch(st) is True and seen["v"] is True
+def test_near_month_warning_only_where_and_when_measured():
+    r, d = _oi_rows([1000], [1000]), dt.date
+    assert "Dec expires in 5 days" in hh.near_warning(r, "NIFTY", d(2026, 12, 24)) and "17%" in hh.near_warning(
+        r, "MIDCPNIFTY", d(2026, 12, 22))
+    assert "in 1 day:" in hh.near_warning(r, "NIFTY", d(2026, 12, 28))
+    assert hh.near_warning(r, "NIFTY", d(2026, 12, 21)) == hh.near_warning(r, "FINNIFTY", d(2026, 12, 24)) == ""
+    assert hh.near_warning([], "NIFTY", d(2026, 12, 24)) == ""

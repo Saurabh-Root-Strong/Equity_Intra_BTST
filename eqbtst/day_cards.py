@@ -119,12 +119,13 @@ _OPT_RULE = (f"<div><b>OPTIONS</b> · OI added since yesterday's close. More put
              "are listed but this row's rule does not use them.</div>")
 
 
-def today_card(L: dict | None, rows: list | None, b: pd.DataFrame | None, day: dt.date) -> str:
+def today_card(L: dict | None, rows: list | None, b: pd.DataFrame | None, day: dt.date, oi: str = "") -> str:
+    """oi = more OI lines under the futures checks (eqbtst/horizon_ladder.py)."""
     return ("<b>How this row is worked out</b> — every 5 minutes, now against <b>yesterday's close</b> (not today's "
             "open). Newest first; a 'now' line is the 5-minute check still running, so it cannot turn the stance yet."
             "<div style='margin-top:6px'><b>FUTURES</b> · price up = LONG, price down = SHORT; OI up = build-up, OI "
             f"down = covering / unwinding. OI change under {fo.OI_MIN * 100:g}% of all OI = FLAT.</div>"
-            + fut_today(L) + month_today(rows, day) + _OPT_RULE + opt_day(b, False)
+            + fut_today(L) + month_today(rows, day) + oi + _OPT_RULE + opt_day(b, False)
             + "<div style='opacity:.85'><b>Stance shown</b> turns only after 2 checks in a row read the new side "
             "(10 min). It says where the day stands, not where it closes: measured, no edge to the close.</div>")
 

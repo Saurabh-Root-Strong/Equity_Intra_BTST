@@ -81,10 +81,19 @@ OI_MIN = 0.001                 # an OI change under 0.1% of open interest is no 
 OI_MIN_ABS = 10               # ...and under 10 contracts over the hour (intraday; FINNIFTY: OI -2)
 
 
-def oi_state(dp, do, oi=None, min_abs: float = 0.0):
+PX_MIN = 0.0002               # a futures move under 0.02% (about 5 Nifty points) is no side (user, 25 Dec 2026) —
+                              # the line the page's futures blocks and the bucket table already use. For the
+                              # reads inside the day only; the day / BTST / EOD reads are as they were.
+                              # 29 dates: the 1-2 h row FLAT 35 in 100 (33 without), turns a day 4.6 (4.6)
+
+
+def oi_state(dp, do, oi=None, min_abs: float = 0.0, px=None):
     """Price change x open-interest change → LB / SB / SC / LU; None when either is flat/unknown,
-    or the OI change is under OI_MIN of the open interest (when `oi` is given)."""
+    or the OI change is under OI_MIN of the open interest (when `oi` is given), or the price change
+    under PX_MIN of the price (when `px` is given)."""
     dp, do = np.asarray(dp, float), np.asarray(do, float)
+    if px is not None:
+        dp = np.where(np.abs(dp) < PX_MIN * np.abs(np.asarray(px, float)), 0.0, dp)
     if oi is not None:
         oi = np.asarray(oi, float)
         do = np.where(np.abs(do) < np.maximum(OI_MIN * np.abs(oi), min_abs), 0.0, do)
@@ -97,6 +106,11 @@ def st_of(x) -> str | None:
     """A state word or None — pandas keeps a missing state as NaN, which is TRUTHY (21 Dec 2026:
     an hour with no clear side crashed the row with KeyError: nan)."""
     return x if isinstance(x, str) and x in STATE_WORD else None
+
+
+def px_flat(dp, px) -> str:
+    """' (price moved under 0.02%)' — why a read with an OI change still has no side."""
+    return f" (price moved under {PX_MIN * 100:g}%)" if abs(dp) < PX_MIN * abs(px) else ""
 
 
 def clr_band(x) -> str | None:
@@ -164,7 +178,7 @@ def add_features(b: pd.DataFrame) -> pd.DataFrame:
     b["rv60"] = np.log(u).diff().rolling(B60).std()
     b["f60"] = b["fpx"] - b["fpx"].shift(B60)
     b["o60"] = b["oi"] - b["oi"].shift(B60)
-    st = oi_state(b["f60"], b["o60"], b["oi"], OI_MIN_ABS)
+    st = oi_state(b["f60"], b["o60"], b["oi"], OI_MIN_ABS, b["fpx"])
     fcol = "nfr" if "nfr" in b else ("nf" if "nf" in b else None)
     if fcol:        # no futures reading near either end of the hour = unknown, not a carried value
         nf = b[fcol].fillna(0)
@@ -182,6 +196,33 @@ def live_months(F: dict, day: dt.date | None) -> dict:
         return F or {}
     keep = {e: v for e, v in F.items() if e > day.isoformat()}
     return keep or F
+
+
+def fill_months(rows: list, day: dt.date | None) -> list:
+    """The readings with the same live months in every one. NSE leaves a month out of a reading while it has
+    not traded, or for a few minutes at a time (25 Dec 2026: Fin Nifty and Midcap Select, 7 sessions of
+    December); its whole OI then came and went as a 'build-up' / 'covering' and named the wrong side on 1 in
+    50 of their checks. A later month that is missing or blanked keeps its last reading; before its first one it
+    stands at yesterday's OI (OI − change), i.e. no change yet. A reading without the NEAREST month has no
+    futures price: F = {}."""
+    # live months are judged over ALL readings: on expiry day an early reading may list the dying one alone
+    known = live_months({e: 1 for r in rows or [] for e in (r.get("F") or {})}, day)
+    live = [{e: v for e, v in (r.get("F") or {}).items() if e in known} for r in rows or []]
+    good = lambda v: bool(v and v[0] and v[2])                                  # noqa: E731
+    first: dict = {}
+    for F in live:
+        for e, v in F.items():
+            if good(v):
+                first.setdefault(e, v)
+    if not first:
+        return [dict(r, F=F) for r, F in zip(rows or [], live)]
+    near = min(first)
+    last = {e: [v[1] or v[0], v[1], v[2] - (v[3] or 0), 0.0, 0.0] for e, v in first.items()}
+    out = []
+    for r, F in zip(rows, live):
+        last.update({e: v for e, v in F.items() if good(v)})
+        out.append(dict(r, F={e: last[e] for e in sorted(last)} if good(F.get(near)) else {}))
+    return out
 
 
 def _fut_series(rows: list, day: dt.date | None = None):
@@ -202,6 +243,7 @@ def session_bars(t: list, u: list, frows: list, day: dt.date) -> pd.DataFrame:
     """THE one builder of a session's 5-min checks, for history and live alike: index level,
     futures (live months only) OI / price, the 60-min read, the day's read vs yesterday's
     close (dp, do, day_st) and the running close-strength (clr, from every reading)."""
+    frows = fill_months(frows, day)
     b = day_bars(t, u)
     ft, foi, ffp = _fut_series(frows, day)
     if ft:
@@ -257,7 +299,8 @@ def build_intra(today: dt.date | None = None) -> pd.DataFrame:
     """Every finished logged session, every index; incremental on disk."""
     from . import index_fno as f
     today = today or dt.date.today()
-    path = DATA_DIR / "outlook_intra_v6.parquet"   # v6: read = newest reading <= STALE_MIN old (nr/nfr);
+    path = DATA_DIR / "outlook_intra_v8.parquet"   # v8: PX_MIN; v7: every month in every reading (fill_months);
+                                                   # v6: read = newest reading <= STALE_MIN old (nr/nfr);
                                                    # v5: + day read & close-strength per check (v4: OI
                                                    # floor; v2: gap-aware hour, no expiry month)
     old = pd.read_parquet(path) if path.exists() else pd.DataFrame()
@@ -381,6 +424,7 @@ def live_read(fut_rows: list, day: dt.date) -> dict:
         return {}
     s = [r["s"] for r in rows if r.get("s")]
     b = session_bars(t, s, rows, day)
+    rows = fill_months(rows, day)
     whole = [dict(r, F=live_months(r["F"], day)) for r in rows
              if r.get("F") and all(v and v[0] and v[1] and v[2] for v in live_months(r["F"], day).values())]
     F = whole[-1]["F"] if whole else {}
@@ -483,6 +527,17 @@ def feed_note(last_t, day: dt.date, now: dt.datetime | None = None, max_gap_min:
     return ""
 
 
+def frozen_note(what: str, last_t, page_t, max_gap_min: int = STALE_MIN) -> str:
+    """'⚠ no futures reading since 11:59 …' when ONE side's log stopped while the page's index runs on: its
+    stance would stand there as if it were live (25 Dec 2026). '' when it is up to date."""
+    if last_t is None or page_t is None:
+        return ""
+    a, z = pd.Timestamp(last_t), pd.Timestamp(page_t)
+    gap = (z - a).total_seconds() / 60
+    return (f"⚠ no {what} reading since {a:%H:%M} ({gap:.0f} min) — its stances are frozen there, not live"
+            if gap > max_gap_min else "")
+
+
 def _near_line(clr) -> str:
     """' (near the strong line)' when close-strength sits within NEAR of a band edge: the live
     band matched the official close's band 83 in 100 (463 days, audit 21 Dec 2026), the misses
@@ -576,7 +631,7 @@ def outlook(code: str, fut_rows: list, day: dt.date, hist: dict) -> list:
                 mv = f"futures {f60:+,.1f} pts ({f60 / (fpx - f60) * 100:+.2f}%), OI {o60:+,.0f}"
             else:
                 mv = f"index {_pct(m60) if np.isfinite(m60) else '—'} (no futures OI read)"
-            now_txt = f"last 60 min: {_state_txt(st60)} · {mv}"
+            now_txt = f"last 60 min: {_state_txt(st60)}{px_flat(f60, fpx)} · {mv}"
             hist_txt, kind, side, o = "history still building…", "few", 0, None
             if ih is not None and len(ih):
                 y = "n120"
@@ -741,7 +796,7 @@ def outlook(code: str, fut_rows: list, day: dt.date, hist: dict) -> list:
     # `backed` = whether history after the same read went that way
     reads = {
         "Next 1–2 hours": STATE_SIDE.get(st_of(lastb["st60"]) if lastb is not None else None, 0)
-        if out[0]["kind"] not in ("wait",) and L else None,
+        if out[0]["kind"] not in ("wait",) and L and lastb is not None and hour_read(bars).iloc[-1] else None,
         "Rest of today": _today_side(L, eod, code, D, hm),
         "Tonight → tomorrow's open (BTST)": ({"strong": 1, "weak": -1, "mid": 0}.get(clr_band(L.get("clr")))
                                              if L else None),
@@ -766,8 +821,10 @@ def outlook(code: str, fut_rows: list, day: dt.date, hist: dict) -> list:
         raw = reads.get(r["h"])
         sd = raw
         tr = r["track"]
-        if tr and not tr.get("daily") and raw is not None and tr.get("since") is not None:
-            sd = tr.get("side")                                            # the CONFIRMED stance
+        if tr and not tr.get("daily") and raw is not None:
+            # the CONFIRMED stance; None when the last complete check fell in a log gap: the check running
+            # now is not a stance yet (25 Dec 2026: it was drawn as one, over 'no reading in the last bar')
+            sd = tr.get("side") if tr.get("since") is not None else None
         if r["h"].startswith("Tonight") and hm >= BTST_RAW:
             sd = raw              # from 15:00 the BTST stance is the close's read itself (no 10-min lag)
         if r["h"] == "Next 1–2 hours" and closed:
@@ -835,7 +892,8 @@ def track(times: list, sides: list, now=None, k: int = SETTLE, step=None) -> dic
       * a run lasts until the next run starts; a session run (step 0) keeps its own last day.
     None = no reading = unknown: it breaks the run and is drawn as a gap.
     Returns {since, mins, side, prev: (side, from, to), gap_before, flips, segs: [[from, to,
-    side]], start, pending: (side, began, confirms_at) | None, read_from}."""
+    side]], start, pending: (side, began, confirms_at) | None, read_from, opens: when the very
+    first check completes, while it is still running}."""
     if not times:
         return None
     step = pd.Timedelta(minutes=BAR) if step is None else step
@@ -844,8 +902,12 @@ def track(times: list, sides: list, now=None, k: int = SETTLE, step=None) -> dic
         nc = len(times)
     else:
         nc = sum(1 for t in times if t <= end + pd.Timedelta(minutes=1))
-        nc = max(nc, 1)                               # nothing complete yet: the first read counts
-    at = [times[i] if i < nc else end for i in range(len(times))]    # when each read was known
+    # nothing complete yet: the first read counts, dated NOW — its bar's end is still ahead (user, 25 Dec
+    # 2026, page rewound to 10:15: 'since 10:20')
+    opens = times[0] if nc == 0 else None
+    nc = max(nc, 1)
+    # when each read was known; never later than the last reading (a check may close up to a minute early)
+    at = [min(times[i], end) if i < nc and opens is None else end for i in range(len(times))]
     conf = settle(sides[:nc], k)
     runs = []                                         # [first index, last index, side]
     for i, sd in enumerate(conf):
@@ -882,7 +944,16 @@ def track(times: list, sides: list, now=None, k: int = SETTLE, step=None) -> dic
     return {"since": cur[0], "mins": max(0, int((end - cur[0]).total_seconds() // 60)), "side": cur[2],
             "prev": (prev[2], prev[0], prev[1]) if prev else None, "gap_before": gap,
             "flips": flips, "segs": segs, "start": segs[0][0], "pending": pending,
-            "read_from": read_from}
+            "read_from": read_from, "opens": opens}
+
+
+def hour_read(b: pd.DataFrame) -> pd.Series:
+    """Per check: were the futures read at BOTH ends of the hour? An unread end is unknown, not FLAT (25 Dec
+    2026: the futures log starts at 09:20, so the 10:15 check opened the day as a false FLAT)."""
+    if "nfr" not in b:
+        return pd.Series(True, index=b.index)
+    nf = b["nfr"].fillna(0)
+    return (nf > 0) & (nf.shift(B60).fillna(0) > 0)
 
 
 def _tracks(L: dict, bars, lf, code: str, D, kind1: str) -> dict:
@@ -894,10 +965,11 @@ def _tracks(L: dict, bars, lf, code: str, D, kind1: str) -> dict:
     seen = b["nr" if "nr" in b else "n"] > 0
     now = L["now"]
     m1 = (b["hm"] >= FULL_HOUR) & b["m60"].notna()
+    seen1 = seen & hour_read(b)
     if m1.any():
         out["Next 1–2 hours"] = track(
             list(b.loc[m1, "bar"]), [STATE_SIDE.get(st_of(x), 0) if k else None
-                                     for x, k in zip(b.loc[m1, "st60"], seen[m1])], now)
+                                     for x, k in zip(b.loc[m1, "st60"], seen1[m1])], now)
     if b["oit"].notna().any():                        # the day's read exists from the first check
         out["Rest of today"] = track(
             list(b["bar"]), [STATE_SIDE.get(st_of(x), 0) if k else None
@@ -906,7 +978,9 @@ def _tracks(L: dict, bars, lf, code: str, D, kind1: str) -> dict:
         list(b["bar"]), [{"strong": 1, "weak": -1, "mid": 0}.get(clr_band(x), 0) if k else None
                          for x, k in zip(b["clr"], seen)], now)
     if lf is not None:
-        m = lf[(lf["symbol"] == code) & (lf["trade_date"] < D)].tail(40)
+        # long enough for the longest run on record (Midcap 179 sessions): with 40 the 'since' of a longer run was
+        # the cut, not its first session (Midcap 188 of 1,220 days, audit 26 Dec 2026)
+        m = lf[(lf["symbol"] == code) & (lf["trade_date"] < D)].tail(300)
         if len(m):
             sides = [{"long build-up": 1, "short covering": 1, "short build-up": -1,
                       "long unwinding": -1}.get(q, 0) if q != "—" else None for q in m["q5"]]
@@ -989,7 +1063,7 @@ def held_text(hold: pd.DataFrame, row: str, hm: str, side: int, code: str, D) ->
             if days >= 20:
                 per_day = x.groupby(["code", "d"])["held"].mean()
                 scope = NAME.get(code, code) if own else "4 indices"
-                when = f"at {hm}" if w == 0 else f"around {hm}"
+                when = "at this time of day" if w == 0 else "around this time of day"
                 return (f"on earlier days a {SIDE_NAME[side]} read {when} was still the read at the close "
                         f"{per_day.mean() * 100:.0f} in 100 ({len(per_day)} sessions, {scope})")
     return "too few earlier days to say how often it held"
@@ -1086,7 +1160,7 @@ ROW_INFO = {
                   "month is dropped on expiry day)."),
         ("Side", "price ↑ + OI ↑ long build-up → LONG · price ↓ + OI ↑ short build-up → SHORT · price ↑ + "
                  "OI ↓ short covering → LONG · price ↓ + OI ↓ long unwinding → SHORT. An OI change under "
-                 "0.1% of OI or under 10 contracts = no side → FLAT."),
+                 "0.1% of OI or under 10 contracts, or a price move under 0.02% = no side → FLAT."),
         ("When", f"from {FULL_HOUR} (needs a whole hour of trading); re-read every 5-min bar; a new side "
                  f"counts after {SETTLE} bars in a row ({SETTLE * BAR} min)."),
         ("History", "the same read on earlier sessions, checked every 15 min 09:45–14:30; outcome = the "
@@ -1098,7 +1172,7 @@ ROW_INFO = {
     ]),
     "Rest of today": ("reads the session so far vs yesterday's close", [
         ("Reads", "the day's futures vs yesterday's close — nearest contract's price change × all live "
-                  "months' OI change — from the first check (09:20). Same OI floor as above."),
+                  "months' OI change — from the first check (09:20). Same OI floor as above; any price move counts."),
         ("History", "from 09:45: where the index sits in today's range so far (near low = bottom 20%, "
                     "middle, near high = top 20%) at the same 15-min time on earlier sessions; outcome = "
                     "the move from then to the close. 09:45–14:30, 4 indices pooled, page log from Jun 2026."),
@@ -1176,11 +1250,11 @@ _TD = "padding:6px 8px;vertical-align:top;border-bottom:1px solid #2a2d34;overfl
 _RIB = {1: "#1e8e3e", -1: "#d32f2f", 0: "#5f6368", None: "#2a2d34"}
 
 
-def stance_html(r: dict) -> str:
+def stance_html(r: dict, brief: bool = False) -> str:
     """The Stance cell's inside — badge, since / before / turns, the day strip, the backed line.
-    ONE builder for the futures table, the options table and the F&O master table, so the same
-    row always looks the same."""
-    tr = _track_html(r.get("track"), r.get("stance"))
+    ONE builder for the futures table, the options table and the horizon table, so the same
+    row always looks the same. brief = the horizon table's shorter cell (_track_html)."""
+    tr = _track_html(r.get("track"), r.get("stance"), brief)
     if not r.get("stance"):
         return f"—{tr}"
     col, word = STANCE_CSS[r["stance"]]
@@ -1194,8 +1268,8 @@ def _span(a, z) -> str:
     return f"at {a:%H:%M}" if a == z else f"{a:%H:%M}–{z:%H:%M}"
 
 
-def _track_html(tr: dict | None, stance: str | None) -> str:
-    """'since 11:05 · 15 min', what it was before, flips today, and a ribbon of the day."""
+def _track_html(tr: dict | None, stance: str | None, brief: bool = False) -> str:
+    """brief = without when it was first read, the turns and the ribbon (horizon_ladder puts them on hover). 'since 11:05 · 15 min', what it was before, flips today, and a ribbon of the day."""
     if not tr or not tr.get("segs"):
         return ""
     lines = []
@@ -1214,22 +1288,25 @@ def _track_html(tr: dict | None, stance: str | None) -> str:
             lines.append((f"since {tr['since']:%H:%M} · {m // 60}h {m % 60:02d}m" if m >= 60 else
                           f"since {tr['since']:%H:%M} · {m} min")
                          + (f" (first read {tr['read_from']:%H:%M}, confirmed {tr['since']:%H:%M})"
-                            if tr.get("read_from") is not None else ""))
+                            if tr.get("read_from") is not None and not brief else ""))
             if tr.get("prev"):
                 ps, pa, pz = tr["prev"]
                 lines.append(f"before: {SIDE_NAME[ps]} {_span(pa, pz)}"
                              + (" (log gap between)" if tr.get("gap_before") else ""))
-            else:
+            elif tr.get("opens") is not None:
+                lines.append(f"first check, still running — complete at {tr['opens']:%H:%M}")
+            elif not brief:
                 lines.append(f"held since {tr['start']:%H:%M} (first read)")
         pd_ = tr.get("pending")
         if pd_:
             lines.append(f"<b>reading {SIDE_NAME[pd_[0]]} since {pd_[1]:%H:%M} — not confirmed yet "
                          f"(counts at {pd_[2]:%H:%M} if it holds)</b>")
-        lines.append(f"turned {tr.get('flips', 0)}× today (a turn counts after {SETTLE * BAR} min)")
+        if not brief:
+            lines.append(f"turned {tr.get('flips', 0)}× today (a turn counts after {SETTLE * BAR} min)")
     if tr.get("held"):
         lines.append(f"<span style='color:#90caf9'>{tr['held']}</span>")
     rib = ""
-    if not tr.get("daily"):
+    if not tr.get("daily") and not brief:
         nb = [max(1, int((z - a).total_seconds() // (60 * BAR))) for a, z, _sd in tr["segs"]]
         tot = sum(nb)
         rib = "".join(
@@ -1245,7 +1322,7 @@ def _track_html(tr: dict | None, stance: str | None) -> str:
 
 def rows_for(code: str, fut_rows: list, day: dt.date, h: dict | None = None) -> list:
     """The four rows, cached per (index, session, readings, history frames) — shared by this table
-    and the F&O master table (fno_master), so both show the SAME stance."""
+    and the horizon table (horizon_ladder), so both show the SAME stance."""
     h = h or history()
     last_t = (fut_rows or [{}])[-1].get("t") if fut_rows else None
     src = (h["eod"], h["lean"], h["intra"])

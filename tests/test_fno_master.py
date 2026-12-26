@@ -1,11 +1,9 @@
-"""F&O trade horizon master table (eqbtst/fno_master.py)."""
+"""Shared parts of the Index F&O horizon table (eqbtst/fno_master.py)."""
 import datetime as dt
 
 import pandas as pd
 
 from eqbtst import fno_master as fm
-from eqbtst import fut_outlook as fo
-from eqbtst import opt_outlook as oo
 
 DAY = dt.date(2026, 12, 18)
 
@@ -30,42 +28,8 @@ def test_master_pairs_the_two_tables_rows_by_horizon():
     rows = {r["h"]: r for r in fm.master(FR, OR)}
     assert list(rows) == [x[0] for x in fm.ROWS]
     assert rows["Next 1–2 hours"]["fut"] is FR[0] and rows["Next 1–2 hours"]["opt"] is OR[0]
-    assert rows["Next 1–2 days"]["opt"] is None and rows["To expiry"]["fut"] is None
+    assert rows["Next 1–2 days"]["opt"] is None and "To expiry" not in rows
     assert all(r["fut"] is None and r["opt"] is None for r in fm.master([], []))
-
-
-def test_cells_are_the_tables_own_cells():
-    assert fm._stance(FR[0], "x") == fo.stance_html(FR[0])            # same builder as the tables
-    assert "since 11:05" in fm._stance(FR[0], "x")
-    assert "faded" in fm._stance(FR[2], "x") or "Aug 2026" in fm._stance(FR[2], "x")
-    assert fm._now(OR[3]) == "ATM straddle ₹153 → ±153 pts"
-    assert "futures only" in fm._stance(None, "futures only (DCM)")
-
-
-class _St:
-    def __init__(self):
-        self.out = []
-
-    def markdown(self, x, **k):
-        self.out.append(x)
-
-    def caption(self, x, **k):
-        self.out.append(x)
-
-
-def test_render_stance_and_now_only_grouped_headers(monkeypatch):
-    monkeypatch.setattr(fo, "history", lambda: {"intra": None, "eod": None, "lean": None, "busy": False})
-    monkeypatch.setattr(oo, "history", lambda: {"hist": None, "busy": False})
-    monkeypatch.setattr(fo, "rows_for", lambda *a, **k: FR)
-    monkeypatch.setattr(oo, "rows_for", lambda *a, **k: (OR, {}))
-    st = _St()
-    fm.render(st, "NIFTY", DAY, [{"t": "x"}])
-    html = next(x for x in st.out if "<table" in x)
-    assert "\n" not in html and "table-layout:fixed" in html
-    assert "colspan='2'" in html and ">FUTURES<" in html and ">OPTIONS<" in html
-    assert html.count(">Stance</th>") == 2 and html.count(">Now</th>") == 2
-    assert "History" not in html and "Verdict" not in html                 # only Stance + Now
-    assert "close-strength 0.17" in html and "calls added more" in html and "▼ SHORT" in html
 
 
 def _call(stance, hm, **kw):
@@ -111,24 +75,3 @@ def test_index_path_uses_one_log_never_both():
     bad = [{"t": f"{DAY}T09:05:00", "u": 5}, {"t": f"{DAY}T10:00:00", "u": None},
            {"t": f"{DAY}T10:01:00", "u": float("nan")}, {"u": 7}]
     assert fm.index_path(bad, None) == []
-
-
-def test_since_line_sits_under_the_two_intraday_rows_only(monkeypatch):
-    tr = {"since": pd.Timestamp(f"{DAY} 10:20"), "mins": 20, "flips": 0, "prev": None,
-          "start": pd.Timestamp(f"{DAY} 10:20"),
-          "segs": [[pd.Timestamp(f"{DAY} 10:20"), pd.Timestamp(f"{DAY} 10:40"), -1]]}
-    fr = [dict(r, track=tr, stance="SHORT") for r in FR]
-    monkeypatch.setattr(fo, "history", lambda: {"intra": None, "eod": None, "lean": None, "busy": False})
-    monkeypatch.setattr(oo, "history", lambda: {"hist": None, "busy": False})
-    monkeypatch.setattr(fo, "rows_for", lambda *a, **k: fr)
-    monkeypatch.setattr(oo, "rows_for", lambda *a, **k: ([dict(r, track=tr, stance="SHORT") for r in OR], {}))
-    st = _St()
-    fm.render(st, "NIFTY", DAY, [{"t": str(t), "s": u, "F": {}} for t, u in P])
-    html = next(x for x in st.out if "<table" in x)
-    assert html.count("Since 10:20:") == 4 and html.count("▼ 45 pts") == 4        # fut + opt, 2 rows
-    # the index level: last line of the Now cell, right below 'Since', in the 1–2 hour row only
-    assert html.count("Index <b>25,325</b>") == 2
-    row1 = html[html.index("<b>Next 1–2 hours</b>"):html.index("<b>Rest of today</b>")]
-    cells = row1.split("<td ")
-    assert "Index <b>" not in cells[1] + cells[3] and row1.count("Index <b>") == 2
-    assert all(c.index("Since 10:20:") < c.index("Index <b>") for c in (cells[2], cells[4]))

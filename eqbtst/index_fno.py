@@ -4736,18 +4736,18 @@ def _opt_outlook_box(st, code: str, latest: dict) -> None:
         _own_fragment(st, _opt_section)
 
 
-def _fno_master_box(st, code: str, latest: dict, fut_rows: list | None) -> None:
-    """🧭 F&O trade horizon (fno_master): the futures and options tables' Stance and Now side by
-    side, one row per horizon. Its own box and fragment; never blocks the page."""
-    with st.expander("🧭 F&O trade horizon — futures and options side by side", expanded=True):
-        def _master_section():
+def _ladder_box(st, code: str, latest: dict, fut_rows: list | None) -> None:
+    """🪜 Next 15 minutes to 1–2 days (horizon_ladder): nine horizons, stance and the index since each call.
+    Its own box and fragment; never blocks the page."""
+    with st.expander("🪜 Next 15 minutes to 1–2 days — futures and options stance", expanded=True):
+        def _ladder_section():
             try:
-                from . import fno_master
-                fno_master.render(st, code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]), fut_rows,
-                                  upto=_timer_upto(st)[0])
+                from . import horizon_ladder
+                horizon_ladder.render(st, code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]), fut_rows,
+                                      upto=_timer_upto(st)[0])
             except Exception as exc:                         # noqa: BLE001 - never block the page
-                st.caption(f"F&O trade horizon not shown: {type(exc).__name__}: {exc}")
-        _own_fragment(st, _master_section)
+                st.caption(f"15 minutes to 1–2 days not shown: {type(exc).__name__}: {exc}")
+        _own_fragment(st, _ladder_section)
 
 
 def _rod_box(st, code: str, latest: dict) -> None:
@@ -7734,9 +7734,9 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         # futures then options outlook, each its own box, under the 🏆 same-stage record (user, 21 Dec 2026)
         _fut_outlook_box(st, code, latest, fut_rows)
         _opt_outlook_box(st, code, latest)
-        # the F&O master table — its own box, right under the options one (user, 21 Dec 2026)
-        _fno_master_box(st, code, latest, fut_rows)
-        # the 10:00 rest-of-day paper call, right under the F&O horizon table (user, 22 Dec 2026)
+        # nine horizons, right under the options one; it replaced the 🧭 F&O trade horizon box (user, 26 Dec 2026)
+        _ladder_box(st, code, latest, fut_rows)
+        # the 10:00 rest-of-day paper call, right under the horizon table (user, 22 Dec 2026)
         _rod_box(st, code, latest)
         _alerts(st, code, stt_all, mins, center, bmap, latest, al, df, rank=False)
         try:

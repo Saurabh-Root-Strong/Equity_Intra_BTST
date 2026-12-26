@@ -39,13 +39,13 @@ def _cut(book, t):
             for k, v in book.items()}
 
 
-def _at(book, hm, half=True, expiry=False):
+def _at(book, hm, expiry=False):
     book = _cut(book, pd.Timestamp(f"{DAY} {hm}"))
     now = book["cp"].index[-1]
     fr = bh.readings(book, MEM, {}, None)
     b = bh.opt_reads(bh.bucket_bars(fr), bh.option_book(book, MEM))
-    rows = bh.bucket_rows(b, book, MEM, now, False, {"err": "x"}, None, "top", expiry=expiry, half=half)
-    return rows, bc.cards(b, fr, book, MEM, now, half, expiry)
+    rows = bh.bucket_rows(b, book, MEM, now, False, {"err": "x"}, None, "top", expiry=expiry)
+    return rows, bc.cards(b, fr, book, MEM, now, rows, expiry)
 
 
 def _lines(card, half):
@@ -61,14 +61,14 @@ def test_newest_line_is_what_the_row_shows(seed, drop):
     n = 0
     for hm in ("09:32", "09:50", "10:20", "11:34", "12:46", "13:22", "14:58", "15:02", "15:22"):
         rows, cards = _at(book, hm)
-        assert set(cards) == {r["h"] for r in rows[:4]}
-        for r in rows[:4]:
+        assert set(cards) == set(bh.ORDER)
+        for r in rows[:8]:
             for i, k in enumerate(("fut", "opt")):
                 ls = _lines(cards[r["h"]], i)
                 assert (ls[0][-1] if ls and ls[0][-1] != "not read" else None) == r[k]["stance"], (hm, r["h"], k)
                 assert len(ls) <= 5
                 n += bool(ls)
-    assert n > 55
+    assert n > 100
 
 
 def test_option_sides_add_up_and_day_legs_match():
@@ -82,7 +82,7 @@ def test_option_sides_add_up_and_day_legs_match():
 
 
 def test_flat_names_the_line_it_stayed_under_and_never_says_build_up():
-    w = lambda st, dl, dp: bc._why(st, dl, dp, 2000.0, bh.F60_OI, bh.PX_FLOOR)              # noqa: E731
+    w = lambda st, dl, dp: bh.why(st, dl, dp, 2000.0, bh.F60_OI, bh.PX_FLOOR)              # noqa: E731
     assert w("", 1.0, 0.5) == "OI change too small" and w("", 50.0, 0.01) == "price move too small"
     assert w("", 1.0, 0.01) == "price move and OI change too small"
     assert w("SB", 50.0, -0.5) == "price down · live OI up"
@@ -90,39 +90,51 @@ def test_flat_names_the_line_it_stayed_under_and_never_says_build_up():
     assert not any("build-up" in c or "covering" in c or "\n" in c for c in cards.values())
 
 
-def test_expiry_day_and_switch_off_and_no_data():
-    _rows, cards = _at(_book(), "13:20", half=False, expiry=True)
-    assert bh.HALF not in cards and len(cards) == 3
-    assert all("not read today: stock F&O expiry day" in c and not _lines(c, 1) for c in cards.values())
-    assert bc.cards(pd.DataFrame(), pd.DataFrame(), {}, MEM, None, True, False) == {}
+def test_expiry_day_and_no_data():
+    rows, cards = _at(_book(), "13:20", expiry=True)
+    assert len(cards) == 9
+    assert all("not read today: stock F&O expiry day" in cards[h] and not _lines(cards[h], 1) for h in bh.ORDER[:8])
+    assert set(bc.cards(pd.DataFrame(), pd.DataFrame(), {}, MEM, None, rows, False)) == {bh.ROWS[3]}
 
 
-def test_a_card_that_fails_leaves_the_plain_hover(monkeypatch):
-    monkeypatch.setattr(bc, "fut_day", lambda *a: 1 / 0)
-    rows, cards = _at(_book(), "13:20")
-    assert bh.ROWS[1] not in cards and len(cards) == 3
+def test_zones_and_earlier_days_are_on_the_card_not_in_the_cell():
+    book = _book()
+    fr = bh.readings(book, MEM, {}, None)
+    b = bh.opt_reads(bh.bucket_bars(fr), bh.option_book(book, MEM))
+    now = b["bar"].iloc[-1]
+    rows = bh.bucket_rows(b, book, MEM, now, False, None, None, "top")
+    r = next(x for x in rows if x["h"] == bh.ROWS[1])
+    r["fut"].update(zones="<div>Res: 1</div>", held="on earlier days …")
+    c = bc.cards(b, fr, book, MEM, now, rows, False)
+    assert "ZONES · FUTURES" in c[bh.ROWS[1]] and "Futures: on earlier days" in c[bh.ROWS[1]]
+    assert "ZONES" not in c[bh.ROWS[0]]
     out = []
-    st = type("S", (), {"markdown": lambda self, h, **k: out.append(h)})()
-    bh._table(st, "Top 10", MEM, rows, "#000", cards)
-    assert out[0].count("class='fncard'") == 3 and "title='Futures: the day so far" in out[0]
+    bh._table(type("S", (), {"markdown": lambda self, h, **k: out.append(h)})(), "Top", MEM, rows, "#000", {}, [], now, False)
+    assert "Res: 1" not in out[0] and "on earlier days" not in out[0]
 
 
-def test_one_switch_in_the_first_tables_header(monkeypatch):
+def test_a_card_that_fails_leaves_the_plain_label(monkeypatch):
+    monkeypatch.setattr(bc, "fut_day", lambda *a: 1 / 0)
+    _rows, cards = _at(_book(), "13:20")
+    assert bh.ROWS[1] not in cards and len(cards) == 8
+
+
+def test_page_draws_one_table_per_bucket_and_no_switch(monkeypatch):
     from streamlit.testing.v1 import AppTest
-    monkeypatch.setattr(im, "_screen_book", lambda snap: {})
+    monkeypatch.setattr(im, "_screen_book", lambda snap: _book())
     monkeypatch.setattr(bh, "since_path", lambda *a: [])
     monkeypatch.setattr(bh, "AUTO_BUILD", False)
     monkeypatch.setattr(bh, "AUTO_READ", False)
+    monkeypatch.setattr(bh, "_read_words", lambda day: {"err": "test: DCM not read"})
 
     def app():
         import datetime as dt
         import streamlit as st
         from eqbtst import bucket_horizon as bh
-        bh.render(st.expander("x"), {"day": dt.date(2026, 12, 18), "code": "NIFTY"}, ["Top", "Rest"], {"Top": ["A"], "Rest": ["B"]})
+        bh.render(st.expander("x"), {"day": dt.date(2026, 12, 18), "code": "NIFTY", "oi_tape": [{"t": "2026-12-18T15:26:00"}]},
+                  ["Top", "Rest"], {"Top": ["A"], "Rest": ["B"]})
     at = AppTest.from_function(app, default_timeout=30).run()
-    assert not at.exception and len(at.toggle) == 1
-    tables = [m.value for m in at.markdown if "bhwrap" in m.value]
-    assert len(tables) == 2 and [f"height:{bc.HEAD_PX}px" in t for t in tables] == [True, False]
-    assert ["<style>" in t for t in tables] == [True, False] and not any(bh.HALF in t for t in tables)
-    at.toggle[0].set_value(True).run()
-    assert not at.exception and all(bh.HALF in m.value for m in at.markdown if "bhwrap" in m.value)
+    assert not at.exception and not at.toggle
+    tables = [m.value for m in at.markdown if "ldtab" in m.value]
+    assert len(tables) == 2 and ["st-key-bucket_box_" in t for t in tables] == [True, False]
+    assert all(h in t and t.count("class='ldcard'") == 9 for t in tables for h in bh.ORDER)

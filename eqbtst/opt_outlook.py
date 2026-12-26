@@ -117,12 +117,14 @@ def _num(x):
         return np.nan
 
 
-def session_feats(rows: list, day: dt.date, w: int = W60) -> pd.DataFrame:
+def session_feats(rows: list, day: dt.date, w: int = W60, mn: int | None = None) -> pd.DataFrame:
     """One expiry's chain readings for one session → per 5-min bar (right-labelled, last reading
     of the bar; n = readings in the bar, 0 = carried): zone OI, 60-min and since-yesterday OI
     change, OI-weighted IV change, who-traded states, net flow, put − call additions, ATM
     straddle and IV, the index. Only the past at every bar. w = bars the '60' columns look back
-    (12 = the 1–2 h row; 6 = the 30 min – 1 h row, eqbtst/half_hour.py): same maths, shorter window."""
+    (12 = the 1–2 h row; 6 = the 30 min – 1 h row, eqbtst/half_hour.py): same maths, shorter window.
+    mn < w (eqbtst/horizon_ladder.py): from bar mn on, a window that is not full yet starts at the session's
+    first bar; the bar compared with comes back as column 'bar0'."""
     from . import index_fno as f
     rows = [r for r in rows or [] if r.get("k") and r.get("u") and r.get("t")]
     if len(rows) < 2:
@@ -183,7 +185,13 @@ def session_feats(rows: list, day: dt.date, w: int = W60) -> pd.DataFrame:
     out = pd.DataFrame({"bar": grid, "n": n, "u": ub, "a": ab, "step": step})
     out["nr"] = fo.fresh_count(t, grid)            # read-or-gap: newest reading <= STALE_MIN old (n kept)
     L = len(grid)
-    sh = lambda x: np.vstack([np.full((w, x.shape[1]), np.nan), x[:-w]]) if L > w else np.full_like(x, np.nan)  # noqa: E731
+    first = w if mn is None else mn                 # bars before this one have no window
+    then = np.maximum(np.arange(L) - w, 0)
+    early = np.arange(L) < first
+    out["nr0"] = np.where(early, np.nan, out["nr"].to_numpy(float)[then])      # ... at the window's far end
+    if mn is not None:
+        out["bar0"] = pd.Series(grid[then]).where(~early)
+    sh = lambda x: np.where(early[:, None], np.nan, x[then])  # noqa: E731
     tot = np.zeros(L)
     for (z, s) in ZS:
         m = zmask[(z, s)]
@@ -200,9 +208,9 @@ def session_feats(rows: list, day: dt.date, w: int = W60) -> pd.DataFrame:
         dvd = iv - iv0[s][None, :]
         okd = m & np.isfinite(dvd) & (wt > 0)
         divd = np.where(okd.any(1), (np.where(okd, dvd * wt, 0).sum(1)) / np.maximum(np.where(okd, wt, 0).sum(1), 1e-9), np.nan)
-        div60[:w] = np.nan
+        div60[early] = np.nan
         p = f"{z}_{s}"
-        out[f"{p}_oi"], out[f"{p}_d60"], out[f"{p}_dd"] = zoi, np.where(np.arange(L) < w, np.nan, d60), dd
+        out[f"{p}_oi"], out[f"{p}_d60"], out[f"{p}_dd"] = zoi, np.where(early, np.nan, d60), dd
         out[f"{p}_v60"], out[f"{p}_vd"] = div60, divd
         tot = tot + zoi
     tot = np.where(tot > 0, tot, np.nan)
@@ -225,6 +233,13 @@ def session_feats(rows: list, day: dt.date, w: int = W60) -> pd.DataFrame:
     out.attrs["open"] = next((x for x in o if np.isfinite(x)), np.nan)
     out.attrs["last_t"] = t[-1]
     return out
+
+
+def window_read(b: pd.DataFrame) -> np.ndarray:
+    """Per check: were the options read at BOTH ends of its window, like the futures half? (25 Dec 2026: after
+    an outage the far end was a carried reading, so 'the last hour' could be an hour and a half.)"""
+    ok = b["nr" if "nr" in b else "n"].to_numpy(float) > 0
+    return ok & (b["nr0"].fillna(1).to_numpy(float) > 0) if "nr0" in b else ok
 
 
 def _price(side: list) -> float:
@@ -259,9 +274,27 @@ def calib(h: pd.DataFrame | None) -> dict:
             "td": (IV_SCALE * rd.groupby(vd["db"].to_numpy()).median()).clip(lower=IV_MIN).to_dict()}
 
 
-def label(b: pd.DataFrame, cal: dict | None) -> pd.DataFrame:
+def drift_over(bars: pd.Series, mins, dte, cal: dict | None) -> np.ndarray:
+    """The usual IV change over the `mins` minutes up to each bar: the 60-min drift added up hour by
+    hour (25 Dec 2026, 474 sessions: what is left over averages 0.00–0.02 vol pts at 15, 30, 120 and 180
+    minutes until 15:00; the 60-min figure taken whole left −0.1 to +0.4)."""
+    out, left = np.zeros(len(bars)), np.nan_to_num(np.broadcast_to(np.asarray(mins, float), len(bars)).copy())
+    if not cal or "d60" not in cal:
+        return out
+    t, db = pd.Series(bars).reset_index(drop=True), dte_band(np.broadcast_to(np.asarray(dte, float), len(bars)))
+    while left.max(initial=0) > 0:
+        x = cal["d60"].reindex(pd.MultiIndex.from_arrays([t.dt.strftime("%H"), db])).to_numpy(float)
+        out += np.nan_to_num(x) * np.clip(left, 0, 60) / 60
+        left, t = left - 60, t - pd.Timedelta(hours=1)
+    return out
+
+
+def label(b: pd.DataFrame, cal: dict | None, mins=None) -> pd.DataFrame:
     """Who traded per zone (60-min and since yesterday), net flow, day flow — from the raw changes,
-    with the IV change taken against its usual drift and wobble (cal; fixed IV_F without one)."""
+    with the IV change taken against its usual drift and wobble (cal; fixed IV_F without one).
+    mins (number or per bar): the '60' columns look back this long instead of 60 minutes — the drift is
+    added up over it, the wobble grows with the square root of time (measured 25 Dec 2026: 0.49× at 15
+    minutes, 0.69 at 30, 1.41 at 120, 1.79 at 180)."""
     if b is None or b.empty:
         return b
     b = b.copy()
@@ -271,6 +304,9 @@ def label(b: pd.DataFrame, cal: dict | None) -> pd.DataFrame:
     d60 = cal["d60"].reindex(pd.MultiIndex.from_arrays([hr, db])).to_numpy() if "d60" in cal else np.zeros(len(b))
     ddr = cal["dd"].reindex(pd.MultiIndex.from_arrays([slot, db])).to_numpy() if "dd" in cal else np.zeros(len(b))
     t60 = np.array([cal.get("t60", {}).get(x, IV_F) for x in db])
+    if mins is not None:
+        d60 = drift_over(b["bar"], mins, b["dte"] if "dte" in b else 99, cal)
+        t60 = np.maximum(t60 * np.sqrt(np.nan_to_num(np.asarray(mins, float), nan=60.0) / 60), IV_MIN)
     td = np.array([cal.get("td", {}).get(x, 2 * IV_F) for x in db])
     flow60, flowd = np.zeros(len(b)), np.zeros(len(b))
     for z, s in ZS:
@@ -378,9 +414,22 @@ def with_outcomes(h: pd.DataFrame) -> pd.DataFrame:
     return h
 
 
+def _load_cal() -> None:
+    """The IV yardstick from the saved history, at once (0.3 s). The build takes ~2 minutes after a restart, and until
+    it was done the options stances were read without the usual IV drift: 14 in 100 of the 1–2 h ones came out
+    different, with nothing in the cell to say so (audit 26 Dec 2026)."""
+    try:
+        if CACHE.exists():
+            _STATE["cal"] = calib(pd.read_parquet(CACHE))
+    except Exception:                                        # noqa: BLE001 - the build makes it, as before
+        _STATE["cal"] = {}
+
+
 def history() -> dict:
     busy = any(th.name == _THREAD and th.is_alive() for th in threading.enumerate())
     need = _STATE["hist"] is None or _STATE.get("day") != dt.date.today()
+    if AUTO_BUILD and _STATE["cal"] is None:
+        _load_cal()
     if need and not busy and AUTO_BUILD and time.time() - _STATE["t"] > (RETRY_S if _STATE["err"] else 0):
         with _LOCK:
             if not any(th.name == _THREAD and th.is_alive() for th in threading.enumerate()):
@@ -605,16 +654,18 @@ def outlook(code: str, day: dt.date, hist: dict, live: dict | None = None, now_t
     # stances + tracks (same settle as the futures table)
     m1 = (b["hm"] >= FULL_HOUR) & b["flow60"].notna()
     tr1 = fo.track(list(b.loc[m1, "bar"]), [side_of(v, NET_BAND) if k else None
-                                            for v, k in zip(b.loc[m1, "flow60"], seen[m1])], t_read) if m1.any() else None
+                                            for v, k in zip(b.loc[m1, "flow60"], window_read(b)[m1.to_numpy()])], t_read) if m1.any() else None
     tr2 = fo.track(list(b["bar"]), [side_of(v, PCR_BAND) if k else None for v, k in zip(b["pcrd"], seen)], t_read)
     tracks = {ROWS[0]: tr1, ROWS[1]: tr2, ROWS[2]: dict(tr2) if tr2 else None}
-    raws = {ROWS[0]: side_of(last["flow60"], NET_BAND) if hm >= FULL_HOUR and not closed else None,
+    # an unread end of the window = unknown now, as on the futures half and in the horizon table (26 Dec 2026)
+    raws = {ROWS[0]: side_of(last["flow60"], NET_BAND) if hm >= FULL_HOUR and not closed and window_read(b)[-1] else None,
             ROWS[1]: side_of(last["pcrd"], PCR_BAND), ROWS[2]: side_of(last["pcrd"], PCR_BAND),
             ROWS[3]: lean.pop("raw", None), ROWS[4]: None}
     for r in out:
         tr = tracks.get(r["h"])
         raw = raws.get(r["h"])
-        sd = tr.get("side") if tr and tr.get("since") is not None and raw is not None else raw
+        # no complete check since a log gap = no stance yet, not the running check's side
+        sd = tr.get("side") if tr and raw is not None else raw
         if r["h"] == ROWS[2] and hm >= BTST_RAW:
             sd = raw
         r["track"] = tr
@@ -751,7 +802,7 @@ _OUT: dict = {}
 
 def rows_for(code: str, day: dt.date, h: dict | None = None, upto: str | None = None) -> tuple:
     """(rows, live read) cached per (index, session, readings per expiry, history frame) — shared
-    by this table and the F&O master table (fno_master). `upto` = the page's ⏱ timer ('HH:MM'):
+    by this table and the horizon table (horizon_ladder). `upto` = the page's ⏱ timer ('HH:MM'):
     every expiry's log is cut there, like the rest of the page — nothing later leaks in (the
     expiry pick included: on expiry day the next contract's readings are counted up to then)."""
     from . import index_fno as f
@@ -760,15 +811,15 @@ def rows_for(code: str, day: dt.date, h: dict | None = None, upto: str | None = 
     if upto:
         rows_by_exp = {e: r for e, r in ((e, f.rewind(r, upto)) for e, r in rows_by_exp.items()) if r}
     sig = tuple(sorted((e, len(r), (r[-1].get("t") if r else None)) for e, r in rows_by_exp.items()))
-    key = (code, day, sig, id(h["hist"]), ol.stamp(code, day))
+    key = (code, day, sig, id(h["hist"]), id(h.get("cal")), ol.stamp(code, day))
     hit = _OUT.get(key)
-    if hit is not None and hit[1] is h["hist"]:
+    if hit is not None and hit[1] is h["hist"] and hit[3] is h.get("cal"):
         return hit[0], hit[2]
     L = live_read(code, day, rows_by_exp, h.get("cal"))
     rows = outlook(code, day, h, L)
     if len(_OUT) > 16:
         _OUT.clear()
-    _OUT[key] = (rows, h["hist"], L)
+    _OUT[key] = (rows, h["hist"], L, h.get("cal"))
     return rows, L
 
 

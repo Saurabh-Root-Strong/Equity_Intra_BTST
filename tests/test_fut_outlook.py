@@ -498,3 +498,68 @@ def test_persistence_skips_sessions_whose_log_stopped_before_the_close():
     full = pd.concat([full, full.iloc[[-1]].assign(bar=pd.Timestamp(f"{DAY} 15:25"), hm="15:25")])
     assert fo.persistence(g.copy())["hold"].empty
     assert not fo.persistence(full.assign(d=pd.Timestamp("2026-12-17")))["hold"].empty
+
+
+def test_first_check_still_running_is_never_dated_later_than_now():
+    """User, 25 Dec 2026: page rewound to 10:15 said 'LONG since 10:20' — the running bar's END."""
+    end = pd.Timestamp(f"{DAY} 10:15:28")
+    tr = fo.track([pd.Timestamp(f"{DAY} 10:20")], [1], now=end)
+    assert tr["since"] == end and tr["mins"] == 0 and tr["side"] == 1
+    assert all(x <= end for sg in tr["segs"] for x in sg[:2])
+    h = fo._track_html(tr, "LONG")
+    assert "since 10:15 · 0 min" in h and "first check, still running — complete at 10:20" in h and "held since" not in h
+    done = fo.track([pd.Timestamp(f"{DAY} 10:20")], [1], now=pd.Timestamp(f"{DAY} 10:20:10"))
+    assert done["opens"] is None and f"{done['since']:%H:%M}" == "10:20"
+
+
+def test_an_unread_end_of_the_hour_is_unknown_not_flat():
+    t = pd.date_range("2026-12-22 09:15", periods=14, freq="5min")
+    b = pd.DataFrame({"nfr": [0.0] + [1.0] * 13}, index=range(14))
+    assert list(fo.hour_read(b))[11:] == [False, False, True]             # 10:15 looks back to an unread 09:15
+    b = b.assign(bar=t, hm=t.strftime("%H:%M"), m60=0.001, st60=[None] * 13 + ["SB"], nr=1.0, clr=0.5,
+                 oit=np.nan, day_st=None)
+    tr = fo._tracks({"now": t[-1]}, b, None, "NIFTY", t[0], "none")["Next 1–2 hours"]
+    assert tr["side"] == -1 and tr["since"] == t[13] and tr["pending"] is None
+
+
+def test_a_check_closing_a_minute_early_is_not_dated_after_the_last_reading():
+    t = list(pd.date_range("2026-12-24 15:15", periods=4, freq="5min"))
+    tr = fo.track(t, [1, 1, -1, -1], pd.Timestamp("2026-12-24 15:29:40"))
+    assert tr["side"] == -1 and tr["since"] == pd.Timestamp("2026-12-24 15:29:40") and tr["mins"] == 0
+
+
+def test_a_month_missing_from_a_reading_is_not_a_covering():
+    """Fin Nifty 21-24 Dec 2026: the next month came and went in NSE's list; its whole OI read as OI change."""
+    d = dt.date(2026, 12, 22)
+    near, far = "2026-12-29", "2027-01-25"
+    row = lambda t, F: {"t": f"2026-12-22T{t}", "s": 100.0, "F": F}                  # noqa: E731
+    n = lambda oi: [101.0, 100.0, oi, oi - 1000, 5.0]                                 # noqa: E731
+    rows = [row("09:20:00", {near: n(1000.0)}), row("09:21:00", {near: n(1010.0), far: [103.0, 102.0, 500.0, 20.0, 1.0]}),
+            row("09:22:00", {near: n(1015.0)}), row("09:23:00", {near: n(1020.0), far: [None] * 5}),
+            row("09:24:00", {far: [103.0, 102.0, 505.0, 25.0, 1.0]}), row("09:25:00", {near: n(1030.0), far: [103.0, 102.0, 510.0, 30.0, 1.0]})]
+    t, oi, px = fo._fut_series(fo.fill_months(rows, d), d)
+    assert oi == [1480.0, 1510.0, 1515.0, 1520.0, 1540.0]            # before its first reading: yesterday's 480
+    assert px == [101.0] * 5 and "2026-12-22T09:24:00" not in t      # no nearest month = no futures price
+    assert fo.fill_months([], d) == [] and fo.fill_months([row("09:20:00", {})], d)[0]["F"] == {}
+
+
+def test_expiry_day_opening_with_the_dying_month_alone_keeps_the_day():
+    """Fin Nifty 23 Nov 2026: its first readings listed only the contract expiring that day."""
+    d, v = dt.date(2026, 12, 29), [101.0, 100.0, 1000.0, 10.0, 5.0]
+    rows = [{"t": "2026-12-29T09:15:10", "s": 100.0, "F": {"2026-12-29": v}},
+            {"t": "2026-12-29T09:20:10", "s": 100.0, "F": {"2026-12-29": v, "2027-01-25": v}}]
+    assert [list(r["F"]) for r in fo.fill_months(rows, d)] == [[], ["2027-01-25"]]
+    assert [list(r["F"]) for r in fo.fill_months(rows[:1], d)] == [["2026-12-29"]]       # nothing else listed
+
+
+def test_a_hairline_price_move_is_no_side_inside_the_day():
+    from eqbtst import bucket_horizon as bh
+    from eqbtst import half_hour as hh
+    from eqbtst import index_fno as f
+    assert fo.PX_MIN == f.FUT_PX_FLOOR and np.isclose(fo.PX_MIN * 100, bh.PX_FLOOR)            # one line on the page
+    assert list(fo.oi_state([4.9, 5.1, -4.9, -5.1], [900] * 4, px=[25000] * 4)) == [None, "LB", None, "SB"]
+    assert list(fo.oi_state([4.9], [900])) == ["LB"]                      # the day / EOD reads give no price: as before
+    assert fo.px_flat(4, 25000) == " (price moved under 0.02%)" and fo.px_flat(-6, 25000) == ""
+    b = pd.DataFrame({"bar": pd.date_range("2026-12-22 09:20", periods=8, freq="5min"), "nfr": 1.0,
+                      "fpx": [25000.0] * 6 + [25004.0, 25006.0], "oi": [1e5] * 6 + [1.01e5] * 2})
+    assert list(hh.fut_sides(b)["side"]) == [0, 1]
