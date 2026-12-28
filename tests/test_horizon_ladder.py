@@ -350,3 +350,27 @@ def test_since_line_first_reading_and_a_move_too_small_to_judge():
     assert fm.since_call(r, path)["pts"] == 10 and "with the call" in fm.since_html(r, path)
     assert "the call<" not in fm.since_html(r, [path[0], (T("09:20"), 25001.0)])   # 1 point is no move
     assert fm.since_call(r, [(T("09:19"), 25000.0)]) is None
+
+
+def test_the_index_price_sits_just_above_the_table(monkeypatch):
+    """User, 28 Dec 2026: the index price just above the table; a failing price never loses the table."""
+    from eqbtst import index_fno as f
+    L = _L(30)
+    path = [(x, 25000.0 + i) for i, x in enumerate(L["bars"]["bar"])]
+    monkeypatch.setattr(oo, "history", lambda: {"hist": None, "busy": False})
+    monkeypatch.setattr(oo, "rows_for", lambda *a, **k: ([], {}))
+    monkeypatch.setattr(f, "chain_log", lambda *a, **k: [])
+    monkeypatch.setattr(hl.fm, "index_path", lambda *a: path)
+    monkeypatch.setattr(hl.dq, "line", lambda *a: "Day so far: x")
+    monkeypatch.setattr(hl, "redraw_when_loaded", lambda *a: None)
+    monkeypatch.setattr(f, "prev_close", lambda code, d: 25_280.40)
+    st = _St()
+    st.metric = lambda name, v, d, **k: st.out.append(f"METRIC {name} {v} {d}")
+    latest = {"u": 25_215.85, "t": f"{DAY}T09:42:30"}
+    hl.render(st, "NIFTY", DAY, [], above=lambda: f._index_metric(st, "NIFTY", latest))
+    i = next(k for k, x in enumerate(st.out) if x.startswith("METRIC"))
+    assert "25,215.85 -64.55 (-0.26%)" in st.out[i]
+    assert st.out[i - 1] == "Day so far: x" and "<table" in st.out[i + 1]
+    st2 = _St()
+    hl.render(st2, "NIFTY", DAY, [], above=lambda: 1 / 0)
+    assert any("<table" in x for x in st2.out)

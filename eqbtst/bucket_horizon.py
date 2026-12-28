@@ -1147,6 +1147,7 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
     quiet = dq.line(snap.get("code", ""), day, path)         # the index's day, as on Index F&O
     if quiet:
         st.markdown(quiet, unsafe_allow_html=True)
+    _index_price(st, snap)
     plans = None if closed else CallPlans(snap.get("code", ""), day, book, tape, path, upto)
     drawn: list = []                                         # the tables so far
 
@@ -1213,6 +1214,18 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
                 + (["the earlier days' lines on the hover cards"] if history()["busy"] else []))
     live = day == wall.date() and not upto                   # today's page redraws itself every 15 seconds
     _wait_for(st, loading, live)
+
+
+def _index_price(st, snap: dict) -> None:
+    """The index price once, just above the first table, as on Index F&O (user, 28 Dec 2026): the page's
+    own top figure, which the timer and a past session already cut. The tables draw without it."""
+    try:
+        ix, ts = snap["index"], snap.get("ts")
+        st.metric(snap["display"], f"{ix['last']:,.2f}", f"{ix['pts']:+,.2f} ({ix['pct']:+.2f}%)",
+                  help=(f"NSE's index level at {ts:%H:%M:%S}. " if ts else "")
+                  + f"Change vs the previous close {ix['prev']:,.2f}.")
+    except Exception:                                        # noqa: BLE001 - never lose the tables
+        return
 
 
 def _wait_for(st, what, live: bool) -> None:

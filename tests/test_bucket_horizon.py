@@ -640,3 +640,28 @@ def test_a_recent_session_stored_empty_is_built_again():
                         mk("FINNIFTY", "2026-10-15", np.nan)])
     left = bh.drop_unread(old, dt.date(2026, 12, 24))
     assert list(zip(left["code"], left["d"].dt.day)) == [("NIFTY", 22), ("NIFTY", 22), ("FINNIFTY", 15)]
+
+
+def test_the_index_price_is_drawn_once_above_the_first_table(monkeypatch):
+    """User, 28 Dec 2026: same price line as Index F&O; a page without a price keeps its tables."""
+    from eqbtst import day_quiet as dq
+    out = []
+    monkeypatch.setattr(bh, "_table", lambda *a: out.append("TABLE"))
+    monkeypatch.setattr(bh, "since_path", lambda *a: [])
+    monkeypatch.setattr(dq, "line", lambda *a: "QUIET")
+    monkeypatch.setattr(im, "_screen_book", lambda snap: {})
+    monkeypatch.setattr(bh, "bucket_rows", lambda *a, **k: [
+        {"h": h, "fut": {"stance": "FLAT", "now": ""}, "opt": {"stance": None, "now": ""}} for h in bh.ORDER])
+    st = type("S", (), {"markdown": lambda self, x, **k: out.append(x), "caption": lambda *a, **k: None,
+                        "info": lambda *a, **k: None, "warning": lambda *a, **k: None,
+                        "metric": lambda self, n, v, d, help="": out.append(f"METRIC {n} {v} {d} | {help}")})()
+    names = ["Top", "Next", "Rest"]
+    snap = {"day": DAY, "code": "NIFTY", "display": "Nifty 50", "ts": pd.Timestamp(f"{DAY} 09:42:30"),
+            "index": {"last": 25215.85, "prev": 25280.40, "pts": -64.55, "pct": -0.2553}}
+    bh.render(st, snap, names, {k: MEM for k in names})
+    i = out.index("TABLE")
+    assert out[i - 2] == "QUIET" and out[i - 1].startswith("METRIC Nifty 50 25,215.85 -64.55 (-0.26%) | ")
+    assert "09:42:30" in out[i - 1] and sum(x.startswith("METRIC") for x in out) == 1 and out.count("TABLE") == 3
+    out.clear()
+    bh.render(st, {"day": DAY, "code": "NIFTY"}, names, {k: MEM for k in names})
+    assert out.count("TABLE") == 3 and not any(x.startswith("METRIC") for x in out)

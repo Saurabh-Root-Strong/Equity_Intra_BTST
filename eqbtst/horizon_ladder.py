@@ -461,9 +461,15 @@ def table(rows: list, t, path: list, cards: dict, far: list = (), first: str = "
             + "</colgroup>" + head + "".join(body) + "</table></div></div>")
 
 
-def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None = None) -> None:
-    """`fut_rows` come already cut by the page's ⏱ timer; `upto` ('HH:MM') cuts the options log there."""
+def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None = None, above=None) -> None:
+    """`fut_rows` come already cut by the page's ⏱ timer; `upto` ('HH:MM') cuts the options log there;
+    `above()` draws the index price just above the table."""
     from . import index_fno as f
+
+    def price() -> None:
+        with contextlib.suppress(Exception):                 # the table draws without it
+            if above:
+                above()
     oh = oo.history()
     orows, OL = oo.rows_for(code, day, oh, upto)
     prim = (OL or {}).get("prim")
@@ -472,6 +478,7 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     path = fm.index_path(ch, fut_rows)
     L = fo.live_read(fut_rows, day) if fut_rows else {}
     if not path:
+        price()
         st.caption("Nothing logged for this session yet — the first row starts about 09:35.")
         return
     ob = opt_bars(code, ch, prim, day, oh.get("cal"))
@@ -514,6 +521,7 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     quiet = dq.line(code, day, path)                         # 'Day so far: TRENDING DOWN …'
     if quiet:
         st.markdown(quiet, unsafe_allow_html=True)
+    price()
     with st.container(key="ladder_box") if hasattr(st, "container") else contextlib.nullcontext():
         st.markdown(table(rows, t, path, cards, far), unsafe_allow_html=True)
     note = fo.feed_note(t, day, dt.datetime.combine(day, dt.time.fromisoformat(upto)) if upto else None)

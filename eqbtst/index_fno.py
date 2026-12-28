@@ -4744,7 +4744,7 @@ def _ladder_box(st, code: str, latest: dict, fut_rows: list | None) -> None:
             try:
                 from . import horizon_ladder
                 horizon_ladder.render(st, code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]), fut_rows,
-                                      upto=_timer_upto(st)[0])
+                                      upto=_timer_upto(st)[0], above=lambda: _index_metric(st, code, latest))
             except Exception as exc:                         # noqa: BLE001 - never block the page
                 st.caption(f"15 minutes to 1–2 days not shown: {type(exc).__name__}: {exc}")
         _own_fragment(st, _ladder_section)
@@ -7222,6 +7222,12 @@ def _index_expiry_row(st, code: str, latest: dict, ectx: dict | None, sfx: str) 
     widget key apart."""
     c_idx, c_exp, _ = st.columns([1.1, 1.7, 2.2], vertical_alignment="center")
     _expiry_twin(st, c_exp, ectx, sfx)
+    _index_metric(c_idx, code, latest)
+
+
+def _index_metric(where, code: str, latest: dict) -> None:
+    """The index level with its change vs the previous close, drawn into `where`: beside the expiry
+    boxes and just above the 🪜 horizon table (user, 28 Dec 2026)."""
     if not latest.get("u"):
         return
     o, now_u = latest.get("o"), latest["u"]
@@ -7229,7 +7235,7 @@ def _index_expiry_row(st, code: str, latest: dict, ectx: dict | None, sfx: str) 
         pc = prev_close(code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
     except ValueError:
         pc = None
-    c_idx.metric(DISPLAY.get(code, code), f"{now_u:,.2f}",
+    where.metric(DISPLAY.get(code, code), f"{now_u:,.2f}",
                  (f"{now_u - pc:+,.2f} ({(now_u / pc - 1) * 100:+.2f}%)" if pc else None),
                  help=f"NSE's index level at {str(latest.get('t', ''))[11:19]}"
                       + (f". Change vs the previous close {pc:,.2f} (as NSE and "
