@@ -49,10 +49,11 @@ def fut_today(L: dict | None) -> str:
     for i in _newest(len(b)):
         r = b.iloc[i]
         ok = sides[i] is not None and np.isfinite(r["dp"]) and np.isfinite(r["do"])
-        word = fo.STATE_WORD.get(fo.st_of(r["day_st"]), "no clear side")
+        ch = hh.month_split(L, None, r["bar"]) if ok else []
+        word = hh.state_words(r["day_st"], ch) or "no clear side"
         rows.append((hh._when(r["bar"], L["now"]),
                      f"{r['fpx'] - r['dp']:,.1f} → {r['fpx']:,.1f} (<b>{r['dp']:+,.1f}</b>)" if ok else "—",
-                     f"<b>{r['do']:+,.0f}</b>" if ok else "—",
+                     f"<b>{r['do']:+,.0f}</b>{hh.split_txt(ch)}" if ok else "—",
                      f"{word} → {hh._side_cell(sides[i])}" if ok else "not read", hh._side_cell(shown[i])))
     return hh._grid(("Check", "Futures: yesterday's close → now", "OI since yesterday", "Reading", "Stance shown"),
                     rows)

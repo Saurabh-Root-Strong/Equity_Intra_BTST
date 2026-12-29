@@ -48,6 +48,7 @@ import numpy as np
 import pandas as pd
 
 from . import call_plan as cp
+from . import close_range as cr
 from . import day_cards as dc
 from . import day_quiet as dq
 from . import fno_master as fm
@@ -74,6 +75,7 @@ RUNGS = (Rung("Next 15–30 min", 3, 3, 15, 30, (78, 67)),
          Rung("Next 3–4 hours", 36, 12, 180, 240, (9, 4)),
          Rung("Next 4–5 hours", 48, 12, 240, 300, (10, 4)))
 CLOSE = dt.time(15, 30)
+SHUT, CLOSED = dt.time(15, 29), "market closed"
 TAIL = 15                                    # minutes of the window that must fit before the close
 NET_LINE = ((15, 30, 60, 120, 180, 240), (0.012, hh.NET_BAND, oo.NET_BAND, 0.05, 0.065, 0.075))
 COL_W = (14, 19, 24, 19, 24)
@@ -96,17 +98,16 @@ def net_text(v: float, line: float) -> str:
 
 
 # ── the reads ───────────────────────────────────────────────────────────────────────────────
-def window(g: Rung, t) -> tuple:
-    """(clock text, over) — the stretch of today the row talks about; over = it starts after the close, or
-    under TAIL minutes before it (at 13:27 the 2–3 h window was '15:27 to the close')."""
-    end = pd.Timestamp.combine(t.date(), CLOSE)
+def window(g: Rung, t) -> str:
+    """The stretch of today the row talks about. When it starts after the close, or under TAIL minutes before it,
+    the time left instead (user, 28 Dec 2026: 'instead of fade, just market closes in … minutes')."""
+    end, t = pd.Timestamp.combine(t.date(), CLOSE), pd.Timestamp(t).floor("min")
+    if t.time() >= SHUT:
+        return CLOSED
     a, z = t + pd.Timedelta(minutes=g.near), t + pd.Timedelta(minutes=g.far)
-    if (end - a) < pd.Timedelta(minutes=1):
-        return "after today's close", True
-    left = int((end - a).total_seconds() // 60)
-    if left < TAIL:
-        return f"{a:%H:%M}, only {left} min before the close", True
-    return (f"{a:%H:%M}–{z:%H:%M}" if z <= end else f"{a:%H:%M} to the close"), False
+    if end - a < pd.Timedelta(minutes=TAIL):
+        return f"market closes in {int((end - t).total_seconds() // 60)} min"
+    return f"{a:%H:%M}–{z:%H:%M}" if z <= end else f"{a:%H:%M} to the close"
 
 
 def _blank(now: str) -> dict:
@@ -136,7 +137,7 @@ def fut_read(L: dict | None, g: Rung) -> dict:
             return _blank(_wait(read.iloc[0], g) if len(read) else "no futures readings")
         sides, r = [hh._none(v) for v in x["side"]], x.iloc[-1]
         txt = ("no futures reading near both ends" if sides[-1] is None else
-               f"{fo.STATE_WORD.get(fo.st_of(r['state']), 'no clear side')}{fo.px_flat(r['dp'], r['p1'])} · futures {r['dp']:+,.0f} pts, "
+               f"{hh.state_words(r['state'], hh.month_split(L, r['bar0'], r['bar'])) or 'no clear side'}{fo.px_flat(r['dp'], r['p1'])} · futures {r['dp']:+,.0f} pts, "
                f"OI {r['doi']:+,.0f}")
         return _row(sides, list(x["bar"]), L["now"], txt, r["bar0"])
     except Exception as exc:                                 # noqa: BLE001 - the other cells still draw
@@ -205,18 +206,19 @@ class Far(NamedTuple):
     name: str
     clock: str
     reads: str
-    over: bool
+    over: bool                               # the session is over: no turn can still be confirmed
     fut: dict
     opt: dict
+    extra: str = ""                          # one more line under the row's name (HTML)
 
 
 def far_rows(frows: list, orows: list, L: dict | None, b: pd.DataFrame | None, closes: pd.Series | None, path: list,
-             t) -> list:
+             t, closed: bool = False) -> list:
     """Rest of today, Tonight → tomorrow's open and Next 1–2 days: the stance and its track exactly as the
     futures and options outlook tables have them (L / b = those tables' reads), with a short Now line.
     closes = the index's official closes by session, for 'since' on the row that counts in sessions."""
     by = {m["h"]: m for m in fm.master(frows, orows)}
-    shut = t.time() >= dt.time(15, 29)
+    shut = closed or t.time() >= SHUT
     last = b.iloc[-1] if b is not None and len(b) else None
     puts = None
     if last is not None and np.isfinite(last["pcrd"]):
@@ -241,12 +243,14 @@ def far_rows(frows: list, orows: list, L: dict | None, b: pd.DataFrame | None, c
         return r
     today = tonight = None
     if L and np.isfinite(L.get("dp", np.nan)):
-        today = (f"{fo.STATE_WORD.get(fo.st_of(L['day_st']), 'no clear side')} · futures {L['dp']:+,.0f} pts, "
+        m = L.get("months")
+        ch = hh.month_split(L, None, m.index[-1]) if m is not None and len(m) else []
+        today = (f"{hh.state_words(L['day_st'], ch) or 'no clear side'} · futures {L['dp']:+,.0f} pts, "
                  f"OI {L['do']:+,.0f} since yesterday")
     if L and np.isfinite(L.get("clr", np.nan)):
         tonight = (f"close-strength {L['clr']:.2f} = {fo.clr_band(L['clr'])}{fo._near_line(L['clr'])}"
                    + ("" if shut else " · if it closed now"))
-    out = [Far(dc.TODAY, "after today's close" if shut else f"{t:%H:%M} to the close", "reads since yesterday's close",
+    out = [Far(dc.TODAY, CLOSED if shut else f"{t:%H:%M} to the close", "reads since yesterday's close",
                shut, half(dc.TODAY, "fut", today), half(dc.TODAY, "opt", puts)),
            Far(dc.BTST, "to the next session's open", "futures: place in the day's range · options: OI since "
                "yesterday's close", False, half(dc.BTST, "fut", tonight), half(dc.BTST, "opt", puts)),
@@ -354,7 +358,7 @@ def zones_part(fr: dict, op: dict) -> str:
 
 def stance_cell(r: dict, over: bool) -> str:
     """Badge, since, before, a turn not confirmed yet. First read / confirmed and the turns today are on hover, the
-    day's strip is left to the outlook tables (user, 26 Dec 2026: too much text)."""
+    day's strip is left to the outlook tables (user, 26 Dec 2026: too much text). over = the session is over."""
     if not r["stance"]:
         return f"— <div style='{_SM}'>{r['now']}</div>" + (fo._track_html(r.get("track"), None, True) if not over else "")
     tr = r.get("track")
@@ -366,10 +370,10 @@ def stance_cell(r: dict, over: bool) -> str:
         out = fo.stance_html({**r, "track": {**tr, "pending": None}} if tr and over else r, True)
         tip = track_tip(tr)
         out = f"<div title='{fo._tip(tip)}' style='cursor:help'>{out}</div>" if tip else out
-    return f"<div style='opacity:.45'>{out}</div>" if over else out
+    return out
 
 
-def since_cell(r: dict, path: list, over: bool) -> str:
+def since_cell(r: dict, path: list) -> str:
     """'Since 12:20: ▲ 45 pts … with the call', the two index levels, the read behind the stance."""
     if not r["stance"]:
         return "—"
@@ -383,7 +387,7 @@ def since_cell(r: dict, path: list, over: bool) -> str:
             out += (f"<div style='font-size:0.82rem;line-height:1.45'>Index {m['u0']:,.0f} → <b>{m['u1']:,.0f}</b> "
                     f"<span style='opacity:.7'>at {m['t1']:%H:%M}</span></div>")
     out += f"<div style='{_SM}'>{r['now']}</div>"
-    return f"<div style='opacity:.45'>{out}</div>" if over else out
+    return out
 
 
 def reads_text(g: Rung, bar0, t, same: bool = False) -> str:
@@ -418,15 +422,16 @@ HELP = ("Each row looks back as far as it looks ahead: 15–30 min reads the las
         "row calls the direction** — the index went with the call 46–57 times in 100, never clear of chance on the "
         "right side. All six futures rows agreeing is no stronger: 51–54 in 100. A long row's stance often turns before its window even starts (3–4 hours: still standing 3 "
         "hours later 9 in 100 futures, 4 options). Early in the day the long rows all read since the open: "
-        "'same data as the row above' = one signal, not two. 4–5 hours fits inside the day only until 11:15. A faded row = its window starts after today's close or in its last 15 minutes. **Rest of today, Tonight and Next 1–2 days** are the same stances as in the futures and options outlook tables above; their history is there, and so is the range to expiry."
-        " **Options LONG in a short row and SHORT in Rest of today is normal** (63 in 100 when both have a side): the short rows ask who traded, Rest of today counts puts minus calls added; the index followed neither. Same measured answer: none calls the direction (the Tonight edge has faded since Aug 2026).")
+        "'same data as the row above' = one signal, not two. 4–5 hours fits inside the day only until 11:15. **Market closes in … min** = the row's window starts after today's close or in its last 15 minutes: the stance is live, but it says nothing about trading time left today. **Rest of today, Tonight and Next 1–2 days** are the same stances as in the futures and options outlook tables above; their history is there, and so is the range to expiry."
+        " **'rolling Dec to Jan'** instead of build-up / covering = most of the OI change is the near month closing while a later one opens; the stance is still the price's side."
+        " **Options LONG in a short row and SHORT in Rest of today is normal** (63 in 100 when both have a side): the short rows ask who traded, Rest of today counts puts minus calls added; the index followed neither. **Likely close** (Rest of today) = the range the official close falls in 80 times in 100, from option volatility and the time left; strike chances are on hover. It names no side. Same measured answer: none calls the direction (the Tonight edge has faded since Aug 2026).")
 
 
 def table(rows: list, t, path: list, cards: dict, far: list = (), first: str = "Trade horizon",
           names: tuple = ("FUTURES", "OPTIONS"), bg: str = fo.HEADER_BG, shut: bool = False) -> str:
     """rows = [(Rung, futures half, options half)], far = far_rows() → the table's HTML (no newline: st.markdown).
     first / names / bg = the header's words and colour (Index Management draws one table per bucket); shut = the
-    session is over although t is earlier (its log stopped): the short rows fade."""
+    session is over although t is earlier (its log stopped)."""
     th = (f"background:{bg};color:#fff;font-weight:700;text-align:left;padding:7px 8px;"
           "border:1px solid #0e1117;white-space:nowrap;overflow:hidden;text-overflow:ellipsis")
     td = fo._TD
@@ -435,26 +440,28 @@ def table(rows: list, t, path: list, cards: dict, far: list = (), first: str = "
             + "".join(f"<th style='{th}'>{h}</th>" for h in ("Stance", "Now / since") * 2) + "</tr>")
     body, above = [], None
 
-    def line(name: str, clock: str, rd: str, over: bool, fr: dict, op: dict, top: str = "", up: str = "") -> str:
+    def line(name: str, clock: str, rd: str, over: bool, fr: dict, op: dict, top: str = "", up: str = "",
+             extra: str = "") -> str:
+        if clock.startswith("market close"):
+            clock = f"<b style='color:#ffb74d'>{clock}</b>"
         lab = (f"<b>{name}</b> <span style='opacity:.6'>ⓘ</span><div style='font-size:0.82rem;margin-top:3px'>"
-               f"{clock}</div>" + (f"<div style='{_SM}'>{rd}</div>" if rd else ""))
+               f"{clock}</div>" + (f"<div style='{_SM}'>{rd}</div>" if rd else "") + extra)
         c = cards.get(name)
         lab = f"<div class='ldc{up}' tabindex='0'>{lab}<div class='ldcard'>{c}</div></div>" if c else lab
         s = td + top
         return (f"<tr><td style='{s}'>{lab}</td><td style='{s}'>{stance_cell(fr, over)}</td>"
-                f"<td style='{s}'>{since_cell(fr, path, over)}</td>"
+                f"<td style='{s}'>{since_cell(fr, path)}</td>"
                 f"<td style='{s};border-left:2px solid {bg}'>{stance_cell(op, over)}</td>"
-                f"<td style='{s}'>{since_cell(op, path, over)}</td></tr>")
+                f"<td style='{s}'>{since_cell(op, path)}</td></tr>")
     for i, (g, fr, op) in enumerate(rows):
-        clock, over = window(g, t)
-        over = over or shut
+        clock = CLOSED if shut else window(g, t)
         starts = (fr["bar0"], op["bar0"])
         rd = reads_text(g, starts[0] if starts[0] is not None else starts[1], t, starts == above)
         above = starts
-        body.append(line(g.name, clock, rd, over, fr, op, up=" ldup ldmid" if far and i > 1 else ""))
+        body.append(line(g.name, clock, rd, clock == CLOSED, fr, op, up=" ldup ldmid" if far and i > 1 else ""))
     for i, x in enumerate(far):
         body.append(line(x.name, x.clock, x.reads, x.over, x.fut, x.opt, "" if i else f";border-top:2px solid {bg}",
-                         " ldup" if i else " ldup ldmid"))    # two rows lie below the first: opens part-way up
+                         " ldup" if i else " ldup ldmid", x.extra))    # two rows lie below the first: opens part-way up
     return (CSS + f"<div class='ldwrap' style='width:100%;overflow-x:auto'><div class='ldtab{' ldnear' if far else ''}'>"
             f"<table style='width:100%;min-width:{fm.MIN_PX}px;table-layout:fixed;font-size:0.84rem;line-height:1.35;"
             "border-collapse:collapse'><colgroup>" + "".join(f"<col style='width:{w}%'>" for w in COL_W)
@@ -484,6 +491,8 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     ob = opt_bars(code, ch, prim, day, oh.get("cal"))
     # the page's clock = the newest reading of any log (16 Dec 2026: options log ended 15:24, futures 15:29)
     t = max(x for x in (path[-1][0], (L or {}).get("now"), (OL or {}).get("last_t")) if x is not None)
+    wall = dt.datetime.now()
+    closed = t.time() >= SHUT or (not upto and (day < wall.date() or (day == wall.date() and wall.time() >= CLOSE)))
     rows = []
     for g in RUNGS:
         b = ob.get(g.w)
@@ -498,21 +507,26 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     for g, fr, op in rows:
         with contextlib.suppress(Exception):                 # no card = the plain label
             cards[g.name] = zones_part(fr, op) + card(g, L, ob.get(g.w), hh.month_line(months, L, g.w, "00:00", day, g.mn) + tail)
-    far = []
+    far, close = [], {}
+    if not closed:
+        with contextlib.suppress(Exception):                 # the row draws without its likely close
+            close = cr.read(path, OL, day, t)
     try:
         fh, b60 = fo.history(), (OL or {}).get("b")
         eod = fh.get("eod")
         closes = eod[eod["code"] == code].set_index("d")["cl"] if eod is not None else None
-        for x in far_rows(fo.rows_for(code, fut_rows, day, fh) if fut_rows else [], orows, L, b60, closes, path, t):
+        for x in far_rows(fo.rows_for(code, fut_rows, day, fh) if fut_rows else [], orows, L, b60, closes, path, t, closed):
             if x.name != DAYS:                               # end-of-day rows do not hang on today's feed
                 x = x._replace(fut=frozen(x.fut, "futures", (L or {}).get("now"), t),
                                opt=frozen(x.opt, "options", (OL or {}).get("last_t"), t))
             a, b = zn.add(x.name, x.fut, x.opt)
-            far.append(x._replace(fut=a, opt=b))
+            far.append(x._replace(fut=a, opt=b, extra=cr.line(close) if x.name == dc.TODAY else ""))
         for name, make in ((dc.TODAY, lambda: dc.today_card(L, months, b60, day, tail)),
                            (dc.BTST, lambda: dc.btst_card(L, months, b60)), (DAYS, days_card)):
             with contextlib.suppress(Exception):
                 cards[name] = "".join(zones_part(x.fut, x.opt) for x in far if x.name == name) + make()
+        with contextlib.suppress(Exception):
+            cards[dc.TODAY] = cr.card(close, ch[-1] if ch else None) + cards.get(dc.TODAY, "")
     except Exception as exc:                                 # noqa: BLE001 - the six short rows still draw
         far = []
         st.caption(f"Rest of today, Tonight and Next 1–2 days not shown: {type(exc).__name__}")
@@ -521,14 +535,28 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     quiet = dq.line(code, day, path)                         # 'Day so far: TRENDING DOWN …'
     if quiet:
         st.markdown(quiet, unsafe_allow_html=True)
-    price()
+    with contextlib.suppress(Exception):                     # a warning is never worth the table
+        from . import trend_check as tc
+        warn = tc.line(code, day, prim, t)
+        if warn:
+            st.markdown(warn, help=tc.HELP)
+        tc.record_soon(f._now())
+    if hasattr(st, "columns"):                               # the price stays just above the table, the paper buttons beside it
+        from . import paper_desk
+        left, right = st.columns([1, 5])
+        with left:
+            price()
+        with right:                                          # its own fragment: a click answers without redrawing the page
+            f._own_fragment(st, lambda: paper_desk.render(st, code, day, ch[-1] if ch else None, fut_rows, rows, upto))
+    else:
+        price()
     with st.container(key="ladder_box") if hasattr(st, "container") else contextlib.nullcontext():
-        st.markdown(table(rows, t, path, cards, far), unsafe_allow_html=True)
+        st.markdown(table(rows, t, path, cards, far, shut=closed), unsafe_allow_html=True)
     note = fo.feed_note(t, day, dt.datetime.combine(day, dt.time.fromisoformat(upto)) if upto else None)
     if note:                                                 # both logs stopped: the whole table is old
         st.caption(note.replace("futures ", ""))
-    if t + pd.Timedelta(minutes=RUNGS[0].near) >= pd.Timestamp.combine(t.date(), CLOSE):
-        st.caption("The day is over: the faded rows show their last stances; Tonight and Next 1–2 days still look ahead. Move the ⏱ timer to see any earlier time.")
+    if closed:
+        st.caption("Market closed: the short rows and Rest of today show their last stances; Tonight and Next 1–2 days still look ahead. Move the ⏱ timer to see any earlier time.")
     redraw_when_loaded(st, lambda: loading(code, day))
 
 

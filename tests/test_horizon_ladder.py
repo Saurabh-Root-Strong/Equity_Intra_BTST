@@ -27,14 +27,15 @@ def _L(n, px=None, oi=None, now=None, nfr=None, start="09:20"):
 
 
 def test_window_clock_and_the_close():
-    assert hl.window(G[3], T("12:42")) == ("12:57–13:12", False)
-    assert hl.window(G[12], T("13:30")) == ("14:30–15:30", False)
-    assert hl.window(G[12], T("13:31")) == ("14:31 to the close", False)
-    assert hl.window(G[36], T("12:15")) == ("15:15 to the close", False)
-    assert hl.window(G[36], T("12:16")) == ("15:16, only 14 min before the close", True)
-    assert hl.window(G[36], T("12:30")) == ("after today's close", True)
-    assert [hl.window(g, T("15:29"))[1] for g in hl.RUNGS] == [True] * 6
-    assert hl.window(G[48], T("11:15"))[1] is False and hl.window(G[48], T("11:16"))[1] is True
+    assert hl.window(G[3], T("12:42")) == "12:57–13:12"
+    assert hl.window(G[12], T("13:30")) == "14:30–15:30"
+    assert hl.window(G[12], T("13:31")) == "14:31 to the close"
+    assert hl.window(G[36], T("12:15")) == "15:15 to the close"
+    assert hl.window(G[36], T("12:16")) == "market closes in 194 min"
+    assert hl.window(G[12], T("14:19") + pd.Timedelta(seconds=50)) == "market closes in 71 min"     # as the page's clock reads
+    assert [hl.window(g, T("15:28")) for g in hl.RUNGS] == ["market closes in 2 min"] * 6
+    assert [hl.window(g, T("15:29")) for g in hl.RUNGS] == ["market closed"] * 6
+    assert hl.window(G[48], T("11:15")) == "15:15 to the close" and hl.window(G[48], T("11:16")) == "market closes in 254 min"
 
 
 def test_each_row_speaks_only_when_it_has_its_minimum():
@@ -110,16 +111,19 @@ def test_table_shows_window_stance_and_index_since_the_call():
     h, rows = _table("12:10")
     assert "\n" not in h and h.count("<tr>") >= 7 and h.count("class='ldcard'") == 6
     five = h.index(f"<b>{hl.RUNGS[-1].name}")
-    assert "12:25–12:40" in h and "15:10 to the close" in h and "opacity:.45" not in h[:five] and "opacity:.45" in h[five:]
+    assert "12:25–12:40" in h and "15:10 to the close" in h and "market closes in 200 min" in h[five:] and "market closes" not in h[:five]
     assert "▲ LONG" in h and "with the call" in h and "Index 25,0" in h and "no options readings" in h
     assert [h.index(g.name) for g in hl.RUNGS] == sorted(h.index(g.name) for g in hl.RUNGS)
 
 
-def test_a_row_past_the_close_is_faded_not_hidden():
+def test_a_row_past_the_close_says_the_minutes_left_and_is_not_faded():
+    """User, 28 Dec 2026: 'instead of fade, just market closes in … minutes'."""
     h, rows = _table("11:35")
     last = h[h.index(f"<b>{hl.RUNGS[-1].name}"):]
-    assert "after today's close" in last and "opacity:.45" in last and rows[-1][1]["stance"] == "LONG"
-    assert "opacity:.45" not in h[:h.index(f"<b>{hl.RUNGS[-1].name}")]
+    assert "market closes in 235 min" in last and rows[-1][1]["stance"] == "LONG" and "opacity:.45" not in h
+    assert "market closes" not in h[:h.index(f"<b>{hl.RUNGS[-1].name}")]
+    shut = hl.table(rows, T("11:35"), [(T("11:35"), 25000.0)], {}, shut=True)                 # its log stopped early
+    assert shut.count("market closed") == 6 and "market closes in" not in shut and "opacity:.45" not in shut
 
 
 def test_an_unconfirmed_turn_is_announced_and_does_not_count():
@@ -127,7 +131,10 @@ def test_an_unconfirmed_turn_is_announced_and_does_not_count():
     r = hl.fut_read(_L(21, px), G[3])
     c = hl.stance_cell(r, False)
     assert r["stance"] == "LONG" and "reading SHORT since 11:00 — not confirmed yet (counts at 11:05 if it holds)" in c
-    assert "not confirmed" not in hl.stance_cell(r, True)
+    assert "not confirmed" not in hl.stance_cell(r, True)                                     # the session is over
+    rows = [(G[36], r, hl._blank("x"))]
+    h = hl.table(rows, T("14:19"), [(T("14:19"), 25000.0)], {})
+    assert "market closes in 71 min" in h and "not confirmed yet" in h                        # live: the turn is announced
 
 
 class _St:
@@ -247,11 +254,11 @@ def test_three_longer_rows_are_the_main_tables_rows():
     assert "reading DCM&#x27;s options" in h or "reading DCM's options" in h                  # no stance yet: says why
 
 
-def test_after_the_close_only_rest_of_today_fades():
+def test_after_the_close_rest_of_today_says_market_closed():
     far, h = _far("15:29")
     assert [x.over for x in far] == [True, False, False] and "if it closed now" not in h
     cut = h.index("<b>Tonight")
-    assert "opacity:.45" in h[:cut] and "opacity:.45" not in h[cut:]
+    assert "market closed" in h[:cut] and "market closed" not in h[cut:] and "opacity:.45" not in h
 
 
 def test_tonight_from_three_never_borrows_the_other_sides_since():
@@ -279,7 +286,7 @@ def test_a_call_keeps_its_own_zones_and_the_page_has_one_horizon_table():
     z = hl.Zoner("NIFTY", DAY, [], [], {}, path, None)
     r = z.add("Next 1–2 hours", hl.fut_read(L, G[12]), hl.opt_read(None, G[12]))[0]
     assert r["stance"] == "LONG" and "no entry / exit zones: too few readings" in hl.zones_part(r, {})
-    assert "zones" not in hl.since_cell(r, path, False)
+    assert "zones" not in hl.since_cell(r, path)
     assert t is not None and not hasattr(f, "_fno_master_box") and "dq.line(" in inspect.getsource(hl.render)
 
 

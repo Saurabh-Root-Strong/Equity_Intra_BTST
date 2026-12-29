@@ -154,3 +154,35 @@ def test_near_month_warning_only_where_and_when_measured():
     assert "in 1 day:" in hh.near_warning(r, "NIFTY", d(2026, 12, 28))
     assert hh.near_warning(r, "NIFTY", d(2026, 12, 21)) == hh.near_warning(r, "FINNIFTY", d(2026, 12, 24)) == ""
     assert hh.near_warning([], "NIFTY", d(2026, 12, 24)) == ""
+
+
+# ── the OI change month by month in every check (user, 28 Dec 2026) ─────────────────────────
+def test_every_check_shows_its_months_and_names_a_roll():
+    n = 20
+    rows = _oi_rows([30000 - 82 * i for i in range(n)], [20000 + 102 * i for i in range(n)], [25000.0 + 10 * i for i in range(n)])
+    for r in rows:                                                             # NSE's change column: from 30,000 / 20,000
+        for v, y in zip(r["F"].values(), (30000.0, 20000.0)):
+            v[3] = v[2] - y
+    L = fo.live_read(rows, dt.date(2026, 12, 24))
+    b, m = L["bars"].set_index("bar"), L["months"]
+    assert (m.sum(axis=1) == b.loc[m.index, "oi"]).all()                       # the months add up to the total
+    ch = hh.month_split(L, m.index[-4], m.index[-1])
+    assert ch == [("Dec", -246.0), ("Jan", 306.0)] and hh.rolling_to(ch) == "Jan"
+    from eqbtst import horizon_ladder as hl
+    h, r = hh.fut_checks(L, 3, hl.oi_floor, "00:00", 3), hl.fut_read(L, hl.RUNGS[0])
+    assert h.count("Dec −246 · Jan +306") == hh.CHECKS and "price up · rolling Dec to Jan" in h and "build-up" not in h
+    assert r["stance"] == "LONG" and r["now"].startswith("price up · rolling Dec to Jan · futures +30 pts, OI +60")
+    from eqbtst import day_cards as dc
+    t = dc.fut_today(L)                                                       # against yesterday's close
+    assert "Dec −1,558 · Jan +1,938" in t and "price up · rolling Dec to Jan" in t
+
+
+def test_a_roll_is_named_only_when_it_is_the_larger_part():
+    assert hh.rolling_to([("Dec", -82.0), ("Jan", 102.0)]) == "Jan" and hh.rolling_to([("Dec", -500.0), ("Jan", 300.0)]) == "Jan"
+    for ch in ([("Dec", -82.0), ("Jan", 300.0)], [("Dec", 82.0), ("Jan", 102.0)], [("Dec", -300.0), ("Jan", 40.0)],
+               [("Dec", 90.0), ("Jan", -80.0)], [("Dec", -9.0), ("Jan", 9.0)], [("Jan", -50.0)], []):
+        assert hh.rolling_to(ch) == ""                                         # real opening / closing, or noise
+    assert hh.state_words("SB", [("Dec", -82.0), ("Jan", 102.0)]) == "price down · rolling Dec to Jan"
+    assert hh.state_words("SB", []) == "short build-up" and hh.state_words(None, [("Dec", -82.0), ("Jan", 102.0)]) is None
+    assert hh.month_split({}, None, 1) == [] == hh.month_split(None, None, 1) and hh.split_txt([]) == ""
+    assert hh.split_txt([("Dec", -82.0), ("Jan", 102.0), ("Feb", 0.0)]).count("·") == 1

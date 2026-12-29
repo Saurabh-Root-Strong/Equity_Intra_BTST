@@ -1071,8 +1071,9 @@ HELP = (
     "**Now / since** = how far the INDEX (not the bucket) has gone since that stance came on. Hover a row's name "
     "for the checks behind it, and for **Entry zone / Exit zone / SL** (30 min – 1 hour, 1–2 hours, Rest of today): index "
     "levels fixed when a LONG or SHORT comes on and kept until it turns; FLAT shows the live Res / Sup. Hover a stance "
-    "for when it was first read and how often it turned. A faded row = its window starts after today's close or in its "
-    "last 15 minutes.\n\n"
+    "for when it was first read and how often it turned. **Market closes in … min** = the row's "
+    "window starts after today's close or in its last 15 minutes: the stance is live, but it says nothing about trading "
+    "time left today.\n\n"
     "**Measured 26 Dec 2026 (42 dates, 4 indices): no row calls the direction.** The index went with the call 50–57 times "
     "in 100, never clear of chance; the long rows' small plus came from LONG calls in a rising period. A long row's "
     "stance often turns before its window starts: 2–3 hours, still standing 11 in 100 (futures) / 5 (options). Early in the "
@@ -1188,6 +1189,9 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
         summ = owner_summary(snap.get("stocks"), own, held_out)
         if summ:
             st.markdown(summ)
+        pull = owner_pull(tape, own, snap.get("weights"))
+        if pull:
+            st.markdown(pull, help=PULL_HELP)
         if unknown:
             st.warning(f"Not in DCM's owner lists, counted as private: {', '.join(unknown)} — a new PSU entrant "
                        "must be added to index_stance.PSU_BANKS in Daily_Cash_Market.")
@@ -1313,6 +1317,39 @@ def owner_summary(stocks, own: dict, held_out: set) -> str:
     return " ┃ ".join(parts)
 
 
+PULL_MIN = 30
+PULL_HELP = (
+    "Who moved Bank Nifty over the last 30 minutes: each bank's price move × its index weight, in index points. The "
+    "stances below turn later: they need 2 checks in a row. The two sides can miss Bank Nifty's own move by about 12 "
+    "points (usual gap), as NSE's stock and index prices are not from the same second. What happened, not a "
+    "forecast: on 42 sessions, PSU SHORT while private LONG was not followed by Bank Nifty falling.")
+
+
+def owner_pull(tape: list | None, own: dict, weights: dict | None) -> str:
+    """'Last 30 min (11:31 → 12:01): Bank Nifty −82 pts · Private banks −68 · PSU banks −5' (user, 28 Dec 2026: PSU
+    turned SHORT at 11:20 and Bank Nifty fell, but the private banks made the fall while still LONG). From the
+    page's price log, already cut by the timer. '' without a reading about 30 minutes back, or with a bank
+    missing at either end (its part would pass for no move). Never raises."""
+    try:
+        rows = sorted(((pd.Timestamp(e["t"]), e) for e in tape or [] if e.get("last") and e.get("p")), key=lambda x: x[0])
+        t1, b = rows[-1]
+        t0, a = [x for x in rows if x[0] <= t1 - pd.Timedelta(minutes=PULL_MIN)][-1]
+        if t1 - t0 > pd.Timedelta(minutes=PULL_MIN + STALE_MIN):
+            return ""
+        side = {bk: sum((b["p"][s_] - a["p"][s_]) * weights[s_] for s_ in mem) * float(b["prev"]) / 1e4
+                for bk, mem in own.items()}
+        ix = b["last"] - a["last"]
+        if not side or not np.isfinite([ix, *side.values()]).all():
+            return ""
+
+        def pts(v):
+            return f"{round(v) + 0:+,d}".replace("-", "−") if round(v) else "0"
+        return (f"**Last {PULL_MIN} min** ({t0:%H:%M} → {t1:%H:%M}): Bank Nifty **{pts(ix)} pts** · "
+                + " · ".join(f"{bk} **{pts(v)}**" for bk, v in side.items()))
+    except (IndexError, KeyError, TypeError, ValueError):
+        return ""
+
+
 # Intraday split, measured 22 Dec 2026 (scratchpad bh/owner.py; Bank Nifty, 41 logged sessions 13 Oct –
 # 21 Dec, 32 reaching the close; rest-of-today futures read, checks every 15 min 10:15–14:30). The two
 # sat on opposite sides at 25% of checks. Day counts are tiny: these are what happened, not odds.
@@ -1338,8 +1375,8 @@ def owner_note(pvt: str | None, psu: str | None) -> str:
 
 def _table(st, bk: str, mem: list, rows: list, header_bg: str, cards: dict, path: list, now, closed: bool,
            css: bool = False) -> None:
-    """One bucket's nine rows, drawn by horizon_ladder.table. closed = the session is over: only the rows that look
-    past the close stay bright, also when the log stopped before it."""
+    """One bucket's nine rows, drawn by horizon_ladder.table. closed = the session is over, also when the
+    log stopped before the close."""
     from . import bucket_cards as bc
     if now is None:
         st.caption(f"{bk}: nothing logged for this session yet.")
@@ -1347,7 +1384,7 @@ def _table(st, bk: str, mem: list, rows: list, header_bg: str, cards: dict, path
     short = [(WINDOWS[r["h"]]["rung"], r["fut"], r["opt"]) for r in rows if r["h"] in WINDOWS]
     by = {r["h"]: r for r in rows}
     far = [hl.Far(h, clock, reads, over, by[h]["fut"], by[h]["opt"]) for h, clock, reads, over in (
-        (ROWS[1], "after today's close" if closed else f"{now:%H:%M} to the close", "reads since yesterday's close", closed),
+        (ROWS[1], hl.CLOSED if closed else f"{now:%H:%M} to the close", "reads since yesterday's close", closed),
         (ROWS[2], "to the next session's open", "futures: place in the day's range · options: OI since yesterday's close", False),
         (ROWS[3], "the next 2 sessions", "reads the last 5 finished sessions (DCM) — today is not in it", False))]
     head = f"<span title='{fo._tip(', '.join(mem))}' style='cursor:help'>{bk} · {len(mem)} stocks</span>"

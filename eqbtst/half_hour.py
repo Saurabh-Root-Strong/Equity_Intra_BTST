@@ -179,6 +179,43 @@ def _when(bar, t_now) -> str:
     return f"{bar:%H:%M}" if bar <= t_now + pd.Timedelta(minutes=1) else f"now {t_now:%H:%M}"
 
 
+def month_split(L: dict | None, bar0, bar) -> list:
+    """[(month, OI change)] nearest first, between two checks (bar0 = None: since yesterday's close); [] when unread."""
+    m = (L or {}).get("months")
+    if m is None or not len(m) or bar not in m.index or (bar0 is not None and bar0 not in m.index):
+        return []
+    a = pd.Series(L.get("months0") or {}, dtype=float) if bar0 is None else m.loc[bar0]
+    d = (m.loc[bar] - a.reindex(m.columns)).sort_index()
+    return [] if d.isna().any() else [(_month(e), float(v)) for e, v in d.items()]
+
+
+def rolling_to(ch: list) -> str:
+    """The month positions are moving to, '' when it is not mostly a roll. A roll closes the nearest month and opens
+    a later one; it is named when that part is at least as large as the net change left over (28 Dec 2026: Bank Nifty
+    Dec −82, Jan +102 = +20 read 'build-up')."""
+    if len(ch) < 2:
+        return ""
+    later = sum(d for _m, d in ch[1:])
+    moved = min(-ch[0][1], later)
+    if moved < fo.OI_MIN_ABS or moved < abs(ch[0][1] + later):
+        return ""
+    return max(ch[1:], key=lambda x: x[1])[0]
+
+
+def state_words(state, ch: list) -> str | None:
+    """'long build-up', or 'price up · rolling Dec to Jan' when the OI change is mostly a roll; None = no side. The
+    side itself is untouched: it is the price's."""
+    st = fo.st_of(state)
+    to = rolling_to(ch) if st else ""
+    return f"price {'up' if fo.STATE_SIDE[st] > 0 else 'down'} · rolling {ch[0][0]} to {to}" if to else fo.STATE_WORD.get(st)
+
+
+def split_txt(ch: list) -> str:
+    """The small line under a total: 'Dec −82 · Jan +102'."""
+    t = " · ".join(f"{m} {d:+,.0f}" for m, d in ch if round(d)).replace("-", "−")
+    return f"<div style='font-size:10.5px;opacity:.85;white-space:nowrap'>{t}</div>" if t else ""
+
+
 def fut_checks(L: dict | None, w: int, floor, first: str, mn: int | None = None) -> str:
     x = fut_sides((L or {}).get("bars"), w, floor, mn)
     x = x[x["bar"].dt.strftime("%H:%M") >= first] if len(x) else x
@@ -189,11 +226,12 @@ def fut_checks(L: dict | None, w: int, floor, first: str, mn: int | None = None)
     rows = []
     for i in range(len(x) - 1, max(-1, len(x) - 1 - CHECKS), -1):
         r = x.iloc[i]
-        word = fo.STATE_WORD.get(fo.st_of(r["state"]), "no clear side" + fo.px_flat(r["dp"], r["p1"]))
         ok = sides[i] is not None
+        ch = month_split(L, r["bar0"], r["bar"]) if ok else []
+        word = state_words(r["state"], ch) or "no clear side" + fo.px_flat(r["dp"], r["p1"])
         rows.append((_when(r["bar"], t), f"{r['bar0']:%H:%M}",
                      f"{r['p0']:,.1f} → {r['p1']:,.1f} (<b>{r['dp']:+,.1f}</b>)" if ok else "—",
-                     f"<b>{r['doi']:+,.0f}</b>" if ok else "—",
+                     f"<b>{r['doi']:+,.0f}</b>{split_txt(ch)}" if ok else "—",
                      f"{word} → {_side_cell(sides[i])}" if ok else "not read", _side_cell(shown[i])))
     return _grid(("Check", "Against", "Futures price", "OI change", "Reading", "Stance shown"), rows)
 

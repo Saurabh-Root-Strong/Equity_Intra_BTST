@@ -239,6 +239,21 @@ def _fut_series(rows: list, day: dt.date | None = None):
     return t, oi, fp
 
 
+def month_bars(rows: list, day: dt.date) -> tuple:
+    """(OI of each live month at every 5-min check, {month: yesterday's OI}) from fill_months() rows — the same
+    readings the summed OI is made of, so the months add up to it."""
+    good = [(r["t"], live_months(r["F"], day)) for r in rows if r.get("F")]
+    good = [(t, F) for t, F in good if F and all(v and v[0] and v[2] for v in F.values())]
+    if not good:
+        return pd.DataFrame(), {}
+    m = pd.DataFrame([{e: float(v[2]) for e, v in F.items()} for _t, F in good],
+                     index=pd.to_datetime(pd.Series([t for t, _F in good]), format="ISO8601"))
+    m = m[~m.index.duplicated(keep="last")].sort_index()
+    m = m[(m.index.time >= dt.time(9, 15)) & (m.index.time <= dt.time(15, 30))]
+    return (m.resample(f"{BAR}min", label="right", closed="right").last().ffill(),
+            {e: float(v[2] - (v[3] or 0)) for e, v in good[-1][1].items()})
+
+
 def session_bars(t: list, u: list, frows: list, day: dt.date) -> pd.DataFrame:
     """THE one builder of a session's 5-min checks, for history and live alike: index level,
     futures (live months only) OI / price, the 60-min read, the day's read vs yesterday's
@@ -431,7 +446,8 @@ def live_read(fut_rows: list, day: dt.date) -> dict:
     dp = (F[min(F)][0] - F[min(F)][1]) if F else np.nan
     do = sum((v[3] or 0) for v in F.values()) if F else np.nan
     hi, lo, now = max(s), min(s), s[-1]
-    return {"bars": b, "now": pd.Timestamp(rows[-1]["t"]), "u": float(now),
+    months, months0 = month_bars(rows, day)
+    return {"bars": b, "months": months, "months0": months0, "now": pd.Timestamp(rows[-1]["t"]), "u": float(now),
             "clr": (now - lo) / (hi - lo) if hi > lo else np.nan,
             "day_st": (st_of(oi_state([dp], [do], [sum(v[2] for v in F.values())])[0]) if F else None),
             "dp": dp, "do": do,

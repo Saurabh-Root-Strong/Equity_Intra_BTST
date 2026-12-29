@@ -145,7 +145,7 @@ def test_horizon_table_carries_zones_on_three_rows_and_survives_a_failure(monkey
                        ("Rest of today", "to the close (270 min) range")):
         a, b = z.add(name, flat, flat)
         assert "Res:" in a["zones"] and "Sup:" in b["zones"] and span in b["zones"] and "\n" not in b["zones"]
-        assert "Res:" not in hl.since_cell(b, path, False)       # on the hover card, not in the cell
+        assert "Res:" not in hl.since_cell(b, path)       # on the hover card, not in the cell
         c = hl.zones_part(a, b)
         assert a["zones"] in c and b["zones"] in c and hl.zones_part({}, {}) == ""
     assert "zones" not in z.add("Next 15–30 min", flat, flat)[0] and "zones" not in z.add(hl.DAYS, flat, flat)[1]

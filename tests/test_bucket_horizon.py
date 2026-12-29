@@ -150,7 +150,7 @@ def test_rows_shapes_closed_early_and_expiry():
     by = {r["h"]: r for r in rows}
     assert all(by[h][k]["stance"] == "LONG" for h in bh.ORDER[:8] for k in ("fut", "opt"))
     assert "price up · live OI up" in by[bh.ROWS[0]]["fut"]["now"] and by[bh.ROWS[3]]["fut"]["now"] == "x"
-    # after the close the last stances stay (the table fades them), as on Index F&O
+    # after the close the last stances stay (marked market closed), as on Index F&O
     shut = {r["h"]: r for r in bh.bucket_rows(b, book, MEM, pd.Timestamp(f"{DAY} 15:30"), True, None, None, "top")}
     assert shut[bh.ROWS[0]]["fut"]["stance"] == "LONG"
     ex = {r["h"]: r for r in bh.bucket_rows(b, book, MEM, now, False, None, None, "top", expiry=True)}
@@ -158,7 +158,7 @@ def test_rows_shapes_closed_early_and_expiry():
         assert ex[h]["opt"]["stance"] is None and "expiry day" in ex[h]["opt"]["now"] and "expiry day" in ex[h]["fut"]["now"]
     for r in rows:                                              # every cell draws
         for side in ("fut", "opt"):
-            assert "\n" not in bh.hl.stance_cell(r[side], False) + bh.hl.since_cell(r[side], [], False)
+            assert "\n" not in bh.hl.stance_cell(r[side], False) + bh.hl.since_cell(r[side], [])
 
 
 def test_held_line_never_uses_the_session_shown_or_later():
@@ -246,6 +246,23 @@ def test_owner_summary_weights_points_and_withheld():
     assert "return −0.79%" in out and "up 0/2" in out
     assert "**PSU banks** 2 · 15.0% of weight · +210.0 pts (56% of the move)" in out
     assert "withheld: PNB" in out
+
+
+def test_owner_pull_is_who_moved_the_index_in_the_last_half_hour():
+    own, w = {bh.PVT: ["HDFCBANK"], bh.PSU: ["SBIN"]}, {"HDFCBANK": 20.0, "SBIN": 10.0}
+
+    def e(t, last, h, s):
+        return {"t": f"2026-12-28T{t}", "last": last, "prev": 60000.0, "p": {"HDFCBANK": h, "SBIN": s}}
+    tape = [e("11:20:00", 63000.0, 9.0, 9.0), e("11:30:00", 63100.0, 0.5, 0.2), e("11:45:00", 63090.0, 0.4, 0.2),
+            e("12:01:00", 63020.0, 0.0, 0.25)]
+    out = bh.owner_pull(tape, own, w)
+    assert out == ("**Last 30 min** (11:30 → 12:01): Bank Nifty **−80 pts** · Private banks **−60** · PSU banks **+3**")
+    assert "→ 11:45" not in bh.owner_pull(tape[1:3], own, w) and bh.owner_pull(tape[1:3], own, w) == ""   # 15 min only
+    assert bh.owner_pull([tape[0], tape[-1]], own, w) == ""                  # 41 min apart: a log gap
+    gone = [tape[1], {**tape[-1], "p": {"SBIN": 0.25}}]
+    assert bh.owner_pull(gone, own, w) == "" and bh.owner_pull(tape, own, {"SBIN": 10.0}) == ""
+    assert bh.owner_pull(None, own, w) == bh.owner_pull(tape, own, None) == bh.owner_pull(tape, {}, w) == ""
+    assert "\n" not in out and "PSU banks **0**" in bh.owner_pull([tape[1], e("12:01:00", 63020.0, 0.0, 0.199)], own, w)
 
 
 def test_owner_note_only_on_opposite_sides():
@@ -605,15 +622,15 @@ def _drawn(rows, now, closed, path=()):
     return out[0]
 
 
-def test_table_fades_what_starts_after_the_close_or_when_the_log_stopped():
+def test_table_says_the_minutes_left_or_market_closed_when_the_log_stopped():
     book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, ts=_times(n=120))
     b = _bars(book)
     now = b["bar"].iloc[-1]                                     # 13:15
     rows = bh.bucket_rows(b, book, MEM, now, False, None, None, "top")
     live, over = _drawn(rows, now, False), _drawn(rows, now, True)
-    n = live.count("opacity:.45")
     assert "TOP 10 FUTURES" in live and "Top 10 · 2 stocks" in live and "\n" not in live and "#123456" in live
-    assert "13:30–13:45" in live and 0 < n < over.count("opacity:.45")       # 13:15: only the 3–4 h and 4–5 h rows are past
+    assert "13:30–13:45" in live and live.count("market closes in 135 min") == 2      # 13:15: only the 3–4 h and 4–5 h rows are past
+    assert over.count("market closed") == 7 and "market closes in" not in over and "opacity:.45" not in live + over
     assert "nothing logged" in _drawn(rows, None, False)
 
 
