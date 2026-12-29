@@ -744,6 +744,127 @@ def mark_first_seen(day, symbols) -> dict:
     return seen
 
 
+# ── `in tab since`: WHEN A NAME CAME INTO THE LONG / SHORT TAB (user, 29 Dec 2026) ────────
+# The tabs are re-derived from the live price every 5 s, so a name can come and go during
+# the day. This answers "since when has it been on this list", which none of the other clocks
+# do: `entered` is the BTST footprint (LONG) or the structure flip (SHORT), `dn age` counts
+# sessions. Nothing is backfilled: a stay is only timed while a board is open and watching.
+TAB_GRACE_S = 120   # out of the tab and back within this = the same stay (5 s price flicker)
+TAB_GAP_S = 180     # name not seen for longer than this = we were not watching it
+TAB_FLUSH_S = 30    # write the state file at most this often when only `last` moved
+_TAB_LOCK = threading.Lock()
+_TAB_MEM: dict = {}          # {day_iso: {"state": {...}, "saved": epoch}}
+
+
+def _ist_now() -> dt.datetime:
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
+    except Exception:
+        return dt.datetime.now()
+
+
+def tab_step(view: dict, tabs: dict, watched, now_s: int) -> bool:
+    """One tick of the tab tracker, in place. Pure, so it can be tested.
+
+    view    -- {sym: {"last": secs, "t": {tab: {"since": secs, "known": bool,
+                "n": stays_so_far, "left": secs | None, "gap": bool}}}}
+    tabs    -- {tab_name: iterable of symbols on that tab NOW}
+    watched -- every symbol the board read this tick (on a tab or not)
+    now_s   -- seconds since midnight
+    Returns True when a stay started, ended or was bridged (worth writing at once)."""
+    where = {}
+    for t, syms in tabs.items():
+        for s in syms:
+            where.setdefault(s, t)
+    changed = False
+    for s in set(watched) | set(where):
+        rec = view.setdefault(s, {"last": None, "t": {}})
+        last = rec.get("last")
+        # we watched this name a moment ago, so anything about it in between is known
+        seen_ok = last is not None and now_s - last <= TAB_GAP_S
+        cur = where.get(s)
+        for t, stay in rec["t"].items():                # close the stays it is no longer in
+            if t != cur and stay.get("left") is None:
+                stay["left"] = last if (last is not None and not seen_ok) else now_s
+                changed = True
+        if cur:
+            stay = rec["t"].get(cur)
+            back_soon = stay is not None and stay.get("left") is not None and \
+                now_s - stay["left"] <= TAB_GRACE_S
+            if stay is not None and stay.get("left") is None:
+                if not seen_ok:                          # still here, but unwatched for a while
+                    stay["gap"] = True
+            elif back_soon:                              # flicker: same stay goes on
+                stay["left"] = None
+                changed = True
+            else:                                        # a new stay starts now
+                n = (stay or {}).get("n", 0) + 1
+                # we know WHEN it arrived only if we saw it OUTSIDE the tab just before
+                rec["t"][cur] = {"since": now_s, "known": bool(seen_ok), "n": n,
+                                 "left": None, "gap": False}
+                changed = True
+        rec["last"] = now_s
+    return changed
+
+
+def tab_label(stay: dict | None) -> str | None:
+    """The cell. `10:05` = came in at 10:05 and stayed; `≤10:23` = already on the tab when
+    the board first saw it, so it came in at 10:23 or earlier; `· 2nd` = second stay today;
+    `· gap` = on the tab both sides of a stretch the board was not watching."""
+    if not stay or stay.get("left") is not None:
+        return None
+    s = int(stay["since"])
+    txt = f"{'' if stay.get('known') else '≤'}{s // 3600:02d}:{s % 3600 // 60:02d}"
+    n = int(stay.get("n") or 1)
+    if n > 1:
+        txt += f" · {n}{'nd' if n == 2 else 'rd' if n == 3 else 'th'}"
+    if stay.get("gap"):
+        txt += " · gap"
+    return txt
+
+
+def mark_tab_stays(view_key: str, tabs: dict, watched, update: bool = True,
+                   now: dt.datetime | None = None) -> dict:
+    """Record this tick (when `update`) and return {tab: {sym: label}} for today.
+    `view_key` keeps separate books for things that change WHICH names are on a tab
+    (horizon preset, sector-stance gate on/off), so flipping a toggle does not stamp a
+    burst of fake arrivals. State is per trading day in data/live_state/tabs_<day>.json."""
+    import json, os
+    now = now or _ist_now()
+    day = now.date().isoformat()
+    now_s = now.hour * 3600 + now.minute * 60 + now.second
+    f = _LIVE_STATE / f"tabs_{day}.json"
+    with _TAB_LOCK:
+        mem = _TAB_MEM.get(day)
+        if mem is None:
+            state = {}
+            if f.exists():
+                try:
+                    state = json.loads(f.read_text())
+                except Exception:
+                    state = {}
+            mem = _TAB_MEM[day] = {"state": state, "saved": time.time()}
+            for k in [k for k in _TAB_MEM if k != day]:   # yesterday's book is done
+                _TAB_MEM.pop(k, None)
+        view = mem["state"].setdefault(view_key, {})
+        if update:
+            changed = tab_step(view, tabs, watched, now_s)
+            if changed or time.time() - mem["saved"] >= TAB_FLUSH_S:
+                try:
+                    _LIVE_STATE.mkdir(parents=True, exist_ok=True)
+                    tmp = f.with_suffix(f".{os.getpid()}.tmp")
+                    tmp.write_text(json.dumps(mem["state"]))
+                    os.replace(tmp, f)
+                    mem["saved"] = time.time()
+                except Exception:
+                    pass                                 # a missed write costs one tick
+        out = {}
+        for t, syms in tabs.items():
+            out[t] = {s: tab_label(view.get(s, {}).get("t", {}).get(t)) for s in syms}
+        return out
+
+
 def archive_health(ref: pd.DataFrame, quotes: dict, tol: float = 0.005) -> dict:
     """Is the EOD archive actually the LAST session? Cross-checks the archive's ref_close
     against the BROKER's live prev_close — the same number by definition (both are the

@@ -121,6 +121,8 @@ def _fmt(df):
     d = df.copy()
     if "entered" in d.columns:
         d["entered"] = d["entered"].where(d["entered"].notna(), "—")
+    if "in_tab" in d.columns:
+        d["in_tab"] = d["in_tab"].where(d["in_tab"].notna(), "—")
     # NULLABLE dtypes, not plain float. `pd.to_numeric` alone leaves numpy NaN, and this
     # Streamlit renders a NaN cell as the literal string "None" -- the exact thing the
     # em-dash above exists to prevent, just one column to the right. Reported from a
@@ -1236,6 +1238,26 @@ SR_COLS = {
              "does NOT cap price more than chance, and the touch count does not change that. Use "
              "it to SEE where the visible level is, never as a reason the trade will work."),
 }
+
+# ── ⏱ `in tab since` (user, 29 Dec 2026) ───────────────────────────────────────────────
+IN_TAB_COL = st.column_config.TextColumn(
+    "in tab since", width="small",
+    help="**When this stock came onto THIS tab today** (IST), and has stayed on it since. "
+         "The tabs are re-read from the live price every 5 s, so names come and go.\n\n"
+         "• `10:05` — came onto the tab at 10:05 and has stayed\n"
+         "• `≤10:23` — it was already here when the board first saw it (board opened late, "
+         "universe or price band changed, or the board was closed for a while) — so 10:23 "
+         "**or earlier**\n"
+         "• `· 2nd` — its second stay today (it left for more than 2 minutes and came back)\n"
+         "• `· gap` — on the tab before and after a stretch the board was not open\n\n"
+         "Out and back within 2 minutes counts as the same stay (price flicker at the edge "
+         "of a setup). Timed only while a board is open during market hours — nothing is "
+         "rebuilt from the past. Kept separately for each trade horizon and for the 🧭 sector "
+         "gate on / off, so flipping the gate does not restart the clock.\n\n"
+         "**Not the same as `entered`**: that is the BTST footprint time (LONG) or when the "
+         "structure turned SHORT today. A long time on the tab is not evidence for or against "
+         "the trade — no study behind this column; it is a clock.")
+
 
 # ── 🧲 MODE: `entered` / `at` / `since%` MEAN SOMETHING ELSE ─────────────────────────
 # A column that silently changes meaning is a trap, so it is RENAMED as well as refilled --
@@ -3550,10 +3572,13 @@ if tf == "Intraday":
                 # (which itself follows the F&O block), so the row reads price -> F&O ->
                 # delivery -> dn age -> setup. Done last, after every per-tab insert above.
                 _c = _after_delivery(_c, timing=not _conf_f, sr=_conf_f)
+                # User, 29 Dec 2026: WHEN the name came onto this tab, right beside the symbol.
+                if "in_tab" in df_.columns and "in_tab" not in _c:
+                    _c.insert(1 if _c and _c[0] == "symbol" else 0, "in_tab")
                 df_ = arb.annotate(fno.annotate(_wt(_dw(df_, _ASOF_LIVE, _hz), _ASOF_LIVE), _ASOF_LIVE), _ASOF_LIVE)
                 st.dataframe(_fmt(df_)[_cols(df_, _c)], use_container_width=True,
                              hide_index=True,
-                             column_config={**_cfg, "dn_age": ARB_DN_AGE})
+                             column_config={**_cfg, "dn_age": ARB_DN_AGE, "in_tab": IN_TAB_COL})
                 # Denominator = the pool the SIDES were split from, not the raw scan. Quoting
                 # the scan made "3 of 243 (1%)" appear under tabs that summed to 106, implying
                 # the split ran over the whole universe when a price band had already cut it.
@@ -3587,6 +3612,15 @@ if tf == "Intraday":
                                    f"walls pinned at {_sa:%H:%M}" if _sa else "💹 prices live")
                     light = light_live
                     _moved = light.iloc[0:0]
+                    _gate_on = False
+                    # `in tab since` books. The setup-only split is recorded on every tick, so
+                    # turning the 🧭 gate off shows real times rather than a burst of "now".
+                    _watch = list(light["symbol"])
+                    _tick = live.market_open()
+                    _raw_lbl = live.mark_tab_stays(
+                        f"{preset}|raw",
+                        {t: list(light.loc[light["side"] == t, "symbol"]) for t in ("LONG", "SHORT")},
+                        _watch, update=_tick)
                     # 🧭 SECTOR-STANCE GATE — LONG only from LONG sectors, SHORT only from SHORT
                     # ones; the rest move to No side with the reason (sector_view.gate).
                     if _stance_gate:
@@ -3595,6 +3629,7 @@ if tf == "Intraday":
                             light = light.assign(**{sector_view.GATE_COL: _why})
                             _moved = light[~_ok]
                             light = light[_ok]
+                            _gate_on = True
                             st.caption(f"🧭 Sector-stance gate ON (DCM, {_gm.get('date_used'):%d %b} "
                                        f"close): **{len(_moved)}** LONG/SHORT setups moved to No "
                                        "side — their sector's stance points the other way, is "
@@ -3629,6 +3664,15 @@ if tf == "Intraday":
                         _sh["short_note"] = [mtf.short_verdict(t, preset) for t in _sh["setup"]]
                         _sh["_srank"] = [mtf.short_rank(t, preset) for t in _sh["setup"]]
                         _sh = _sh.sort_values(["_srank", "turn₹L"], ascending=[True, False])
+                    # ⏱ `in tab since` -- the book that matches what the tabs show right now
+                    _lbl = (live.mark_tab_stays(
+                        f"{preset}|gate",
+                        {"LONG": list(_lo["symbol"]), "SHORT": list(_sh["symbol"])},
+                        _watch, update=_tick) if _gate_on else _raw_lbl)
+                    if not _lo.empty:
+                        _lo["in_tab"] = _lo["symbol"].map(_lbl.get("LONG", {}))
+                    if not _sh.empty:
+                        _sh["in_tab"] = _sh["symbol"].map(_lbl.get("SHORT", {}))
                     _ruled = mtf.BRK_RULE.get(_P["htf"], set())
                     if _ruled:
                         _rs = " and ".join(w for d_, w in (("UP", "LONG"), ("DOWN", "SHORT"))
