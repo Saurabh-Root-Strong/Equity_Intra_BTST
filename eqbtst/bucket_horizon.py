@@ -1186,6 +1186,12 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
     _index_price(st, snap)
     plans = None if closed else CallPlans(snap.get("code", ""), day, book, tape, path, upto)
     drawn: list = []                                         # the tables so far
+    top = ""
+    try:                                                     # the index's likely range next morning, on the first table only
+        from . import morning_range as mr
+        top = mr.head(mr.for_buckets(snap.get("code", ""), day, upto, now), snap.get("display") or "Index")
+    except Exception:                                        # noqa: BLE001 - the tables draw without it
+        pass
 
     def one(bk: str, mem_all: list, role: str, header_bg: str = fo.HEADER_BG):
         from . import bucket_cards as bc
@@ -1209,7 +1215,8 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
             add_levels(rows, z, rix, bk, expiry, mem, plans)
         cards = bc.cards(b, fr, book, mem, now, rows, expiry,
                          (snap.get("code"), day, upto, snap.get("expiry"), bk, len(snap.get("oi_tape") or [])), sides_at)
-        _table(box, bk, mem, rows, header_bg, cards, path, now, closed, not drawn[1:])
+        _table(box, bk, mem, rows, header_bg, cards, path, now, closed, not drawn[1:],
+               "" if drawn[1:] else top)
         day_row = next(x for x in rows if x["h"] == ROWS[1])   # by name: the switch adds a row before it
         return (day_row["fut"] or {}).get("stance")
 
@@ -1406,7 +1413,7 @@ def owner_note(pvt: str | None, psu: str | None) -> str:
 
 
 def _table(st, bk: str, mem: list, rows: list, header_bg: str, cards: dict, path: list, now, closed: bool,
-           css: bool = False) -> None:
+           css: bool = False, top_line: str = "") -> None:
     """One bucket's nine rows, drawn by horizon_ladder.table. closed = the session is over, also when the
     log stopped before the close."""
     from . import bucket_cards as bc
@@ -1421,5 +1428,5 @@ def _table(st, bk: str, mem: list, rows: list, header_bg: str, cards: dict, path
         (ROWS[3], "the next 2 sessions", "reads the last 5 finished sessions (DCM) — today is not in it", False))]
     head = f"<span title='{fo._tip(', '.join(mem))}' style='cursor:help'>{bk} · {len(mem)} stocks</span>"
     st.markdown((bc.BOX_CSS if css else "") + hl.table(short, pd.Timestamp(now), path, cards, far, head,
-                                                      (f"{bk.upper()} FUTURES", f"{bk.upper()} OPTIONS"), header_bg, closed),
+                                                      (f"{bk.upper()} FUTURES", f"{bk.upper()} OPTIONS"), header_bg, closed, top_line),
                 unsafe_allow_html=True)

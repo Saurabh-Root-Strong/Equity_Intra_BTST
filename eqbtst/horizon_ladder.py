@@ -61,6 +61,7 @@ from . import day_quiet as dq
 from . import fno_master as fm
 from . import fut_outlook as fo
 from . import half_hour as hh
+from . import morning_range as mr
 from . import oi_levels as lvl
 from . import opt_lean as ol
 from . import opt_outlook as oo
@@ -509,6 +510,8 @@ CSS = ("<style>.st-key-ladder_box{position:relative;z-index:2;container-type:inl
        f"max-width:calc(anchor-size(width) * {(100 - HALF) / COL_W[1]:.3f});position-try-fallbacks:--ldup}}"
        ".ldtab td:nth-child(n+4) .ldtip{position-anchor:--ldo;left:0;right:0}"
        "@position-try --ldup{position-area:top span-right;inset:64px 0 4px 0}}"
+       # the head line's box: under the line, over the futures side only
+       f".ldtab .ldhead .ldtip{{position:absolute;inset:calc(100% + 4px) auto auto 0;max-width:{HALF}%;font-weight:400;text-align:left}}"
        ".ldt:hover>.ldtip,.ldt>details[open]~.ldtip{display:block}.ldt:hover>.ldtip{z-index:71}</style>")
 
 
@@ -600,14 +603,16 @@ HELP = ("Each row looks back as far as it looks ahead: 15–30 min reads the las
 
 
 def table(rows: list, t, path: list, cards: dict, far: list = (), first: str = "Trade horizon",
-          names: tuple = ("FUTURES", "OPTIONS"), bg: str = fo.HEADER_BG, shut: bool = False) -> str:
+          names: tuple = ("FUTURES", "OPTIONS"), bg: str = fo.HEADER_BG, shut: bool = False, top_line: str = "") -> str:
     """rows = [(Rung, futures half, options half)], far = far_rows() → the table's HTML (no newline: st.markdown).
     first / names / bg = the header's words and colour (Index Management draws one table per bucket); shut = the
-    session is over although t is earlier (its log stopped). cards = {row: {"fut": box, "opt": box, "name": box}}."""
+    session is over although t is earlier (its log stopped); top_line = a line across the head (morning_range). cards = {row: {"fut": box, "opt": box, "name": box}}."""
     th = (f"background:{bg};color:#fff;font-weight:700;text-align:left;padding:7px 8px;"
           "border:1px solid #0e1117;white-space:nowrap;overflow:hidden;text-overflow:ellipsis")
     td = fo._TD
-    head = (f"<tr><th rowspan='2' style='{th}'>{first}</th>"
+    head = (f"<tr class='ldhead'><th colspan='5' style='background:#1b2530;color:#f2f5f8;font-weight:400;font-size:0.9rem;"
+            f"text-align:left;padding:8px;border:1px solid #0e1117'>{top_line}</th></tr>" if top_line else "")
+    head += (f"<tr><th rowspan='2' style='{th}'>{first}</th>"
             + "".join(f"<th colspan='2' style='{th};text-align:center'>{n}</th>" for n in names) + "</tr><tr>"
             + "".join(f"<th style='{th}'>{h}</th>" for h in ("Stance", "Now / since") * 2) + "</tr>")
     body, above = [], None
@@ -713,6 +718,9 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     except Exception as exc:                                 # noqa: BLE001 - the six short rows still draw
         far = []
         st.caption(f"Rest of today, Tonight and Next 1–2 days not shown: {type(exc).__name__}")
+    top = ""
+    with contextlib.suppress(Exception):                     # the table draws without its head line
+        top = mr.head(mr.for_page(code, day, path, (OL or {}).get("b"), t))
     st.markdown(f"**Next 15 minutes to 1–2 days** · **{day:%a %d %b %Y}**, "
                 + (f"as it stood at **{upto}**" if upto else f"as of **{t:%H:%M}**"), help=HELP)
     quiet = dq.line(code, day, path)                         # 'Day so far: TRENDING DOWN …'
@@ -734,7 +742,7 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
     else:
         price()
     with st.container(key="ladder_box") if hasattr(st, "container") else contextlib.nullcontext():
-        st.markdown(table(rows, t, path, cards, far, shut=closed), unsafe_allow_html=True)
+        st.markdown(table(rows, t, path, cards, far, shut=closed, top_line=top), unsafe_allow_html=True)
     note = fo.feed_note(t, day, dt.datetime.combine(day, dt.time.fromisoformat(upto)) if upto else None)
     if note:                                                 # both logs stopped: the whole table is old
         st.caption(note.replace("futures ", ""))
