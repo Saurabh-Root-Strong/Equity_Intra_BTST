@@ -67,7 +67,53 @@ def test_call_writers_at_the_money_push_down():
     r = b.iloc[-1]
     assert r["atm_c_s60"] == "SB" and r["atm_c_sd"] == "SB"
     assert r["flow60"] < -oo.NET_BAND and r["pcrd"] < -oo.PCR_BAND
-    assert "ATM calls writers adding" in oo.zone_text(r, "60")
+    assert r["pcr60"] < -oo.NET_BAND
+
+
+def _fall(call_add=0.0, **kw):
+    """Index and option prices as they move on a fall: calls get cheaper, puts dearer, IV up on both sides."""
+    rows = _rows(150, drift=-0.6, iv_drift=0.02, **kw)
+    for i, r in enumerate(rows):
+        for k in r["k"]:
+            k[1], k[9] = 200 - 0.5 * i, 200 + 0.5 * i                  # last trade: call, put
+            k[2], k[10] = -0.5 * i, 0.5 * i                            # change since yesterday's close
+            if abs(k[0] - 25_450) <= 300:                              # the same strikes all along, as in a real chain
+                k[3], k[4] = 10000 + call_add * i, call_add * i
+    return rows
+
+
+def test_calls_added_on_a_fall_are_short_whatever_iv_does():
+    """User, 30 Dec 2026: 'futures short, market goes down, but the options show long or flat'."""
+    rows = _fall(call_add=60)
+    r = _feats(rows).iloc[-1]
+    assert r["flow60"] > 0 > r["pcr60"]                                # the old rule read buyers = up
+    L = oo.live_read("NIFTY", DAY, {"2026-12-22": rows})
+    row = oo.outlook("NIFTY", DAY, {"hist": None, "cal": None}, L)[0]
+    assert row["stance"] == "SHORT" and "calls added more" in row["now"] and "short build-up" in row["now"]
+    from eqbtst import horizon_ladder as hl
+    for g in hl.RUNGS[:3]:
+        half = hl.opt_read(hl.opt_bars("NIFTY", rows, "2026-12-22", DAY, None)[g.w], g)
+        assert half["stance"] == "SHORT" and "Total: calls ahead" in half["now"], g.name
+
+
+def test_the_four_words_from_oi_and_the_options_own_price():
+    def r(d, n):
+        return {"atm_c_d60": d, "atm_c_oi": 10000.0, "atm_c_n60": n, "atm_c_b60": 100.0}
+    got = [oo.four(r(d, n), [("atm", "c")]) for d, n in ((500, 5), (500, -5), (-500, 5), (-500, -5), (500, .5), (-500, 0), (50, 5))]
+    assert got == ["LB", "SB", "SC", "LU", "Q+", "Q-", None]
+    assert oo.four({**r(500, 5), "atm_c_b60": 0.0}, [("atm", "c")]) is None      # no price then = no word
+    assert oo.four({}, [("atm", "c")]) is None and oo.four(r(np.nan, 5), [("atm", "c")]) is None
+    x = _feats(_fall(put_add=60)).iloc[-1]
+    assert oo.four(x, [("atm", "p"), ("op", "p")]) == "LB" and oo.four(x, [("atm", "p")], "d") == "LB"
+    assert x["pcr60"] > 0           # the word sets no side
+
+
+def test_one_side_unread_is_no_side_not_a_big_one():
+    rows = _rows(150, call_add=40, put_add=40)
+    for r in rows:
+        for k in r["k"]:
+            k[11] = None                                               # no put OI at all
+    assert np.isnan(_feats(rows).iloc[-1]["pcr60"])
 
 
 def test_put_writers_help_up_and_quiet_when_iv_is_flat():
@@ -186,7 +232,7 @@ def test_render_table_tooltips_and_no_raw_newline(monkeypatch):
     oo.render(st, "NIFTY", DAY, rows[-1]["t"])
     html = next(x for x in st.out if "<table" in x)
     assert "\n" not in html and "table-layout:fixed" in html and "Next 1–2 hours" in html
-    assert "OI × IV" in html                                           # the who-traded tooltip
+    assert "puts added minus calls added" in html                      # the rule's tooltip
     assert any("Reading expiry" in x for x in st.out)
 
 
@@ -288,3 +334,48 @@ def test_straddle_record_counts_expiries_with_a_range():
             "b": _feats(_rows(300)), "bo": pd.DataFrame()}
     ex = oo.outlook("NIFTY", DAY, {"hist": h}, live)[4]
     assert "expiries" in ex["hist"] and "[" in ex["hist"]
+
+
+# ── round strikes (user, 30 Dec 2026: "big players in Nifty prefer a 100-point gap") ────────
+def _grid_rows(u0=25_104.0, u1=25_104.0, ks=range(24_500, 25_701, 50)):
+    """Two readings an hour apart, the later with +1,000 calls and puts at every strike x (strike / 50 odd ? 10 : 1)."""
+    from eqbtst import index_fno as f
+    def leg(k, add):
+        x = [100.0, 0.0, 10_000 + add, add] + [0.0] * (f.NF - 4)
+        return x
+    out = []
+    for i in range(61):
+        u = u0 if i < 60 else u1
+        k_ = [[k, *leg(k, 0 if i < 60 else 1000 * (10 if k % 100 else 1)), *leg(k, 0)] for k in ks]
+        out.append({"t": f"2026-12-21T{10 + i // 60:02d}:{i % 60:02d}:00", "u": u, "a": float(min(ks, key=lambda q: abs(q - u))), "k": k_, "v": []})
+    return out
+
+
+def test_zones_count_only_the_round_strikes_around_the_index():
+    b = oo.session_feats(_grid_rows(), DAY, gap=100.0).iloc[-1]
+    assert (b["a"], b["step"], b["far"]) == (25_100, 100, 3)
+    assert b["atm_c_d60"] == 3_000 and b["oc_c_d60"] == 2_000                    # 25,000-25,200 and 25,300 / 25,400
+    old = oo.session_feats(_grid_rows(), DAY).iloc[-1]
+    assert (old["step"], old["far"]) == (50, 6) and old["atm_c_d60"] == 21_000   # the 50s in: the old zones
+
+
+def test_round_zones_follow_the_index_and_compare_the_same_strikes():
+    b = oo.session_feats(_grid_rows(25_104, 25_160), DAY, gap=100.0).iloc[-1]
+    assert b["a"] == 25_200 and b["atm_c_d60"] == 3_000                          # moved up; no fake additions
+    tie = oo.session_feats(_grid_rows(25_150, 25_150), DAY, gap=100.0).iloc[-1]
+    assert tie["a"] == 25_100                                                    # half-way = the lower strike
+
+
+def test_without_the_round_strikes_every_listed_strike_is_used():
+    b = oo.session_feats(_grid_rows(ks=range(24_900, 25_301, 50)), DAY, gap=100.0).iloc[-1]
+    assert (b["step"], b["far"]) == (50, 6) and np.isfinite(b["pcr60"])          # only 5 round strikes logged
+
+
+def test_the_paper_test_keeps_its_own_strikes():
+    rows = {"2026-12-22": _grid_rows()}
+    assert oo.live_read("NIFTY", DAY, rows)["b"]["step"].iloc[-1] == 100
+    assert oo.live_read("NIFTY", DAY, rows, listed=True)["b"]["step"].iloc[-1] == 50
+    import inspect
+    from eqbtst import rod_call
+    assert "listed=True" in inspect.getsource(rod_call._call_of)
+    assert oo.ZONE_GAP == {"NIFTY": 100.0, "BANKNIFTY": None, "FINNIFTY": 100.0, "MIDCPNIFTY": 50.0}

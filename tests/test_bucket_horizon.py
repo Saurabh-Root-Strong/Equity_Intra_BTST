@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from eqbtst import bucket_horizon as bh
+from eqbtst import fut_outlook as fo
 from eqbtst import index_mgmt as im
 
 DAY = dt.date(2026, 12, 18)
@@ -26,7 +28,7 @@ def _times(start="09:16", n=80, step=2):
     return [t0 + pd.Timedelta(minutes=step * i) for i in range(n)]
 
 
-def _book(oi_path, px_path, cp_path=None, quad_bull=None, ts=None):
+def _book(oi_path, px_path, cp_path=None, puts_led=None, ts=None):
     """Two stocks moving together: per-stock OI change (₹ Cr), gross 1,000 each, price % path."""
     ts = ts or _times()
     n = len(ts)
@@ -37,10 +39,8 @@ def _book(oi_path, px_path, cp_path=None, quad_bull=None, ts=None):
             "last": {s: {"C": {"2026-12-29": 1000.0}, "P": {"2026-12-29": 1000.0}, "vs": 0.5} for s in MEM}}
     if cp_path is not None:
         book["cp"] = pd.DataFrame({s: np.asarray(cp_path(n), float) / 2 for s in MEM}, index=ts)
-    if quad_bull is not None:
-        q = {c: pd.DataFrame({s: 0.0 for s in MEM}, index=ts) for c in im._QCOLS}
-        q["PE|writing"] = pd.DataFrame({s: np.asarray(quad_bull(n), float) / 2 for s in MEM}, index=ts)
-        book["quad"] = q
+    if puts_led is not None:                                  # puts added ahead of calls, ₹ Cr since yesterday
+        book["cp"] = pd.DataFrame({s: -np.asarray(puts_led(n), float) / 2 for s in MEM}, index=ts)
     return book
 
 
@@ -76,8 +76,7 @@ def test_day_state_is_since_yesterday_and_close_strength_from_readings():
 
 def test_option_reads_sign_and_bands():
     # calls − puts added negative = puts added more → oday positive (LONG)
-    book = _book(lambda n: np.zeros(n), lambda n: np.zeros(n), cp_path=lambda n: -np.arange(n) * 1.0,
-                 quad_bull=lambda n: np.arange(n) * 0.5)
+    book = _book(lambda n: np.zeros(n), lambda n: np.zeros(n), cp_path=lambda n: -np.arange(n) * 1.0)
     b = _bars(book)
     last = b.iloc[-1]
     assert last["oday"] == pytest.approx(79.0 / 2000.0)
@@ -136,8 +135,7 @@ def test_word_side_and_weighted_vote():
 
 
 def test_rows_shapes_closed_early_and_expiry():
-    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, cp_path=lambda n: -np.arange(n) * 1.0,
-                 quad_bull=lambda n: np.arange(n) * 0.5)
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, cp_path=lambda n: -np.arange(n) * 1.0)
     b = _bars(book)
     early = b[b["bar"] <= pd.Timestamp(f"{DAY} 09:50")]
     rows = bh.bucket_rows(early, book, MEM, pd.Timestamp(f"{DAY} 09:50"), False, {"err": "x"}, None, "top")
@@ -282,8 +280,7 @@ def test_futures_words_never_claim_build_up_or_covering():
 
 
 def test_a_log_that_ended_early_is_named_not_called_the_close():
-    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, cp_path=lambda n: -np.arange(n) * 1.0,
-                 quad_bull=lambda n: np.arange(n) * 0.5)
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, cp_path=lambda n: -np.arange(n) * 1.0)
     b = _bars(book)
     now = b["bar"].iloc[-1]
     rows = bh.bucket_rows(b, book, ["A", "B"], now, True, None, None, "top", ended=f"{now:%H:%M}")
@@ -508,7 +505,7 @@ def test_rows_are_the_index_pages_nine_in_its_order():
 
 
 def test_long_rows_grow_from_the_first_check_then_look_back_a_fixed_time():
-    b = _bars(_book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, quad_bull=lambda n: np.arange(n) * 0.5,
+    b = _bars(_book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, puts_led=lambda n: np.arange(n) * 0.5,
                     ts=_times(n=180)))
     for k in ("f", "o"):
         at = {m: b[f"{k}{m}_at"].to_numpy() for m in (15, 60, 120, 180, 240)}
@@ -557,16 +554,16 @@ def test_half_floors_are_its_own():
 
 
 def test_a_gap_is_no_stance_and_the_first_check_after_it_waits():
-    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, quad_bull=lambda n: np.arange(n) * 0.5)
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, puts_led=lambda n: np.arange(n) * 0.5)
     b = _bars(book)
     g = b[b["bar"] <= pd.Timestamp(f"{DAY} 11:00")].copy()
-    g.loc[g.index[-7], ["n_lvl", "n_onet"]] = 0                 # nothing read 30 minutes ago
+    g.loc[g.index[-7], ["n_lvl", "n_cp"]] = 0                 # nothing read 30 minutes ago
     g = bh.opt_reads(bh.add_reads(g), bh.option_book(book, MEM))
     r = _by(g, book, g["bar"].iloc[-1])
     assert all(r[bh.HALF][k]["stance"] is None and "log gap" in r[bh.HALF][k]["now"] for k in ("fut", "opt"))
     assert r[bh.ROWS[0]]["fut"]["stance"] == "LONG"
     g = b[b["bar"] <= pd.Timestamp(f"{DAY} 11:00")].copy()
-    g.loc[g.index[-2], ["n_lvl", "n_onet"]] = 0                 # the check before the running one was not read
+    g.loc[g.index[-2], ["n_lvl", "n_cp"]] = 0                 # the check before the running one was not read
     g = bh.opt_reads(bh.add_reads(g), bh.option_book(book, MEM))
     r = _by(g, book, pd.Timestamp(f"{DAY} 10:57"))
     assert all(r[bh.HALF][k]["stance"] is None and "still running" in r[bh.HALF][k]["now"] for k in ("fut", "opt"))
@@ -588,11 +585,11 @@ def test_btst_row_follows_the_check_from_three_and_says_so():
 def test_half_reads_never_change_when_later_readings_arrive():
     rng = np.random.default_rng(4)
     p, q = rng.normal(0, 1.5, 80).cumsum(), rng.normal(0, .02, 80).cumsum()
-    book = _book(lambda n: p[:n], lambda n: q[:n], quad_bull=lambda n: p[:n])
+    book = _book(lambda n: p[:n], lambda n: q[:n], puts_led=lambda n: p[:n])
     full = bh.bucket_bars(bh.readings(book, MEM, {}, None))
     cut = pd.Timestamp(f"{DAY} 11:00")
     part = {"ser": {k: v[v.index <= cut] for k, v in book["ser"].items()},
-            "quad": {k: v[v.index <= cut] for k, v in book["quad"].items()}, "last": book["last"]}
+            "cp": book["cp"][book["cp"].index <= cut], "last": book["last"]}
     b = bh.bucket_bars(bh.readings(part, MEM, {}, None))
     assert list(b["f30"]) == list(full.loc[full["bar"] <= cut, "f30"])
 
@@ -682,3 +679,178 @@ def test_the_index_price_is_drawn_once_above_the_first_table(monkeypatch):
     out.clear()
     bh.render(st, {"day": DAY, "code": "NIFTY"}, names, {k: MEM for k in names})
     assert out.count("TABLE") == 3 and not any(x.startswith("METRIC") for x in out)
+
+
+# ── light stance at the close + Bullish / Bearish, as on Index F&O (30 Dec 2026) ─────────────
+def _turning(n=187, last=2):
+    """A bucket falling all day whose last `last` readings (2 min apart) jump the other way, up to 15:28."""
+    def put_led(k):
+        x = -np.arange(k) * 1.0
+        x[-last:] += 400.0
+        return x
+    return _book(lambda k: np.arange(k) * 2.0, lambda k: put_led(k) * 0.01, puts_led=put_led,
+                 ts=_times(n=n))
+
+
+def _cell_table(rows, now, closed):
+    class St:
+        out: list = []
+
+        def markdown(self, x, **k):
+            self.out = [x]
+    st = St()
+    bh._table(st, "Top 10", MEM, rows, "#000", {}, [(pd.Timestamp(f"{DAY} 09:20"), 100.0), (now, 101.0)], now, closed)
+    return st.out[0]
+
+
+def test_a_turn_on_the_last_check_is_pale_in_both_halves():
+    book = _turning()
+    b, now = _bars(book), pd.Timestamp(f"{DAY} 15:28")
+    for closed in (True, False):                              # 15:28 live: nothing can confirm it any more either
+        rows = bh.bucket_rows(b, book, MEM, now, closed, {"err": "x"}, None, "top")
+        by = {r["h"]: r for r in rows}
+        for h in (bh.HALF, bh.ROWS[0], bh.ROWS[1]):
+            for k in ("fut", "opt"):
+                assert by[h][k]["stance"] == "SHORT" and fo.last_only(by[h][k], closed) == "LONG", (h, k)
+        h = _cell_table(rows, now, closed)
+        assert "last check only, not confirmed" in h and "confirmed: SHORT since" in h and "the SHORT call" in h
+        assert fo.last_only(by[bh.ROWS[2]]["opt"], closed) is None and by[bh.ROWS[2]]["opt"]["raw"]     # Tonight follows each check
+
+
+def test_mid_session_the_same_turn_waits_and_a_log_that_stopped_does_not():
+    book = _turning(n=127)
+    b, now = _bars(book), pd.Timestamp(f"{DAY} 13:28")
+    rows = lambda closed: bh.bucket_rows(b, book, MEM, now, closed, {"err": "x"}, None, "top", ended="13:28" if closed else None)  # noqa: E731
+    live, shut = _cell_table(rows(False), now, False), _cell_table(rows(True), now, True)
+    assert "last check only" not in live and "not confirmed yet" in live
+    assert "last check only" in shut and "not confirmed yet" not in shut                # Tonight's row too
+
+
+def test_option_cells_name_the_side_and_never_print_the_line_for_the_other_side():
+    say = lambda *a: re.sub("<[^>]+>", "", bh._otxt(*a))                                 # noqa: E731
+    assert say(-0.0085, 0.006) == "Total → calls ahead 0.85% | Bearish"
+    assert say(0.006, 0.006) == "Total → puts ahead 0.60% | Bullish"         # on the line = a side
+    assert say(0.005996, 0.006) == "Total → puts ahead 0.5996% | Neutral"
+    assert say(-0.0004, 0.0005) == "Total → calls ahead 0.04% | Neutral"
+    assert say(0.0155, 0.00352) == "Total → puts ahead 1.55% | Bullish"
+    assert say(0.00351, 0.00352) == "Total → puts ahead 0.351% | Neutral"
+    assert say(0.0, 0.001) == "Total → puts and calls even 0.00% | Neutral"
+    w = {"fut": {s: "🟢 up" for s in MEM}, "opt": {s: "🔴 down" for s in MEM}, "weights": {}}
+    f, o = bh.dcm_cells(w, MEM)
+    assert "Bearish" in o["now"] and "Bullish" not in f["now"]
+    assert "Neutral" not in bh.dcm_cells({"fut": {}, "opt": {}, "weights": {}}, MEM)[1]["now"]       # unread is not neutral
+
+
+def test_an_unread_or_expiry_options_cell_has_no_word():
+    book = _turning()
+    b = _bars(book)
+    ex = bh.bucket_rows(b, book, MEM, pd.Timestamp(f"{DAY} 15:28"), True, None, None, "top", expiry=True)
+    none = _book(lambda n: np.zeros(n), lambda n: np.zeros(n))
+    no = bh.bucket_rows(_bars(none), none, MEM, pd.Timestamp(f"{DAY} 11:54"), False, None, None, "top")
+    for r in ex[:8] + no:
+        assert r["opt"]["stance"] is None and not any(w in r["opt"]["now"] for w in ("Bullish", "Bearish", "Neutral")), r["h"]
+
+
+# ── puts − calls in the six short rows too (user, 30 Dec 2026) ───────────────────────────────
+def test_short_option_rows_read_puts_minus_calls_and_not_who_traded():
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * -0.01, puts_led=lambda n: np.arange(n) * -1.0)
+    ts = book["cp"].index                                     # option volatility says buyers: must not matter
+    book["quad"] = {c: pd.DataFrame({s: np.arange(len(ts)) * (9.0 if c == "CE|buying" else 0.0) for s in MEM}, index=ts) for c in im._QCOLS}
+    b = _bars(book)
+    r = _by(b, book, pd.Timestamp(f"{DAY} 11:54"))
+    for h in (*list(bh.WINDOWS)[:3], bh.ROWS[1]):
+        assert r[h]["opt"]["stance"] == "SHORT" and "calls ahead" in r[h]["opt"]["now"] and "Bearish" in r[h]["opt"]["now"], h
+    book["quad"] = {}                                         # a month or an old day without that log still reads
+    assert _by(_bars(book), book, pd.Timestamp(f"{DAY} 11:54"))[bh.HALF]["opt"]["stance"] == "SHORT"
+
+
+def test_a_short_row_counts_its_own_minutes_not_the_day():
+    # calls ahead all morning, puts added in the last hour: short row LONG, Rest of today still SHORT
+    path = lambda n: np.r_[np.linspace(0, -200, n - 30), np.linspace(-198, -140, 30)]          # noqa: E731
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, puts_led=path)
+    r = _by(_bars(book), book, pd.Timestamp(f"{DAY} 11:54"))
+    assert r[bh.HALF]["opt"]["stance"] == "LONG" and r[bh.ROWS[1]]["opt"]["stance"] == "SHORT"
+
+
+def test_no_option_log_or_no_option_book_says_so():
+    book = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01)
+    led = _book(lambda n: np.arange(n) * 2.0, lambda n: np.arange(n) * 0.01, puts_led=lambda n: np.arange(n) * 1.0)
+    for bk, b in ((book, _bars(book)), (led, bh.opt_reads(bh.bucket_bars(bh.readings(led, MEM, {}, None)), 0.0))):
+        r = _by(b, bk, pd.Timestamp(f"{DAY} 11:54"))
+        assert all(r[h]["opt"]["stance"] is None and r[h]["opt"]["now"] == bh.NO_OPT for h in bh.ORDER[:8])
+
+
+def test_an_older_history_file_with_the_old_columns_still_loads(tmp_path, monkeypatch):
+    old = pd.DataFrame([dict.fromkeys(bh.HIST_COLS) | dict(code="NIFTY", d=pd.Timestamp("2026-11-05"), n_lvl=1.0, n_cp=1.0,
+                                                          o60=0.1, o30=0.1, n_onet=2.0)])
+    monkeypatch.setattr(bh, "_cache_path", lambda: tmp_path / "h.parquet")
+    old.to_parquet(tmp_path / "h.parquet")
+    monkeypatch.setattr(im, "_logged_days", lambda c: [dt.date(2026, 11, 6)] if c == "NIFTY" else [])
+    monkeypatch.setattr(im, "_log_size", lambda *a: 1)
+    monkeypatch.setattr(bh, "session_frame", lambda c, d: pd.DataFrame([dict.fromkeys(bh.HIST_COLS) | dict(
+        code=c, d=pd.Timestamp(d), n_lvl=1.0, n_cp=1.0)]))
+    assert len(bh.build_history(dt.date(2026, 11, 9))) == 2
+
+
+def test_options_line_explains_itself_on_hover():
+    t = bh._otxt(-0.0085, 0.006)                                                          # no strikes: the total alone
+    assert "Total, all strikes: calls ahead 0.85%" in t and "needs 0.6%: Bearish." in t and "not readable" in t and "\n" not in t
+
+
+# ── ATM side / OTM side on Index Management (user, 30 Dec 2026) ─────────────────────────────
+def _sides_tape(gap=30, s0=100.0, s1=100.0):
+    """Two per-contract records, stock A priced s1 at the later one. Strikes 85..115 every 5, one expiry."""
+    ks = range(80, 125, 5)
+    row = lambda c, p: [["C", k, "2027-01-25", 1, 1, c(k), 0] for k in ks] + [["P", k, "2027-01-25", 1, 1, p(k), 0] for k in ks]  # noqa: E731
+    t = pd.Timestamp("2026-12-30 14:00")
+    x = lambda s: {"A": {"S": s}}                                                         # noqa: E731
+    return [{"t": t.isoformat(), "x": x(s0), "o": {"A": row(lambda k: 5, lambda k: 5)}},
+            {"t": (t + pd.Timedelta(minutes=gap)).isoformat(), "x": x(s1),
+             "o": {"A": row(lambda k: 5 + k, lambda k: 5 + (10 if k <= 90 else 0))}}]
+
+
+def _sides(tape, mins, now="2026-12-30 14:32", mem=("A",)):
+    from eqbtst import bucket_sides as bs
+    base = {"A": {(leg, float(k), "2027-01-25"): 1000.0 for leg in "CP" for k in range(80, 125, 5)}}
+    return bs.read(bs.records(tape), base, {"A": {"2027-01-25": 10}}, list(mem), pd.Timestamp(now), mins)
+
+
+def test_bucket_sides_count_each_stocks_own_strikes():
+    q, px = _sides(_sides_tape(), 30), 10 * 100 / 1e7                                     # lot x price
+    assert q["legs"]["atm", "C"] == pytest.approx((95 + 100 + 105) * px) and q["legs"]["atm", "P"] == 0
+    assert q["legs"]["otm", "C"] == pytest.approx((110 + 115) * px)
+    assert q["legs"]["otm", "P"] == pytest.approx(10 * 2 * px * 0.5 * 2)                  # 90 and 85
+    assert q["atm"][0] < 0 and q["mins"] == 30 and (q["n"], q["of"]) == (1, 1)
+    day = _sides(_sides_tape(), None)                                                     # since yesterday: the change itself
+    assert day["legs"]["atm", "P"] == pytest.approx(3 * 5 * px) and day["t0"] is None
+
+
+def test_bucket_sides_follow_the_price_and_compare_the_same_strikes():
+    q, px = _sides(_sides_tape(s1=105.0), 30), 10 * 105 / 1e7
+    assert q["legs"]["atm", "C"] == pytest.approx((100 + 105 + 110) * px)
+
+
+def test_bucket_sides_say_nothing_when_they_cannot_know():
+    t = _sides_tape()
+    assert _sides(t, 30, now="2026-12-30 15:10") is None                                  # the last record is 40 min old
+    assert _sides(t, 240) is None and _sides(t[-1:], 30) is None and _sides([], 30) is None
+    assert _sides(t, 30, mem=("A", "B", "C")) is None                                     # 1 of 3 stocks
+    assert _sides(_sides_tape(s1=82.0), 30) is None                                       # no 3 strikes below
+    assert _sides(t, 30, now="2026-12-30 14:10") is None                                  # rewound: only one record yet
+
+
+def test_bucket_cell_shows_two_sides_and_the_total_on_hover():
+    t = bh._otxt(-0.0085, 0.006, _sides(_sides_tape(), 30))
+    seen = [re.sub("<[^>]+>", "", x) for x in t.split("</div>")][:2]
+    assert seen[0].startswith("ATM side → calls ahead") and seen[0].endswith("| Bearish")
+    assert seen[1].startswith("OTM side → calls ahead") and "needs" not in "".join(seen)
+    assert "Total, all strikes: calls ahead 0.85%" in t and "14:00 to 14:30" in t and "\n" not in t
+
+
+def test_one_month_keeps_only_that_months_strikes():
+    from eqbtst import index_view as iv
+    F = {"2026-12-29": [1, 1, 1, 1, 1], "2027-01-25": [1, 1, 1, 1, 1]}
+    r = {"t": "t", "x": {"A": {"F": F, "C": {}, "P": {}, "S": 1.0}},
+         "o": {"A": [["C", 1, "2026-12-29", 1, 1, 1, 1], ["C", 1, "2027-01-25", 1, 1, 1, 1]]}}
+    assert [o[2] for o in iv.one_month(r, "2027-01-25")["o"]["A"]] == ["2027-01-25"]
+    assert "o" not in iv.one_month({k: v for k, v in r.items() if k != "o"}, "2027-01-25")

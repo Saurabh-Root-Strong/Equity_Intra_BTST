@@ -15,9 +15,20 @@ WHO TRADED — OI x IV, NOT OI x PREMIUM
     zone's OI = no read; IV under 0.15 vol points either way = flat. IV = this page's own model IV
     (forward-priced, both sides) where logged, else NSE's.
 
-ZONES (strikes counted on the listed grid from the ATM at each check)
-    ATM = ATM and 1 strike either side, calls and puts · OTM calls = 2–6 strikes above ·
-    OTM puts = 2–6 strikes below. Deep ITM is thin and left out.
+    CORRECTED 30 Dec 2026: IV does NOT take the index out. It rises when the index falls, whoever trades, so calls
+    added on a fall read 'buyers adding' = LONG: after a Nifty fall over 0.40% in an hour the row said LONG 79 in 100.
+    The 60-minute row (and the short rows of eqbtst/horizon_ladder.py) now read PUTS ADDED − CALLS ADDED (pcr60), the
+    rule Rest of today always had. Nifty, index moves of 0.20%+ in the hour: with it 83, against it 6 (before 14 / 50).
+    It describes; it forecasts no more than the old one (next 60 / 120 min and the close: rank links within ±0.04).
+    The words on screen are the four standard ones, OI × the option's OWN PRICE (four()); they set no stance: made a
+    rule they follow the index 100 in 100 on Nifty, and time decay writes 'short build-up' on both sides when it is
+    still. flow60 and the _s60 words are kept for comparison only.
+
+ZONES (user, 30 Dec 2026: big players use the round strikes, a 100-point gap)
+    Nifty / Fin Nifty: round 100s only, Midcap: 50s. ATM = the round strike nearest the index and 1 either side, calls
+    and puts · OTM calls = the next 2 above · OTM puts = the next 2 below. Nifty at 25,100: ATM 25,000–25,200, OTM
+    calls 25,300 / 25,400, OTM puts 24,900 / 24,800. Bank Nifty is listed every 100: ATM ±1, OTM 2–6, as before.
+    Deep ITM is thin and left out. See ZONE_GAP for the measurement.
     Side: calls — buyers adding / writers covering help the index UP; puts — writers adding /
     buyers exiting help it UP. Net flow = (contracts helping up − pushing down) / zones' OI.
 
@@ -69,19 +80,34 @@ IV_F = 0.15                     # vol points: the 'IV flat' line when no history
 IV_SCALE = 0.5                  # 'IV moved' = |IV change − usual| ≥ this × the usual |wobble|
 IV_MIN = 0.03                   # vol points: the 'IV moved' line never goes below this
 MIN_BARS = 50                   # a history session needs this many 5-min bars with a reading
-NET_BAND = 0.03                 # 60-min net flow: |net| under 3% of the zones' OI = FLAT
+NET_BAND = 0.03                 # 60-min puts − calls added: under 3% of the zones' OI = FLAT
+# The 'no side' line of the window rows, as a share of Nifty's. The other three list monthly expiries only: old
+# positions make up most of their OI, so an hour adds less than half of what it adds to Nifty's weekly. With Nifty's line
+# they read FLAT 49-63 checks in 100 (Nifty 30). Set from the 30th percentile of each index's own reads, 15 min to 4 h,
+# before any outcome (30 Dec 2026, 115 dates, both halves alike): FLAT 27-30, the index's side 65 in 100 (was 45).
+LINE_BY_INDEX = {"NIFTY": 1.0, "BANKNIFTY": 0.4, "FINNIFTY": 0.5, "MIDCPNIFTY": 0.4}
 PCR_BAND = 0.05                 # day's put − call additions: under 5% of the zones' OI = FLAT
 NEXT_MIN = 6                    # readings the next expiry needs on expiry day to be read instead —
                                 # it is logged every ~3 min and has 6 by ~09:30; 24 came only at
                                 # 10:22–10:58, so the read switched contracts mid-session (audit)
-ZONE_N = (1, 2, 6)              # ATM ±1; OTM 2..6 strikes
+ZONE_LISTED = (1, 2, 6)         # every listed strike: ATM ±1, OTM 2..6 (the page's zones until 30 Dec 2026)
+ZONE_N = (1, 2, 3)              # on the round grid: ATM ±1, OTM the next two
+# The round grid per index; None = ZONE_LISTED. Measured 30 Dec 2026 on 108-117 sessions each. Share of the OI near the
+# money: Nifty 100s 68%, Fin Nifty 100s 86%, Midcap 50s 91%. Against every listed strike: opposite side 0-2 checks in
+# 100, same agreement with the index's own move, same 'no side' lines (30th percentile), the ATM strike changes half as
+# often. The price afterwards is a coin flip on both. Bank Nifty: a 200 grid drops the 500s, which hold 63% of its OI;
+# a 500 grid reads FLAT 43-54 in 100.
+ZONE_GAP = {"NIFTY": 100.0, "BANKNIFTY": None, "FINNIFTY": 100.0, "MIDCPNIFTY": 50.0}
 AUTO_BUILD = True
 RETRY_S = 300
-CACHE = DATA_DIR / "opt_outlook_v2.parquet"   # v2: raw changes only; labels are made at load
+CACHE = DATA_DIR / "opt_outlook_v3.parquet"   # raw changes only, labels at load; v3: round strikes (ZONE_GAP)
 SGN = {("c", "LB"): 1, ("c", "SB"): -1, ("c", "SC"): 1, ("c", "LU"): -1,
        ("p", "LB"): -1, ("p", "SB"): 1, ("p", "SC"): -1, ("p", "LU"): 1}
 WHO = {"LB": "buyers adding", "SB": "writers adding", "SC": "writers covering", "LU": "buyers exiting",
        "Q+": "added, IV flat (quiet)", "Q-": "cut, IV flat (quiet)"}
+PX_F = 0.01                     # the option's own price moved under 1% = 'price flat': none of the four words
+FOUR = {"LB": "long build-up", "SB": "short build-up", "SC": "short covering", "LU": "long unwinding",
+        "Q+": "opened, price flat", "Q-": "closed, price flat"}
 ZS = (("atm", "c"), ("atm", "p"), ("oc", "c"), ("op", "p"))
 ZNAME = {("atm", "c"): "ATM calls", ("atm", "p"): "ATM puts", ("oc", "c"): "OTM calls", ("op", "p"): "OTM puts"}
 
@@ -109,6 +135,22 @@ def pick_expiry(counts: dict, day: dt.date) -> tuple:
     return near, nxt, ""
 
 
+# A window side also needs this many contracts net. Fin Nifty's zones hold about 2,800 contracts, 7 to 500 in the days
+# after a monthly expiry: 1.5% of 200 is 3 contracts (30 Dec 2026). The other three are far above it.
+NET_MIN = 50
+
+
+def line_scale(code: str) -> float:
+    return LINE_BY_INDEX.get(code, 1.0)
+
+
+def least(line, zoi):
+    """The 'no side' line with the NET_MIN contracts in it; zoi = the zones' OI (unknown = the line alone)."""
+    z = np.asarray(zoi, float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.fmax(np.asarray(line, float), np.where(z > 0, NET_MIN / z, np.nan))
+
+
 # ── the ONE builder (history and live) ─────────────────────────────────────────────────────
 def _num(x):
     try:
@@ -117,23 +159,25 @@ def _num(x):
         return np.nan
 
 
-def session_feats(rows: list, day: dt.date, w: int = W60, mn: int | None = None) -> pd.DataFrame:
+def session_feats(rows: list, day: dt.date, w: int = W60, mn: int | None = None, gap: float | None = None) -> pd.DataFrame:
     """One expiry's chain readings for one session → per 5-min bar (right-labelled, last reading
     of the bar; n = readings in the bar, 0 = carried): zone OI, 60-min and since-yesterday OI
     change, OI-weighted IV change, who-traded states, net flow, put − call additions, ATM
     straddle and IV, the index. Only the past at every bar. w = bars the '60' columns look back
     (12 = the 1–2 h row; 6 = the 30 min – 1 h row, eqbtst/half_hour.py): same maths, shorter window.
     mn < w (eqbtst/horizon_ladder.py): from bar mn on, a window that is not full yet starts at the session's
-    first bar; the bar compared with comes back as column 'bar0'."""
+    first bar; the bar compared with comes back as column 'bar0'.
+    gap: only strikes on this round grid count, ATM = the one nearest the index (columns a, step = that strike, the
+    gap). None = every listed strike in the zones of ZONE_LISTED: the 10:00 paper test's fixed rule."""
     from . import index_fno as f
-    rows = [r for r in rows or [] if r.get("k") and r.get("u") and r.get("t")]
+    rows = sorted((r for r in rows or [] if r.get("k") and r.get("u") and r.get("t")), key=lambda r: str(r["t"]))
     if len(rows) < 2:
         return pd.DataFrame()
     rows, base, _uns = f.steady_rows(rows)
     ks = sorted({float(k[0]) for r in rows for k in r["k"]})
     kix = {k: i for i, k in enumerate(ks)}
     T = len(rows)
-    A = {c: np.full((T, len(ks)), np.nan) for c in ("coi", "cdoi", "civ", "cl", "poi", "pdoi", "piv", "pl")}
+    A = {c: np.full((T, len(ks)), np.nan) for c in ("coi", "cdoi", "civ", "cl", "poi", "pdoi", "piv", "pl", "cg", "pg", "cy", "py")}
     t, u, a, o = [], np.full(T, np.nan), np.full(T, np.nan), np.full(T, np.nan)
     for i, r in enumerate(rows):
         t.append(pd.Timestamp(r["t"]))
@@ -151,6 +195,9 @@ def session_feats(rows: list, day: dt.date, w: int = W60, mn: int | None = None)
             A["piv"][i, j] = _num(m[2]) if m is not None and m[2] is not None else np.nan
             A["cl"][i, j] = _price(ce)
             A["pl"][i, j] = _price(pe)
+            # NSE's own change since yesterday's close, and that close (last trade − change)
+            A["cg"][i, j], A["cy"][i, j] = _num(ce[1]), _num(ce[0]) - _num(ce[1])
+            A["pg"][i, j], A["py"][i, j] = _num(pe[1]), _num(pe[0]) - _num(pe[1])
     t = pd.DatetimeIndex(t)
     ok = (t.time >= dt.time(9, 15)) & (t.time <= dt.time(15, 30))
     if ok.sum() < 2:
@@ -178,11 +225,18 @@ def session_feats(rows: list, day: dt.date, w: int = W60, mn: int | None = None)
         iv0 = {s_: np.full(len(ks), np.nan) for s_ in ("c", "p")}
     K = np.array(ks)
     step = f.listed_step(ks, f.pick_atm(ks, float(np.nanmedian(ab)))) or (float(np.min(np.diff(K))) if len(K) > 1 else 1.0)
-    dist = np.round((K[None, :] - ab[:, None]) / step)
-    zmask = {("atm", "c"): np.abs(dist) <= ZONE_N[0], ("atm", "p"): np.abs(dist) <= ZONE_N[0],
-             ("oc", "c"): (dist >= ZONE_N[1]) & (dist <= ZONE_N[2]),
-             ("op", "p"): (dist <= -ZONE_N[1]) & (dist >= -ZONE_N[2])}
-    out = pd.DataFrame({"bar": grid, "n": n, "u": ub, "a": ab, "step": step})
+    zn, za = ZONE_LISTED, ab
+    on = np.array([f.on_grid(k, gap) for k in ks]) if gap else np.zeros(len(ks), bool)
+    if on.sum() >= 2 * ZONE_N[2] + 1:
+        Kg, zn, step = K[on], ZONE_N, float(gap)
+        za = Kg[np.argmin(np.abs(Kg[None, :] - ub[:, None]), axis=1)]          # half-way = the lower strike
+    else:
+        on = np.ones(len(ks), bool)                                            # no such grid logged: every strike
+    dist = np.where(on[None, :], np.round((K[None, :] - za[:, None]) / step), np.nan)
+    zmask = {("atm", "c"): np.abs(dist) <= zn[0], ("atm", "p"): np.abs(dist) <= zn[0],
+             ("oc", "c"): (dist >= zn[1]) & (dist <= zn[2]),
+             ("op", "p"): (dist <= -zn[1]) & (dist >= -zn[2])}
+    out = pd.DataFrame({"bar": grid, "n": n, "u": ub, "a": za, "step": step, "far": zn[2]})
     out["nr"] = fo.fresh_count(t, grid)            # read-or-gap: newest reading <= STALE_MIN old (n kept)
     L = len(grid)
     first = w if mn is None else mn                 # bars before this one have no window
@@ -193,6 +247,7 @@ def session_feats(rows: list, day: dt.date, w: int = W60, mn: int | None = None)
         out["bar0"] = pd.Series(grid[then]).where(~early)
     sh = lambda x: np.where(early[:, None], np.nan, x[then])  # noqa: E731
     tot = np.zeros(L)
+    both = {"c": np.zeros(L, bool), "p": np.zeros(L, bool)}         # a strike of that side read at both ends
     for (z, s) in ZS:
         m = zmask[(z, s)]
         oi, iv = B[f"{s}oi"], B[f"{s}iv"]
@@ -212,10 +267,17 @@ def session_feats(rows: list, day: dt.date, w: int = W60, mn: int | None = None)
         p = f"{z}_{s}"
         out[f"{p}_oi"], out[f"{p}_d60"], out[f"{p}_dd"] = zoi, np.where(early, np.nan, d60), dd
         out[f"{p}_v60"], out[f"{p}_vd"] = div60, divd
+        both[s] |= (m & np.isfinite(oi) & np.isfinite(oi_then)).any(1)
+        # the option's own price: OI-weighted ₹ change (_n) over the price it started from (_b), per window
+        px, px0 = B[f"{s}l"], sh(B[f"{s}l"])
+        for w_, d_, b_ in (("60", px - px0, px0), ("d", B[f"{s}g"], B[f"{s}y"])):
+            k = m & (wt > 0) & np.isfinite(d_) & np.isfinite(b_) & (b_ > 0)
+            out[f"{p}_n{w_}"], out[f"{p}_b{w_}"] = np.where(k, wt * d_, 0.0).sum(1), np.where(k, wt * b_, 0.0).sum(1)
         tot = tot + zoi
     tot = np.where(tot > 0, tot, np.nan)
     out["zoi"] = tot
     out["pcr60"] = (out["atm_p_d60"] + out["op_p_d60"] - out["atm_c_d60"] - out["oc_c_d60"]) / tot
+    out["pcr60"] = out["pcr60"].where(both["c"] & both["p"])       # one side unread must not pass for a side
     out["pcrd"] = (out["atm_p_dd"] + out["op_p_dd"] - out["atm_c_dd"] - out["oc_c_dd"]) / tot
     ia = np.nanargmin(np.abs(K[None, :] - ab[:, None]), axis=1)
     rr = np.arange(L)
@@ -336,6 +398,24 @@ def who(doi, div, oi, thr=IV_F) -> np.ndarray:
     return np.where(big & np.isfinite(div), s, None).astype(object)
 
 
+def four(r, zs, when: str = "60") -> str | None:
+    """The standard word for one zone, or several added together: OI change × the option's OWN price change
+    (LB long build-up, SB short build-up, SC short covering, LU long unwinding, Q± price flat). None = OI moved
+    under 1% of its OI, or no price. when = '60' (the row's window) or 'd' (since yesterday's close)."""
+    ps = [f"{z}_{s}" for z, s in zs]
+    try:
+        doi, oi, n, b = (sum(float(r[f"{p}_{c}"]) for p in ps)
+                         for c in ("d60" if when == "60" else "dd", "oi", f"n{when}", f"b{when}"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not np.isfinite([doi, oi, n, b]).all() or b <= 0 or not doi or abs(doi) < OI_F * oi:
+        return None
+    up = n / b
+    if abs(up) < PX_F:
+        return "Q+" if doi > 0 else "Q-"
+    return ("LB" if up > 0 else "SB") if doi > 0 else ("SC" if up > 0 else "LU")
+
+
 def side_of(x, band) -> int | None:
     if x is None or not np.isfinite(x):
         return None
@@ -350,7 +430,7 @@ def _day_hist(code: str, d: dt.date) -> pd.DataFrame | None:
     prim, _other, _note = pick_expiry(counts, d)
     if not prim:
         return None
-    b = session_feats(f.chain_log(code, d, prim), d)
+    b = session_feats(f.chain_log(code, d, prim), d, gap=ZONE_GAP.get(code))
     if b.empty or (b["n"] > 0).sum() < MIN_BARS:     # 31 of 463 logged sessions were this thin (audit)
         return None
     b.insert(0, "code", code)
@@ -440,8 +520,10 @@ def history() -> dict:
 
 
 # ── live ────────────────────────────────────────────────────────────────────────────────────
-def live_read(code: str, day: dt.date, rows_by_exp: dict | None = None, cal: dict | None = None) -> dict:
-    """{prim, other, note, b (primary bars), bo (other expiry's bars)} for the session shown."""
+def live_read(code: str, day: dt.date, rows_by_exp: dict | None = None, cal: dict | None = None,
+              listed: bool = False) -> dict:
+    """{prim, other, note, b (primary bars), bo (other expiry's bars)} for the session shown.
+    listed: every listed strike instead of ZONE_GAP (the 10:00 paper test, whose rule is fixed)."""
     from . import index_fno as f
     if rows_by_exp is None:
         rows_by_exp = {e: f.chain_log(code, day, e) for e in f.logged_expiries(code, day)}
@@ -450,7 +532,7 @@ def live_read(code: str, day: dt.date, rows_by_exp: dict | None = None, cal: dic
     if not prim:
         return {"note": note}
     def _read(e):
-        x = session_feats(rows_by_exp[e], day)
+        x = session_feats(rows_by_exp[e], day, gap=None if listed else ZONE_GAP.get(code))
         if x.empty:
             return x
         lt = x.attrs.get("last_t")
@@ -473,13 +555,13 @@ def _k(x) -> str:
 
 
 def zone_text(r, when: str) -> str:
-    """'ATM calls writers adding +12.3k · OTM puts quiet …' for one bar (when = '60' or 'd')."""
+    """'ATM calls short build-up +12.3k · OTM puts …' for one bar (when = '60' or 'd')."""
     parts = []
     for z, s in ZS:
-        st_ = r.get(f"{z}_{s}_s{when}")
+        st_ = four(r, [(z, s)], when)
         d = r.get(f"{z}_{s}_d{when if when == '60' else 'd'}")
-        if st_ in WHO and d is not None and np.isfinite(d):
-            parts.append(f"{ZNAME[(z, s)]} {WHO[st_]} {_k(d)}")
+        if st_ and d is not None and np.isfinite(d):
+            parts.append(f"{ZNAME[(z, s)]} {FOUR[st_]} {_k(d)}")
     return " · ".join(parts) if parts else "no zone moved 1% of its OI"
 
 
@@ -527,22 +609,23 @@ def outlook(code: str, day: dt.date, hist: dict, live: dict | None = None, now_t
     seen = b["nr" if "nr" in b else "n"] > 0         # one slow capture cycle is not a log gap
 
     # 1 ─ next 1–2 hours
+    nb = float(least(NET_BAND * line_scale(code), last["zoi"]))
     row = {"h": ROWS[0]}
     try:
         if closed:
             row.update(now="market closed", hist="—", size="—", kind="wait", side=0)
-        elif hm < FULL_HOUR or not np.isfinite(last["flow60"]):
+        elif hm < FULL_HOUR or not np.isfinite(last["pcr60"]):
             row.update(now=f"{hm_txt} — the 60-min read needs a whole hour of trading (from {FULL_HOUR})",
                        hist="—", size="—", kind="wait", side=0)
         else:
-            sd = side_of(last["flow60"], NET_BAND)
-            now_txt = (f"last 60 min: {zone_text(last, '60')} · net "
-                       + _side_txt(last["flow60"], NET_BAND, "helps the index up", "pushes it down") + lbl)
+            sd = side_of(last["pcr60"], nb)
+            now_txt = (f"last 60 min: {zone_text(last, '60')} · puts − calls added "
+                       + _side_txt(last["pcr60"], nb, "puts added more", "calls added more") + lbl)
             hist_txt, kind, side = "history still building…", "few", 0
             if ih is not None and len(ih):
-                band = ih["flow60"].apply(lambda v: side_of(v, NET_BAND))
+                band = (ih["pcr60"] / ih["code"].map(line_scale)).apply(lambda v: side_of(v, NET_BAND))
                 o = fo.odds(ih.loc[band == sd, "n120"], ih.loc[band == sd, "d"])
-                word = {1: "net flow helping up", -1: "net flow pushing down", 0: "no clear net flow"}[sd]
+                word = {1: "more puts added", -1: "more calls added", 0: "no clear tilt"}[sd]
                 hist_txt = (fo._hist_txt(o, f"after an hour of {word}, the next 2 h rose", fo.odds(ih["n120"], ih["d"]))
                             + " · 4 indices pooled") if o else "too few cases"
                 kind, side = fo.verdict(o)
@@ -652,13 +735,14 @@ def outlook(code: str, day: dt.date, hist: dict, live: dict | None = None, now_t
     out.append(row)
 
     # stances + tracks (same settle as the futures table)
-    m1 = (b["hm"] >= FULL_HOUR) & b["flow60"].notna()
-    tr1 = fo.track(list(b.loc[m1, "bar"]), [side_of(v, NET_BAND) if k else None
-                                            for v, k in zip(b.loc[m1, "flow60"], window_read(b)[m1.to_numpy()])], t_read) if m1.any() else None
+    m1 = (b["hm"] >= FULL_HOUR) & b["pcr60"].notna()
+    tr1 = fo.track(list(b.loc[m1, "bar"]), [side_of(v, ln) if k else None
+                                            for v, k, ln in zip(b.loc[m1, "pcr60"], window_read(b)[m1.to_numpy()],
+                                                                least(NET_BAND * line_scale(code), b.loc[m1, "zoi"]))], t_read) if m1.any() else None
     tr2 = fo.track(list(b["bar"]), [side_of(v, PCR_BAND) if k else None for v, k in zip(b["pcrd"], seen)], t_read)
     tracks = {ROWS[0]: tr1, ROWS[1]: tr2, ROWS[2]: dict(tr2) if tr2 else None}
     # an unread end of the window = unknown now, as on the futures half and in the horizon table (26 Dec 2026)
-    raws = {ROWS[0]: side_of(last["flow60"], NET_BAND) if hm >= FULL_HOUR and not closed and window_read(b)[-1] else None,
+    raws = {ROWS[0]: side_of(last["pcr60"], nb) if hm >= FULL_HOUR and not closed and window_read(b)[-1] else None,
             ROWS[1]: side_of(last["pcrd"], PCR_BAND), ROWS[2]: side_of(last["pcrd"], PCR_BAND),
             ROWS[3]: lean.pop("raw", None), ROWS[4]: None}
     for r in out:
@@ -725,26 +809,26 @@ def _size_hour(ih, code: str, last) -> str:
 ROW_INFO = {
     ROWS[0]: ("reads the last 60 min · 12 × 5-min bars · 3 zones", [
         ("Reads", "the last 60 minutes = 12 five-minute bars of the chosen expiry: ATM (ATM ±1 strike, calls and "
-                  "puts), OTM calls (2–6 strikes above), OTM puts (2–6 below)."),
-        ("Who", "OI × IV, not premium (premium just follows the index): OI ↑ IV ↑ buyers adding · OI ↑ IV ↓ "
-                "writers adding · OI ↓ IV ↑ writers covering · OI ↓ IV ↓ buyers exiting · OI moves but IV "
-                "flat = QUIET add / cut. Under 1% of the zone's OI = no read; no model IV = no read."),
-        ("IV", "this page's own model IV only. The IV change is taken AGAINST its usual change at that hour "
-               "and days-left (model IV drifts up through the afternoon), and 'moved' means at least half "
-               "the usual wobble at that days-left (0.07 vol pts at 8+ days … 0.37 on expiry day)."),
-        ("Net", f"contracts helping the index up minus pushing it down, as a share of the zones' OI; under "
-                f"{NET_BAND * 100:.0f}% = FLAT. Calls: buyers adding / writers covering help up. Puts: writers "
-                "adding / buyers exiting help up."),
+                  "puts), OTM calls (the next 2 above), OTM puts (the next 2 below). Nifty and Fin Nifty: round 100 strikes "
+                  "only, Midcap: 50s. Bank Nifty: every 100, OTM = strikes 2–6 away."),
+        ("Side", f"puts added minus calls added, as a share of the zones' OI: {NET_BAND * 100:.0f}%+ → LONG, "
+                 f"−{NET_BAND * 100:.0f}% → SHORT, else FLAT (Bank Nifty and Midcap {NET_BAND * 40:g}%, Fin Nifty {NET_BAND * 50:g}%: their monthly options "
+                 "add less in an hour); contracts closed count the other way. The same rule as Rest of "
+                 "today. Until 30 Dec 2026 it used option volatility, which rises on a fall whoever trades, and "
+                 "read LONG on falls."),
+        ("Words", "OI × the option's own price: OI ↑ price ↑ long build-up · OI ↑ price ↓ short build-up · OI ↓ price ↑ "
+                  "short covering · OI ↓ price ↓ long unwinding. They do not set the stance: the option's price "
+                  "follows the index, and time decay lowers it when nothing happens."),
         ("When", f"from {FULL_HOUR}; re-read every 5-min bar; a new side counts after 2 bars (10 min)."),
-        ("History", "the same net-flow side on earlier sessions, checks every 15 min 09:45–14:30 → the index "
+        ("History", "the same side on earlier sessions, checks every 15 min 09:45–14:30 → the index "
                     "over the next 120 min; this page's chain log Jun–Dec 2026, 4 indices pooled."),
-        ("Measured", "40–55 in 100 for every read, rank corr −0.03 — no edge (the strongest bucket went the "
-                     "other way)."),
+        ("Measured", "30 Dec 2026: the next 2 h rose 50 in 100 after LONG, 44 after SHORT, 48 any time — no edge. It "
+                     "mostly repeats what the index just did."),
         ("Size", "ATM IV and last hour's pace together → the usual 1 h / 2 h move for this index."),
     ]),
     ROWS[1]: ("reads positions since yesterday's close · 3 zones", [
-        ("Reads", "each zone's OI vs yesterday's close and IV vs the session's first reading → who added / "
-                  "cut; puts − calls added as a share of the zones' OI."),
+        ("Reads", "each zone's OI and price vs yesterday's close; "
+                  "puts − calls added as a share of the zones' OI."),
         ("Side", f"puts added more by {PCR_BAND * 100:.0f}%+ → LONG (put writers building support), calls added "
                  "more → SHORT (a cap above), else FLAT."),
         ("History", "same tilt at the same 15-min time (09:45–14:30) on earlier sessions → the move to the "
@@ -793,7 +877,7 @@ def _expiry_line(L: dict) -> str:
         r = bo.iloc[-1]
         s += (f" · other expiry {dt.date.fromisoformat(L['other']):%d %b}: day's puts − calls "
               + _side_txt(r["pcrd"], PCR_BAND, "puts more", "calls more")
-              + (f", last hour {zone_text(r, '60')}" if np.isfinite(r.get("flow60", np.nan)) else ""))
+              + (f", last hour {zone_text(r, '60')}" if np.isfinite(r.get("pcr60", np.nan)) else ""))
     return s
 
 
@@ -827,7 +911,7 @@ def render(st, code: str, day: dt.date, last_t=None, upto: str | None = None,
            now: dt.datetime | None = None) -> None:
     h = history()
     rows, L = rows_for(code, day, h, upto)
-    st.markdown("**Options outlook by horizon** — who is buying / writing calls and puts now, and what "
+    st.markdown("**Options outlook by horizon** — calls and puts opened or closed now, and what "
                 "history did after the same read", help=HELP)
     st.caption(_expiry_line(L))
     pop = getattr(st, "popover", None)
@@ -867,24 +951,22 @@ def render(st, code: str, day: dt.date, last_t=None, upto: str | None = None,
 
 
 HELP = (
-    "**Who traded = OI × IV, not premium.** A call's premium rises when the index rises whoever "
-    "trades, so premium-based 'buyers / writers' mostly re-label the candle. IV takes the index out: "
-    "OI ↑ + IV ↑ buyers adding, OI ↑ + IV ↓ writers adding, OI ↓ + IV ↑ writers covering, OI ↓ + IV ↓ "
-    "buyers exiting, OI moving with IV flat = quiet (positions built or closed without the price of "
-    "risk moving).\n\n"
+    "**The side = puts added minus calls added** (more puts = LONG, more calls = SHORT), in every row that reads the "
+    "live chain. It treats new contracts as written ones; nobody publishes who traded, and every contract has a "
+    "buyer and a writer. The words beside it are the standard four, OI × the option's own price. Until 30 Dec 2026 "
+    "the 1–2 hour row used option volatility instead and read LONG on falls.\n\n"
     "**Which expiry.** The nearest (Nifty's weekly; Bank / Fin / Midcap are monthly only). On its "
     "expiry day the next expiry is read — the expiring one's OI empties as positions close and expire. "
     "The day before expiry the next one is shown alongside.\n\n"
     "**Audit 21 Dec 2026 (fixed before trusting any row):** this page's model IV DRIFTS up through the "
-    "afternoon, so IV changes are now taken against their usual change at that hour and days-left; the "
-    "'IV moved' line scales with days-left (a fixed line read 10% quiet on expiry day, 52% at 8+ days); "
+    "afternoon; "
     "NSE's spot-priced IV is never mixed in; prices are the bid/ask mid when tight; thin logged "
     "sessions are left out; a missing log day is never taken as an overnight gap; the straddle record "
     "counts expiries, not days. 336 of the 432 history sessions are imported Fyers chains, 96 live "
     "NSE (24 dates): the 1–2 h and rest-of-day nulls held on the live days alone; too few live days "
     "to test tonight's gap separately.\n\n"
-    "**Measured 21 Dec 2026 (432 sessions, 4 indices, this page's chain log):** options flow does "
-    "not call the next 1–2 hours (40–55 in 100, rank corr −0.03), nor tonight's gap (53–59 in 100). "
+    "**Measured (this page's chain log, 4 indices):** options positions do "
+    "not call the next 1–2 hours (44–50 in 100, 30 Dec 2026), nor tonight's gap (53–59 in 100). "
     "The day's put − call additions vs the rest of the day: rank corr 0.10 but unstable between "
     "halves — a lean at most. What options DO tell: the SIZE — ATM IV with last hour's pace sizes the "
     "next hour; the straddle held the expiry close 64 in 100 [53–76] over 38 expiries. Stances are descriptions; nothing here "

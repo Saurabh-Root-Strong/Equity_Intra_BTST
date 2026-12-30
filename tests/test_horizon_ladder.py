@@ -4,6 +4,7 @@ import re
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from eqbtst import fut_outlook as fo
 from eqbtst import half_hour as hh
@@ -12,6 +13,10 @@ from eqbtst import opt_outlook as oo
 
 DAY = dt.date(2026, 12, 18)
 G = {g.w: g for g in hl.RUNGS}
+
+
+def _plain(h):
+    return re.sub("<[^>]+>", "", h)
 
 
 def T(hm):
@@ -83,7 +88,7 @@ def test_gaps_and_broken_input_never_name_a_side():
 
 def _opt(flow, mins, last):
     t = pd.date_range(end=T(last), periods=len(flow), freq="5min")
-    b = pd.DataFrame({"bar": t, "hm": t.strftime("%H:%M"), "flow60": flow, "nr": 1.0, "mins": float(mins),
+    b = pd.DataFrame({"bar": t, "hm": t.strftime("%H:%M"), "pcr60": flow, "nr": 1.0, "mins": float(mins),
                       "bar0": t - pd.Timedelta(minutes=mins)})
     for z, s in oo.ZS:
         b[f"{z}_{s}_s60"], b[f"{z}_{s}_d60"] = "SB", 1200.0
@@ -131,7 +136,8 @@ def test_an_unconfirmed_turn_is_announced_and_does_not_count():
     r = hl.fut_read(_L(21, px), G[3])
     c = hl.stance_cell(r, False)
     assert r["stance"] == "LONG" and "reading SHORT since 11:00 — not confirmed yet (counts at 11:05 if it holds)" in c
-    assert "not confirmed" not in hl.stance_cell(r, True)                                     # the session is over
+    c = hl.stance_cell(r, True)                          # the log ended: it can never be confirmed, so it is drawn pale
+    assert "not confirmed yet" not in c and "last check only, not confirmed" in c and fo.LIGHT_CSS["SHORT"][0] in c
     rows = [(G[36], r, hl._blank("x"))]
     h = hl.table(rows, T("14:19"), [(T("14:19"), 25000.0)], {})
     assert "market closes in 71 min" in h and "not confirmed yet" in h                        # live: the turn is announced
@@ -169,8 +175,9 @@ def test_rows_on_the_same_data_say_so():
 
 
 def test_net_text_never_prints_the_line_for_a_flat_read():
-    assert hl.net_text(-0.0496, 0.05) == "options net -4.96% (a side needs ±5.0%)"
-    assert hl.net_text(0.046, 0.03) == "options net +4.6% (a side needs ±3.0%)"
+    assert _plain(hl.net_text(-0.0496, 0.05)) == "calls ahead 4.96% · needs 5.0% · Neutral"
+    assert _plain(hl.net_text(0.046, 0.03)) == "puts ahead 4.6% · needs 3.0% · Bullish"
+    assert _plain(hl.net_text(-0.03, 0.03)) == "calls ahead 3.00% · needs 3.0% · Bearish"            # on the line = a side
 
 
 # ── audit, 25 Dec 2026 ──────────────────────────────────────────────────────────────────────
@@ -249,14 +256,14 @@ def test_three_longer_rows_are_the_main_tables_rows():
     assert "\n" not in h and h.count("class='ldcard'") == 3 and "opacity:.45" not in h
     assert "12:20 to the close" in h and "short build-up · futures -120 pts, OI +9,000 since yesterday" in h
     assert "close-strength 0.69 = strong (near the strong / mid line" in h and "if it closed now" in h
-    assert "puts − calls added -2.0% (a side needs ±5.0%)" in h and "backed until Aug 2026" in h
+    assert "calls ahead 2.0% · needs 5.0% · " in h and "Neutral" in h and "backed until Aug 2026" in h
     assert "Since Mon 14 Dec close: <b" in h and "▼ 150 pts" in h and "5 sessions" in h     # from that day's close
     assert "reading DCM&#x27;s options" in h or "reading DCM's options" in h                  # no stance yet: says why
 
 
 def test_after_the_close_rest_of_today_says_market_closed():
     far, h = _far("15:29")
-    assert [x.over for x in far] == [True, False, False] and "if it closed now" not in h
+    assert [x.over for x in far] == [True, True, False] and "if it closed now" not in h
     cut = h.index("<b>Tonight")
     assert "market closed" in h[:cut] and "market closed" not in h[cut:] and "opacity:.45" not in h
 
@@ -381,3 +388,128 @@ def test_the_index_price_sits_just_above_the_table(monkeypatch):
     st2 = _St()
     hl.render(st2, "NIFTY", DAY, [], above=lambda: 1 / 0)
     assert any("<table" in x for x in st2.out)
+
+
+def test_tomorrow_morning_line_only_late_in_the_day_and_only_where_measured():
+    """User, 30 Dec 2026: do the last 1-2 hours say where the next morning goes? Measured: a coin flip."""
+    assert hl.morning_text(G[12], T("14:29")) == "" and hl.morning_text(G[12], None) == ""
+    s = hl.morning_text(G[12], T("15:30"))
+    assert "52 in 100 (futures) / 50 (options)" in s and "coin flip" in s
+    assert hl.morning_text(G[36], T("15:30")) == "" and hl.morning_text(G[48], T("15:30")) == ""
+
+
+def _late(sides, last, first="15:05"):
+    t = list(pd.date_range(f"{DAY} {first}", periods=len(sides), freq="5min"))
+    tr = fo.track(t, sides, T(last))
+    return {"stance": fo.SIDE_NAME[tr["side"]], "track": tr, "now": "x", "bar0": None}
+
+
+def test_a_turn_first_read_at_the_close_is_pale_and_names_the_confirmed_one():
+    """User, 30 Dec 2026: 29 Dec 15:30 read LONG once; the row stayed a solid SHORT."""
+    r = _late([-1, -1, -1, -1, 0, 1], "15:30")
+    for over in (True, False):                                   # nothing after 15:30 can confirm it, open or shut
+        c = hl.stance_cell(r, over)
+        assert fo.LIGHT_CSS["LONG"][0] in c and "▲ LONG" in c and "#d32f2f" not in c
+        assert "last check only, not confirmed" in c and "confirmed: SHORT since 15:05" in c and "counts at" not in c
+    assert r["stance"] == "SHORT"                                # what other parts read is untouched
+    path = [(T("15:05"), 25000.0), (T("15:29"), 25050.0)]
+    assert "against the SHORT call" in hl.since_cell(r, path, True)
+    for sides, name in (([1, 1, 1, 1, 1, -1], "SHORT"), ([1, 1, 1, 1, 1, 0], "FLAT")):
+        assert fo.last_only(_late(sides, "15:30"), True) == name
+
+
+def test_pale_only_when_the_second_check_cannot_come():
+    live = _late([-1, -1, -1, 1], "14:20", "14:05")               # 14:25 can still confirm it
+    assert fo.last_only(live) is None and "not confirmed yet" in hl.stance_cell(live, False)
+    assert fo.last_only(live, True) == "LONG"                    # the log ended there
+    assert fo.last_only(_late([-1, -1, -1, 1], "15:25", "15:10")) is None        # 15:30 is still a check
+    assert fo.last_only(_late([-1, -1, 1, 1], "15:30", "15:15"), True) is None  # two in a row: confirmed, solid
+    t = list(pd.date_range(f"{DAY} 15:15", periods=4, freq="5min"))                   # unread last check says nothing
+    assert fo.last_only({"stance": None, "track": fo.track(t, [-1, -1, -1, None], T("15:30"))}, True) is None
+    assert fo.last_only({"stance": None, "track": None}, True) is None
+    r = _late([-1, -1, -1, 1], "15:30", "15:15")
+    assert fo.last_only({**r, "raw": True}, True) is None and fo.last_only({**r, "stance": "LONG"}, True) is None
+
+
+# ── audit 30 Dec 2026 ───────────────────────────────────────────────────────────────────────
+def test_a_check_is_finished_only_when_a_reading_at_its_end_is_in():
+    """In a check's last minute the page called a turn confirmed that the bar's last reading then undid."""
+    t = list(pd.date_range(f"{DAY} 11:00", periods=4, freq="5min"))
+    early = fo.track(t, [1, 1, -1, -1], pd.Timestamp(f"{DAY} 11:14:20"))
+    assert early["side"] == 1 and early["pending"][0] == -1
+    done = fo.track(t, [1, 1, -1, -1], pd.Timestamp(f"{DAY} 11:15:00"))
+    assert done["side"] == -1 and done["since"] == T("11:15")
+    assert not fo.complete(T("11:15"), pd.Timestamp(f"{DAY} 11:14:59")) and fo.complete(T("15:30"), pd.Timestamp(f"{DAY} 15:29:02"))
+    assert not fo.complete(T("15:30"), pd.Timestamp(f"{DAY} 15:28:59"))
+
+
+def test_monthly_indices_have_their_own_no_side_line():
+    b = _opt([.02] * 5, 60, "11:00")
+    assert hl.opt_read(b, G[12])["stance"] == "FLAT"                                          # Nifty: 3%
+    for code, need in (("BANKNIFTY", "1.2%"), ("MIDCPNIFTY", "1.2%"), ("FINNIFTY", "1.5%")):
+        r = hl.opt_read(b.assign(ls=oo.line_scale(code)), G[12])
+        assert r["stance"] == "LONG" and f"needs {need}" in r["now"], code
+    assert oo.line_scale("NIFTY") == 1.0 and set(oo.LINE_BY_INDEX) == set(fo.CODES)
+
+
+@pytest.mark.parametrize("line", [0.0048, 0.006, 0.0325, 0.0375, 0.012])
+def test_net_text_number_always_sits_on_its_side_of_the_line(line):
+    for v in (line - 1e-5, line, line + 1e-5, line + 1e-4, line - 1e-4):
+        m = re.match(r"puts ahead ([\d.]+)% · needs ([\d.]+)% · (\w+)", _plain(hl.net_text(v, line)))
+        assert (float(m[1]) >= float(m[2])) == (m[3] == "Bullish") == (v >= line), (v, m[0])
+
+
+# ── ATM side / OTM side on hover, and a thin chain (user, 30 Dec 2026) ──────────────────────
+_Z = {"zoi": 10_000.0, "a": 25_100.0, "step": 100.0, "far": 3, "atm_c_d60": 300.0, "atm_p_d60": 100.0, "oc_c_d60": 50.0,
+      "op_p_d60": 160.0, "atm_c_oi": 4_000.0, "atm_p_oi": 2_000.0, "oc_c_oi": 2_500.0, "op_p_oi": 1_500.0}
+_V = (100 - 300 + 160 - 50) / 10_000
+
+
+def test_the_cell_shows_the_atm_side_and_the_otm_side_total_on_hover():
+    h = hl.opt_lines(_Z, False, _V, 0.012, "since 13:20")
+    assert "\n" not in h
+    rows = [_plain(x) for x in h.split("</div>")[:2]]
+    assert "Total →" not in h and "Total: calls ahead" in h
+    assert rows == ["ATM side → calls ahead 3.3% | Bearish", "OTM side → puts ahead 2.8% | Bullish"]
+    tip = hl.split_tip(hl._split(_Z, False, 0.012), _V, "since 13:20")
+    assert "ATM side (25,000 · 25,100 · 25,200): calls +300, puts +100 = calls ahead 200 of 6,000 open, needs 1.2%" in tip
+    assert "OTM side (calls 25,300 · 25,400, puts 24,800 · 24,900): calls +50, puts +160 = puts ahead 110 of 4,000 open, needs 1.2%" in tip
+    assert "Total: calls ahead 90 of 10,000 open = 0.90%, needs 1.2%: too small now, Neutral." in tip and "opposite ways" in tip
+    moved = hl.split_tip(hl._split({**_Z, "a": 25_000.0}, False, 0.012), _V, "since 13:20")
+    assert "24,900 · 25,000 · 25,100" in moved and "ATM is now 25,000" in moved               # follows the index
+    bank = hl.split_tip(hl._split({**_Z, "a": 62_600.0, "far": 6}, False, 0.012), _V, "since 13:20")
+    assert "calls 62,800 to 63,200, puts 62,000 to 62,400" in bank
+    for bad in ({}, {**_Z, "zoi": 0.0}, {**_Z, "oc_c_d60": float("nan")}, {**_Z, "a": None}):
+        assert _plain(hl.opt_lines(bad, False, _V, 0.012, "x")).startswith("calls ahead")      # the total alone
+    assert "no open contracts" in hl.opt_lines({**_Z, "oc_c_oi": 0.0, "op_p_oi": 0.0}, False, _V, 0.012, "x")
+
+
+def test_the_total_never_takes_a_side_both_sides_lack():
+    rng = np.random.default_rng(0)
+    word = lambda t: _plain(t).split("| ")[-1]                                               # noqa: E731
+    for i in range(400):
+        n = rng.integers(20, 400 if i % 2 else 40_000, 4).astype(float)
+        d = np.round(rng.normal(0, .03, 4) * n)
+        r = {**_Z, "zoi": n.sum(), **dict(zip(("atm_c_oi", "atm_p_oi", "oc_c_oi", "op_p_oi"), n)),
+             **dict(zip(("atm_c_d60", "atm_p_d60", "oc_c_d60", "op_p_d60"), d))}
+        v = (d[1] + d[3] - d[0] - d[2]) / n.sum()
+        a, o = map(word, hl.opt_lines(r, False, v, 0.012, "x").split("</div>")[:2])
+        t = _plain(hl.net_text(v, 0.012, n.sum())).split("· ")[-1]
+        assert t == "Neutral" or t in (a, o), (a, o, t)
+
+
+def test_a_thin_chain_needs_contracts_not_a_share():
+    b = _opt([-.02] * 5, 60, "11:00").assign(ls=0.5)
+    thin, full = hl.opt_read(b.assign(zoi=200.0), G[12]), hl.opt_read(b.assign(zoi=20_000.0), G[12])
+    assert thin["stance"] == "FLAT" and _plain(thin["now"]) == "calls ahead 4 contracts · needs 50 · Neutral"
+    assert full["stance"] == "SHORT" and "needs 1.5%" in full["now"]
+    assert "SHORT" not in hh.opt_checks(b.assign(zoi=200.0), 0.015, "00:00")                  # the card says the same
+    assert oo.least(0.03, float("nan")) == 0.03 and oo.least(0.03, 0.0) == 0.03
+
+
+def test_the_day_rows_name_the_line_they_use():
+    r = {k.replace("_d60", "_dd"): v for k, v in _Z.items()} | {"zoi": 200.0}
+    h = hl.opt_lines(r, True, -0.45, oo.PCR_BAND, "since yesterday's close")
+    assert "needs 5%" in h and "needs" not in _plain(h) and "Bearish" in h and "50 contracts" not in h
+    thin = hl.opt_lines({**_Z, "zoi": 200.0, "atm_c_oi": 60., "atm_p_oi": 60., "oc_c_oi": 40., "op_p_oi": 40.}, False, -0.1, 0.012, "x")
+    assert "needs 50 contracts" in thin and "of 120 open, needs 30" in thin and "of 80 open, needs 20" in thin and "needs" not in _plain(thin)

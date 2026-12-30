@@ -9,10 +9,10 @@ WHAT EACH ROW READS (5-min bars, the bucket summed from its stocks — this page
   Six short rows   (15–30 min … 4–5 h) a row looks back as far as it looks ahead: 15 / 30 / 60 / 120 / 180 / 240
                    min. The three longest start after an hour and read from the first check until their window
                    is full. futures: the bucket's stock futures over that time — OI change in ₹ Cr (all months) x
-                   the bucket's index-weighted futures price move. options: the change of the buyer/writer read
-                   (bullish − bearish ₹ Cr, option_positioning, OI x IV) as a share of the bucket's option book.
+                   the bucket's index-weighted futures price move. options: puts added minus calls added over
+                   that time, as a share of the bucket's option book (Index F&O's rule since 30 Dec 2026).
   Rest of today    futures: the day so far vs yesterday's close (same two numbers).
-                   options: puts − calls added since yesterday (₹ notional), share of the book.
+                   options: the same puts − calls, since yesterday's close.
   Tonight (BTST)   futures: the bucket's close-strength (where its futures price sits in the day's
                    range). options: puts − calls added, held into the close.
   Next 1–2 days    DCM's per-stock 5-session words (the board's Fut 1–2d / Opt 1–2d), weighted by
@@ -47,6 +47,21 @@ window, 95% range resampling whole dates). 'Standing' = that call still unbroken
   4–5 h       13 / 19       1.6 / 3.8     13 / 6      56, +11.1 [−1.8, +26.0]       54, +10.2 [−1.7, +26.1]
 No edge in any row: every range holds zero. The long rows' plus is the LONG calls' alone (+8..+20 bp, SHORT −4..+4):
 the index drifted up after late mornings in this period. No bucket stands out.
+CHANGED 30 Dec 2026, options in the six short rows: puts − calls added replaced the buyer/writer read (OI x IV), whose
+columns above are the OLD rule's. On a fall IV rises, so calls being written read as calls being bought: LONG on falls.
+Same sessions (4 indices, 43 dates from 15 Oct, stock expiry days left out), per window looked back:
+              FLAT  turns a day  standing   side = the index's move over the look-back   after an index fall >= 0.25%
+                                             new (old), in 100                            LONG / SHORT new (old)
+  15–30 min    20     7.8          65          56 (45)                                      20 / 61 (47 / 25)
+  30 min–1 h   23     5.8          43          60 (44)                                      17 / 60 (40 / 29)
+  1–2 h        23     3.6          29          66 (41)                                      13 / 60 (41 / 27)
+  2–3 h        22     2.3          15          70 (44)                                      11 / 65 (42 / 27)
+  3–4 h        21     1.8          13          71 (44)                                      11 / 65 (43 / 28)
+  4–5 h        20     1.4          19          72 (44)                                      11 / 69 (44 / 29)
+Forecast: still none. Next window's hit rate 49–52 in 100, every range holds zero (1–2 h −1.1 bp [−4.9, +2.4]). It
+describes the index's own move, so futures and options agreeing is one signal, not two. The rupees are at the current
+share price: price alone, or a stock whose first reading comes late, moved the share by 0.3% at most and never turned a
+LONG into a SHORT (0.7% of checks differ by a FLAT).
 """
 from __future__ import annotations
 
@@ -57,6 +72,7 @@ import pandas as pd
 
 from . import fut_outlook as fo
 from . import half_hour as hh
+from . import bucket_sides as bs
 from . import horizon_ladder as hl
 from . import oi_levels as olv
 
@@ -76,15 +92,15 @@ F60_OI = 0.0012           # 60-min futures OI change under 0.12% of the bucket's
                           # (index_mgmt.BFUT_OI_FLOOR 0.03% per 15 min, x 4)
 FDAY_OI = 0.001           # the day's futures OI change under 0.1% = no side (Index F&O: OI_MIN)
 PX_FLOOR = 0.02           # futures price moved under 0.02 points of % = no side (index_mgmt.BFUT_PX_FLOOR)
-O60_BAND = 0.001          # 60-min buyer/writer change under 0.1% of the option book = FLAT (25th pct)
+O60_BAND = 0.0015         # puts − calls added in 60 min under 0.15% of the option book = FLAT (25th pct)
 ODAY_BAND = 0.006         # puts − calls added under 0.6% of the option book = FLAT (25th pct)
 # The other look-backs (15 min to 4 h; 24 and 26 Dec 2026), set the same way — from the SPREAD of the reads, before any
 # outcome: the median OI change grows in line with the time, the price move with its square root, and the options
 # line is each window's own 25th percentile. By minutes looked back only, so two rows that compare the same two
-# moments cannot disagree. FLAT 13–22 in 100 in every row.
+# moments cannot disagree. FLAT 13–23 in 100 in every row.
 LINE_MIN = (15, 30, 60, 120, 180, 240)
 PX_LINE = (0.010, 0.014, PX_FLOOR, 0.028, 0.035, 0.040)
-OPT_LINE = (0.0006, 0.00075, O60_BAND, 0.0013, 0.0015, 0.0017)
+OPT_LINE = (0.0005, 0.0009, O60_BAND, 0.0027, 0.0038, 0.0048)       # 30 Dec 2026: puts − calls
 
 
 def oi_line(mins):
@@ -146,16 +162,12 @@ def option_book(book: dict, mem: list) -> float:
 
 
 def readings(book: dict, mem: list, weights: dict, tape: list | None = None) -> pd.DataFrame:
-    """Per reading (union of the logs' times, each series carried forward): lvl, gross, px, cp,
-    onet, ix — and which series were READ at that time (r_* = 1)."""
+    """Per reading (union of the logs' times, each series carried forward): lvl, gross, px, cp, ix — and which series were READ at that time (r_* = 1)."""
     from . import index_mgmt as im
     parts = dict(_fut_parts(book.get("ser") or {}, mem, weights))
     cp = im._bucket_sum(book.get("cp"), mem)
     if len(cp):
         parts["cp"] = cp
-    net, _q = im._bucket_quad(book, mem)
-    if net is not None and net.notna().any():
-        parts["onet"] = net.dropna()
     if tape:
         ix = pd.Series({pd.Timestamp(e["t"]): float(e["last"]) for e in tape if e.get("last")})
         if len(ix):
@@ -279,23 +291,23 @@ def side_clr(x) -> int | None:
 
 
 def opt_reads(b: pd.DataFrame, obook: float) -> pd.DataFrame:
-    """Option shares of the book: o<min> = the buyer/writer change over each window (_at = the bar it is compared
-    with), oday = puts − calls added."""
+    """Puts minus calls added, as a share of the book: o<min> = over each window (_at = the bar it is compared with),
+    oday = since yesterday's close."""
     b = b.copy()
     for W in WINDOWS.values():
         k = W["o"]
         b[k], b[f"{k}_at"] = np.nan, -1
-        if "onet" in b and obook > 0:
-            seen = b["n_onet"].fillna(0) > 0
+        if "cp" in b and obook > 0:
+            seen = b["n_cp"].fillna(0) > 0
             b[f"{k}_at"] = at = _against(seen, W["n"], W["mn"])
-            b[k] = _change(b["onet"], seen, at) / obook
+            b[k] = -_change(b["cp"], seen, at) / obook
     b["oday"] = (-b["cp"] / obook) if "cp" in b and obook > 0 else np.nan
     return b
 
 
 # ── the rows ─────────────────────────────────────────────────────────────────────────────────
-# In 100 confirmed calls, how many still stood unbroken when the row's window began (futures, options), 26 Dec 2026
-KEPT = ((55, 51), (37, 30), (20, 15), (11, 5), (10, 5), (13, 6))
+# In 100 confirmed calls, how many still stood unbroken when the row's window began (futures, options), 26 / 30 Dec 2026
+KEPT = ((55, 65), (37, 43), (20, 29), (11, 15), (10, 13), (13, 19))
 WINDOWS = {g.name: dict(rung=g._replace(kept=k), n=g.w, mn=g.mn, mins=g.w * BAR, f=f"f{g.w * BAR}", o=f"o{g.w * BAR}")
            for g, k in zip(hl.RUNGS, KEPT)}
 HALF = hl.RUNGS[1].name
@@ -347,9 +359,37 @@ def _ftxt(word: str, dl: float, dp: float) -> str:
     return f"{word} · futures " + f"{dp:+.2f}%".replace("-", "−") + f", OI {_rs(dl)}"
 
 
-def _otxt(what: str, cr: float, share: float, band: float) -> str:
-    """'buyer/writer read −₹120 Cr, −0.35% of the option book (a side needs ±0.10%)'."""
-    return f"{what} {_rs(cr)}, {_pp(share, 2)} of the option book (a side needs ±{band * 100:.2f}%)"
+def _ahead(share: float, band: float) -> str:
+    """'calls ahead 0.85% | Bearish'; decimals grow until the number shown sits on its side of the line."""
+    v, k, line = abs(share) * 100, 2, round(band * 100, 2)
+    while k < 5 and (round(v, k) >= line) != (abs(share) >= band):
+        k, line = k + 1, round(band * 100, 3)
+    who = "puts ahead" if share > 0 else "calls ahead" if share < 0 else "puts and calls even"
+    return f"{who} {v:.{k}f}% | {hl.side_word(_side(share, band))}"
+
+
+def _otxt(share: float, band: float, q: dict | None = None) -> str:
+    """The options cell, as on Index F&O (user, 30 Dec 2026): ATM side and OTM side; the total, which sets the stance, the
+    'needs' lines and the rupees on hover. q = bucket_sides.read(); without it the total alone."""
+    word = {1: "Bullish.", -1: "Bearish."}.get(_side(share, band), "too small now, Neutral.")
+    total = (f"Total, all strikes: {_ahead(share, band).split(' | ')[0]} of the stocks' whole option book, needs "
+             f"{band * 100:.3g}%: {word}")
+    if not q:
+        return hl.hover(f"Total → {_ahead(share, band)}", total + "\nThe ATM and OTM sides are not readable right now.\n"
+                        + hl._RULE[0])
+    line, rows, tip = band * bs.SIDE_LINE, [], []
+    for k, name, what in (("atm", "ATM side", "each stock's nearest strike and 1 either side"),
+                          ("otm", "OTM side", "next 2 calls above, next 2 puts below")):
+        net, own = q[k]
+        rows.append(f"{name} → {_ahead(net / own, line)}")
+        tip.append(f"{name} ({what}): calls {_rs(q['legs'][k, 'C'])}, puts {_rs(q['legs'][k, 'P'])} = "
+                   f"{_ahead(net / own, line).split(' | ')[0]} of ₹{own:,.0f} Cr open, needs {line * 100:.3g}%")
+    when = f"{q['t0']:%H:%M} to {q['t1']:%H:%M}" if q["t0"] is not None else f"since yesterday's close, read at {q['t1']:%H:%M}"
+    tip = "\n".join([f"New calls against new puts, {when} (strikes are saved about every 10 minutes).", "", *tip, total, "",
+                     "The total sets the stance. It is newer and also holds far and in-the-money strikes, so it can differ "
+                     f"from both sides. Stocks read: {q['n']} of {q['of']}.", hl._RULE[0]])
+    return (f"<div title='{fo._tip(tip)}' style='cursor:help'><div>{rows[0]}</div>"
+            f"<div><span style='{hl._DOT}'>{rows[1]}</span></div></div>")
 
 
 def _track(b: pd.DataFrame, mask, sides: list, now) -> dict | None:
@@ -358,7 +398,7 @@ def _track(b: pd.DataFrame, mask, sides: list, now) -> dict | None:
     return fo.track(list(b.loc[mask, "bar"]), [s for s, m in zip(sides, mask) if m], now)
 
 
-NO_QUADS = "no buyer/writer read for this bucket yet"
+NO_OPT = "no option readings for this bucket"
 
 
 def _off(now: str) -> dict:
@@ -381,10 +421,11 @@ def window_half(b: pd.DataFrame, k: str, sides: list, now, wait: str, txt) -> di
 
 def bucket_rows(b: pd.DataFrame, book: dict, mem: list, now, closed: bool,
                 words: dict | None, hist: dict | None, role: str, expiry: bool = False,
-                ended: str | None = None) -> list:
+                ended: str | None = None, sides_at=None) -> list:
     """[{h, fut: row, opt: row}] for one bucket, in ORDER — a row is horizon_ladder's shape (stance, track, now,
     bar0; held = what earlier days did, for the card). `ended` = the time a finished session's log stopped
     short of the close (its reads are as of then). Never raises."""
+    sides_at = sides_at or (lambda mins: None)               # bucket_sides.reader: the ATM and OTM sides of the cell
     out = []
     hm = pd.Timestamp(now).strftime("%H:%M") if now is not None else ""
     last = b.iloc[-1] if len(b) else None
@@ -412,10 +453,10 @@ def bucket_rows(b: pd.DataFrame, book: dict, mem: list, now, closed: bool,
 
     def option_day(raw):
         if last is None or "cp" not in b or not np.isfinite(last.get("oday", np.nan)):
-            return _off("no option readings for this bucket")
+            return _off(NO_OPT)
         sides = [_side(x, ODAY_BAND) if k else None for x, k in zip(b["oday"], seen("n_cp"))]
         return day_half(_side(last["oday"], ODAY_BAND), sides, b["oday"].notna(),
-                        _otxt("puts − calls added", -last["cp"], last["oday"], ODAY_BAND), "oday", raw)
+                        _otxt(last["oday"], ODAY_BAND, sides_at(None)), "oday", raw)
 
     for h in ORDER:
         fut = opt = None
@@ -430,15 +471,15 @@ def bucket_rows(b: pd.DataFrame, book: dict, mem: list, now, closed: bool,
                     fut = window_half(b, fk, [side_f(s) for s in b[fk]], now, wait("n_lvl", g), lambda: _ftxt(
                         why(last[fk], last[f"{fk}_dl"], last[f"{fk}_dp"], last["gross"], oi_line(m), px_line(m)),
                         last[f"{fk}_dl"], last[f"{fk}_dp"]))
-                if last is None or "onet" not in b:
-                    opt = _off(NO_QUADS)
-                elif not np.isfinite(b[ok]).any() and (b[f"{ok}_at"] >= 0).any() and not seen("n_onet").iloc[-1]:
-                    opt = _off("no buyer/writer reading now (log gap)")
+                if last is None or "cp" not in b or not np.isfinite(last.get("oday", np.nan)):
+                    opt = _off(NO_OPT)
+                elif not np.isfinite(b[ok]).any() and (b[f"{ok}_at"] >= 0).any() and not seen("n_cp").iloc[-1]:
+                    opt = _off("no option reading now (log gap)")
                 else:
                     at = b[f"{ok}_at"].to_numpy()
                     band = opt_line(_mins(at))
-                    opt = window_half(b, ok, [_side(x, w) for x, w in zip(b[ok], band)], now, wait("n_onet", g),
-                                      lambda: _otxt("buyer/writer read", last["onet"] - b["onet"].iloc[int(at[-1])], last[ok], band[-1]))
+                    opt = window_half(b, ok, [_side(x, w) for x, w in zip(b[ok], band)], now, wait("n_cp", g),
+                                      lambda: _otxt(last[ok], band[-1], sides_at(int(_mins(at)[-1]))))
             elif h == ROWS[1]:
                 if last is None or "lvl" not in b:
                     fut = _off("no futures readings for this bucket")
@@ -523,7 +564,8 @@ def dcm_cells(words: dict | None, mem: list) -> tuple:
     for col, up, dn in ((words["fut"], "up", "down"), (words["opt"], "bullish", "bearish")):
         v = vote(col, words.get("weights") or {}, mem)
         out.append({**_off(f"{up} {len(v['up'])}, {dn} {len(v['dn'])}, unclear {len(v['flat'])} stocks · net "
-                           + f"{v['net'] * 100:+.0f}%".replace("-", "−") + f" of weight (a side needs ±{NEXT_VOTE * 100:.0f}%)"),
+                           + f"{v['net'] * 100:+.0f}%".replace("-", "−") + f" of weight (a side needs ±{NEXT_VOTE * 100:.0f}%)"
+                           + (f" · {hl.side_word(v['side'])}" if up == "bullish" and v["side"] is not None else "")),
                     "stance": None if v["side"] is None else fo.SIDE_NAME[v["side"]],
                     "votes": _vote_txt(v, up, dn, words.get("day"))})
     return tuple(out)
@@ -533,8 +575,8 @@ def dcm_cells(words: dict | None, mem: list) -> tuple:
 import threading as _threading
 import time as _time
 
-HIST_COLS = ["code", "d", "role", "bucket", "bar", "hm", "f60", "f30", "fday", "clr", "o60", "o30", "oday",
-             "n_lvl", "n_onet", "n_cp", "n_px", "ix"]
+HIST_COLS = ["code", "d", "role", "bucket", "bar", "hm", "f60", "f30", "fday", "clr", "oday",
+             "n_lvl", "n_cp", "n_px", "ix"]
 AUTO_BUILD = True
 RETRY_S = 300
 _H: dict = {"frame": None, "err": "", "t": 0.0, "day": None, "persist": None}
@@ -1071,16 +1113,23 @@ HELP = (
     "**Now / since** = how far the INDEX (not the bucket) has gone since that stance came on. Hover a row's name "
     "for the checks behind it, and for **Entry zone / Exit zone / SL** (30 min – 1 hour, 1–2 hours, Rest of today): index "
     "levels fixed when a LONG or SHORT comes on and kept until it turns; FLAT shows the live Res / Sup. Hover a stance "
-    "for when it was first read and how often it turned. **Market closes in … min** = the row's "
+    "for when it was first read and how often it turned. A **pale, dashed** stance = the last check of the day read that "
+    "side once; a side counts after 2 checks in a row and the market closed first, so the confirmed one is written under "
+    "it. **Bullish / Bearish / Neutral** in an options cell = the newest check alone; the stance waits for the second. "
+    "**Market closes in … min** = the row's "
     "window starts after today's close or in its last 15 minutes: the stance is live, but it says nothing about trading "
     "time left today.\n\n"
     "**Measured 26 Dec 2026 (42 dates, 4 indices): no row calls the direction.** The index went with the call 50–57 times "
     "in 100, never clear of chance; the long rows' small plus came from LONG calls in a rising period. A long row's "
-    "stance often turns before its window starts: 2–3 hours, still standing 11 in 100 (futures) / 5 (options). Early in the "
+    "stance often turns before its window starts: 2–3 hours, still standing 11 in 100 (futures) / 15 (options). Early in the "
     "day the long rows all read since the open: 'same data as the row above' = one signal, not two.\n\n"
-    "**Options LONG in a short row and SHORT in Rest of today is normal**: the short rows ask who traded (buyers or "
-    "writers), Rest of today counts puts minus calls added.\n\n"
-    "**Zones, measured on 32 dates** (about 6,700 plans): no edge — at the call price the exit came first 47 in 100, "
+    "**The options cell shows the ATM side** (each stock's nearest strike and 1 either side) **and the OTM side** (its next 2 "
+    "calls above, next 2 puts below), each as a % of its own open contracts. The total of all strikes sets the stance; it is "
+    "on hover with the rupees. " "**Options = puts added minus calls added in every row** (since 30 Dec 2026; the short rows used option volatility "
+    "before and read LONG on falls). A short row counts only its own last minutes, Rest of today counts since yesterday's "
+    "close, so the two can differ. It mostly repeats the index: over 1–2 hours it had the index's side 66 times in 100, and "
+    "the index then went its way 51 in 100. Futures and options agreeing is one signal, not two.\n\n"
+    "**Zones, measured on 32 dates** (about 6,700 plans, with the older options rule): no edge — at the call price the exit came first 47 in 100, "
     "the SL 28 (the exit is usually nearer), −0.4 bp on average before costs; waiting for the entry zone did worse. Use "
     "them to size the loss, not as a reason to trade.\n\n"
     "**Live stock-futures OI is provisional**: NSE's live count runs HIGH (audited 22 Dec against NSE's "
@@ -1164,11 +1213,8 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
             b = opt_reads(b, option_book(book, mem))
         # 'on earlier days …' was counted on all months together: not said about one month
         rows = bucket_rows(b, book, mem, now, closed, words, None if snap.get("expiry") else hist, role,
-                           expiry=expiry, ended=ended)
-        if snap.get("expiry"):
-            for r_ in rows:
-                if (r_["opt"] or {}).get("now") == NO_QUADS:
-                    r_["opt"]["now"] = "buyers and writers were not logged per month before 28 Dec 2026"
+                           expiry=expiry, ended=ended, sides_at=bs.reader(
+                               snap.get("oi_tape"), book, mem, now, (snap.get("code"), day, upto, snap.get("expiry"))))
         if not closed:
             try:
                 z = zone_rec(book, mem, tape)
@@ -1385,7 +1431,7 @@ def _table(st, bk: str, mem: list, rows: list, header_bg: str, cards: dict, path
     by = {r["h"]: r for r in rows}
     far = [hl.Far(h, clock, reads, over, by[h]["fut"], by[h]["opt"]) for h, clock, reads, over in (
         (ROWS[1], hl.CLOSED if closed else f"{now:%H:%M} to the close", "reads since yesterday's close", closed),
-        (ROWS[2], "to the next session's open", "futures: place in the day's range · options: OI since yesterday's close", False),
+        (ROWS[2], "to the next session's open", "futures: place in the day's range · options: OI since yesterday's close", closed),
         (ROWS[3], "the next 2 sessions", "reads the last 5 finished sessions (DCM) — today is not in it", False))]
     head = f"<span title='{fo._tip(', '.join(mem))}' style='cursor:help'>{bk} · {len(mem)} stocks</span>"
     st.markdown((bc.BOX_CSS if css else "") + hl.table(short, pd.Timestamp(now), path, cards, far, head,

@@ -893,6 +893,15 @@ def settle(sides: list, k: int = SETTLE) -> list:
     return out
 
 
+def complete(t, now) -> bool:
+    """Is the check labelled t (its bar's END) finished, given the last reading `now`? Only once a reading at or after
+    its end is in. Until 30 Dec 2026 a reading up to a minute early was enough: in that last minute the page called a
+    turn confirmed that the bar's last reading then undid (13% of such views on Index F&O, 18% on Index Management;
+    1% at other times). The day's last check is the exception: no reading comes after 15:30, so 15:29 closes it."""
+    t, now = pd.Timestamp(t), pd.Timestamp(now)
+    return bool(t <= now or (t.hour * 60 + t.minute >= 930 and t - now <= pd.Timedelta(minutes=1)))
+
+
 def track(times: list, sides: list, now=None, k: int = SETTLE, step=None) -> dict | None:
     """Runs of the CONFIRMED stance (see settle()), one entry per check, in SCREEN TIME: every
     time is when the page could first show it, so a later look never rewrites an earlier one.
@@ -903,7 +912,7 @@ def track(times: list, sides: list, now=None, k: int = SETTLE, step=None) -> dic
     check and the first read was dated on another clock. Now:
       * a turn is dated when it was CONFIRMED (the k-th check in a row), the moment it would
         have appeared on screen; the check it was first read on is kept as `read_from`;
-      * only COMPLETE checks (bar end <= the last reading + 1 min) can confirm; the bar still
+      * only COMPLETE checks (see complete()) can confirm; the bar still
         running (1-2 readings can flip it) shows only as `pending`;
       * a run lasts until the next run starts; a session run (step 0) keeps its own last day.
     None = no reading = unknown: it breaks the run and is drawn as a gap.
@@ -917,12 +926,12 @@ def track(times: list, sides: list, now=None, k: int = SETTLE, step=None) -> dic
     if now is None or step <= pd.Timedelta(0):
         nc = len(times)
     else:
-        nc = sum(1 for t in times if t <= end + pd.Timedelta(minutes=1))
+        nc = sum(1 for t in times if complete(t, end))
     # nothing complete yet: the first read counts, dated NOW — its bar's end is still ahead (user, 25 Dec
     # 2026, page rewound to 10:15: 'since 10:20')
     opens = times[0] if nc == 0 else None
     nc = max(nc, 1)
-    # when each read was known; never later than the last reading (a check may close up to a minute early)
+    # when each read was known; never later than the last reading (the 15:30 check closes from 15:29)
     at = [min(times[i], end) if i < nc and opens is None else end for i in range(len(times))]
     conf = settle(sides[:nc], k)
     runs = []                                         # [first index, last index, side]
@@ -1266,10 +1275,40 @@ _TD = "padding:6px 8px;vertical-align:top;border-bottom:1px solid #2a2d34;overfl
 _RIB = {1: "#1e8e3e", -1: "#d32f2f", 0: "#5f6368", None: "#2a2d34"}
 
 
-def stance_html(r: dict, brief: bool = False) -> str:
+# the last check's side when it can no longer be confirmed: the same colours, pale, with a dashed edge
+LIGHT_CSS = {"LONG": ("#c8e6c9", "#1b5e20"), "SHORT": ("#ffcdd2", "#b71c1c"), "FLAT": ("#dfe3e6", "#37474f")}
+
+
+def last_only(r: dict, over: bool = False) -> str | None:
+    """The newest check's side when it differs from the confirmed stance and its second check can never come: it would
+    fall after 15:30, or the session's log has ended (over). None = the confirmed stance stands. User, 30 Dec 2026:
+    29 Dec closed on a first LONG check and the row stayed a solid SHORT. Display only: r['stance'] is not changed."""
+    tr = r.get("track") or {}
+    p = tr.get("pending")
+    if not r.get("stance") or r.get("raw") or tr.get("daily") or tr.get("since") is None or not p:
+        return None
+    if SIDE_NAME.get(tr["side"]) != r["stance"]:               # the cell already follows each check (Tonight from 15:00)
+        return None
+    late = pd.Timestamp(p[2]) > pd.Timestamp(p[1]).normalize() + pd.Timedelta(hours=15, minutes=30)
+    return SIDE_NAME[p[0]] if over or late else None
+
+
+def stance_html(r: dict, brief: bool = False, over: bool = False) -> str:
     """The Stance cell's inside — badge, since / before / turns, the day strip, the backed line.
     ONE builder for the futures table, the options table and the horizon table, so the same
-    row always looks the same. brief = the horizon table's shorter cell (_track_html)."""
+    row always looks the same. brief = the horizon table's shorter cell (_track_html). over = the session is over:
+    a turn still waiting for its second check is drawn pale, with the confirmed stance under it (last_only)."""
+    lite = last_only(r, over)
+    if lite:
+        t0, m = r["track"]["since"], r["track"]["mins"]
+        held = f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m} min"
+        bg_, fg = LIGHT_CSS[lite]
+        small = "<div style='font-size:0.72rem;opacity:.85;margin-top:2px'>"
+        return (f"<span style='background:{bg_};color:{fg};font-weight:700;padding:2px 9px;border-radius:4px;border:1px dashed "
+                f"{fg};display:inline-block;white-space:nowrap'>{STANCE_CSS[lite][1]}</span>"
+                f"{small}last check only, not confirmed</div>{small}confirmed: {r['stance']} since {t0:%H:%M} · {held}</div>")
+    if over and (r.get("track") or {}).get("pending"):
+        r = {**r, "track": {**r["track"], "pending": None}}
     tr = _track_html(r.get("track"), r.get("stance"), brief)
     if not r.get("stance"):
         return f"—{tr}"

@@ -90,7 +90,7 @@ def _call_of(code: str, day: dt.date, upto: str | None = None, cal: dict | None 
         at10 = {e: r for e, r in ((e, _hm_cut(r, RULE["call_at"])) for e, r in full.items()) if r}
         if not at10:
             return {"call": None, "why": f"no options reading by {RULE['call_at']}", "final": True}
-        L = oo.live_read(code, day, at10, cal)
+        L = oo.live_read(code, day, at10, cal, listed=True)      # rod-1 was written on every listed strike
         b = L.get("b")
         if b is None or b.empty:
             return {"call": None, "why": L.get("note") or "no options read", "final": True}

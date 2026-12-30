@@ -76,7 +76,7 @@ def test_option_sides_add_up_and_day_legs_match():
     _rows, cards = _at(_book(), "13:20")
     for h in bh.WINDOWS:
         for c in _lines(cards[h], 1):
-            assert num(c[2]) - num(c[3]) == pytest.approx(num(c[4]), abs=1.01)
+            assert num(c[3]) - num(c[2]) == pytest.approx(num(c[4]), abs=1.01)
     for c in _lines(cards[bh.ROWS[1]], 1):
         assert num(c[2]) - num(c[1]) == pytest.approx(num(c[3]), abs=1.01)
 

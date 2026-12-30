@@ -5,7 +5,7 @@ Each card repeats its row's OWN rule, check by check, so its newest line is what
   Rest of today, futures    nearest contract's price and all live months' OI against yesterday's close
   Tonight, futures          close-strength = (index − day low) ÷ (day high − day low)
   both, options             puts added − calls added since yesterday's close, as a share of the zones' OI.
-                            WHO added is listed but not used by this rule, so the colours follow the
+                            the four words are listed but not used by this rule, so the colours follow the
                             rule: call OI added = red, put OI added = green, whoever added it.
 """
 from __future__ import annotations
@@ -102,22 +102,15 @@ def opt_day(b: pd.DataFrame | None, raw_late: bool) -> str:
     rows = []
     for i in _newest(len(b)):
         r = b.iloc[i]
-        cells = []
-        for z, s in oo.ZS:
-            d, st_ = r[f"{z}_{s}_dd"], r.get(f"{z}_{s}_sd")
-            if not np.isfinite(d):
-                cells.append("—")
-                continue
-            sg = int(np.sign(d)) * (1 if s == "p" else -1)
-            cells.append(f"<span style='color:{hh._C[sg]}'>{(hh._WHO[st_] + ' ') if st_ in hh._WHO else ''}{oo._k(d)}</span>")
+        cells = [hh.zone_cell(r, z, s, "d") for z, s in oo.ZS]
         net = f"<b>{r['pcrd'] * 100:+.1f}%</b>" if np.isfinite(r["pcrd"]) else "—"
         rows.append((hh._when(r["bar"], t), *cells, net, hh._side_cell(sides[i]), hh._side_cell(shown[i])))
     return hh._grid(("Check", *(oo.ZNAME[k] for k in oo.ZS), "Net", "Reading", "Stance shown"), rows)
 
 
 _OPT_RULE = (f"<div><b>OPTIONS</b> · OI added since yesterday's close. More put OI added = LONG (green), more call OI "
-             f"added = SHORT (red). Net = puts − calls; under {oo.PCR_BAND * 100:g}% of the zones' OI = FLAT. Buyers / writers "
-             "are listed but this row's rule does not use them.</div>")
+             f"added = SHORT (red). Net = puts − calls; under {oo.PCR_BAND * 100:g}% of the zones' OI = FLAT. The words "
+             "(OI × the option's own price) do not set the stance.</div>")
 
 
 def today_card(L: dict | None, rows: list | None, b: pd.DataFrame | None, day: dt.date, oi: str = "") -> str:

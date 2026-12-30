@@ -55,7 +55,10 @@ def one_month(row: dict, e: str) -> dict:
         m = _month_quads((row.get("q") or {}).get(s), F, e)
         if m:
             q[s] = m
-    return {"t": row["t"], "d": d, "x": x, "ns": row.get("ns") or {}, "q": q}
+    out = {"t": row["t"], "d": d, "x": x, "ns": row.get("ns") or {}, "q": q}
+    if row.get("o"):                                         # the per-contract record (bucket_sides), when it has one
+        out["o"] = {s: [r for r in rows if r[2] == e] for s, rows in row["o"].items() if s in x}
+    return out
 
 
 _TAPES: dict = {}          # (code, day, expiry) -> [converted readings]; a live log only grows

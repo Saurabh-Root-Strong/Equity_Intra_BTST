@@ -8,16 +8,17 @@ ARE the futures and options outlook tables' rows (same objects, far_rows()); onl
 shortened. The six short rows: a row looks back as far as it looks ahead: 15–30 min reads the last 15 minutes, 30 min–1 h the last 30,
 1–2 h the last 60, 2–3 h the last 120, 3–4 h the last 180, 4–5 h the last 240. The three long rows start after one hour, reading
 from the session's first bar until their window is full (else 3–4 h would first speak at 12:15, minutes
-before its window runs past the close). Same rules as the outlook tables — price × OI, OI × IV by
-zone, a new side after 2 checks in a row — so its 1–2 h stance is the same one.
+before its window runs past the close). Same rules as the outlook tables — price × OI, puts added −
+calls added, a new side after 2 checks in a row — so its 1–2 h stance is the same one.
 
-Two options rows can point opposite ways on the same positions (audit 26 Dec 2026): the six short rows ask WHO traded
-(calls added while IV rises = buyers = up), Rest of today and Tonight count puts − calls added (more calls = a cap =
-down). When both had a side they were opposite 63 in 100 (2,169 checks, 115 dates), and the index followed neither.
+Every options row counts PUTS ADDED − CALLS ADDED since 30 Dec 2026 (user: "futures short, market down, but options
+long or flat"). Until then the six short rows asked WHO traded (OI × IV): IV rises when the index falls, so calls added
+on a fall read 'buyers' = LONG (eqbtst/opt_outlook.py). With Rest of today, opposite 19 in 100 now, 63 before: two
+windows can still differ. The options row now mostly repeats the index, so futures and options agreeing is ONE signal.
 How far the index has gone with / against a 1–2 h futures call says nothing about the next 30 or 60 minutes either.
 
 The 'no side' lines depend only on the minutes looked back, so two rows making the same comparison can
-never disagree: futures OI 0.1% of all OI per hour and price 0.02%; options net flow NET_LINE.
+never disagree: futures OI 0.1% of all OI per hour and price 0.02%; options NET_LINE.
 
 MEASURED 25 Dec 2026 (4 indices; futures 29 dates, options 115; entry one check after the call; index move
 in the call's direction at the far end of the window, 95% range over dates):
@@ -31,6 +32,11 @@ in the call's direction at the far end of the window, 95% range over dates):
   4–5 h       22 / 61       2.6 / 3.5     10 / 4                 53, +6.0 [−11.5, +24.3]    47, −1.6 [−9.0, +5.7]
 4–5 h (user, 25 Dec 2026) fits inside the day only until 11:15, and its 240 minutes are full only at 13:20: all
 that time it reads 'since the open', the same data as 3–4 h. The table says so on the row.
+Options re-measured 30 Dec 2026 with puts − calls added and each index's own line (oo.LINE_BY_INDEX; 115 dates; FLAT ·
+turns a day · still standing · hit, bp):
+  31 · 11.5 · 86 · 51, +0.3 [−0.2, +0.9] | 31 · 8.6 · 61 · 50, +0.4 [−0.5, +1.5] | 29 · 5.8 · 42 · 52, +1.1 [−0.5, +2.7]
+  28 · 4.1 · 28 · 52, −0.5 [−4.1, +3.2] | 26 · 3.4 · 22 · 55, +4.9 [−0.5, +10.1] | 24 · 2.9 · 21 · 54, +5.5 [−1.8, +12.7]
+  Every range holds zero. (The options columns above are the OLD rule.)
 No edge in any row (a futures round trip costs about 3 bp). The longer the row, the less often its stance
 is still there when its window begins — said on the page.
 Rows agreeing (audit, 25 Dec 2026, 27 dates, 11 reads × 4 horizons, 2 of 44 outside chance = what chance gives):
@@ -42,6 +48,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import re
 from typing import NamedTuple
 
 import numpy as np
@@ -68,12 +75,12 @@ class Rung(NamedTuple):
     kept: tuple                              # in 100: stance still standing at `near` (futures, options)
 
 
-RUNGS = (Rung("Next 15–30 min", 3, 3, 15, 30, (78, 67)),
-         Rung("Next 30 min – 1 hour", 6, 6, 30, 60, (45, 33)),
-         Rung("Next 1–2 hours", 12, 12, 60, 120, (23, 12)),
-         Rung("Next 2–3 hours", 24, 12, 120, 180, (10, 6)),
-         Rung("Next 3–4 hours", 36, 12, 180, 240, (9, 4)),
-         Rung("Next 4–5 hours", 48, 12, 240, 300, (10, 4)))
+RUNGS = (Rung("Next 15–30 min", 3, 3, 15, 30, (78, 86)),
+         Rung("Next 30 min – 1 hour", 6, 6, 30, 60, (45, 61)),
+         Rung("Next 1–2 hours", 12, 12, 60, 120, (23, 42)),
+         Rung("Next 2–3 hours", 24, 12, 120, 180, (10, 28)),
+         Rung("Next 3–4 hours", 36, 12, 180, 240, (9, 22)),
+         Rung("Next 4–5 hours", 48, 12, 240, 300, (10, 21)))
 CLOSE = dt.time(15, 30)
 SHUT, CLOSED = dt.time(15, 29), "market closed"
 TAIL = 15                                    # minutes of the window that must fit before the close
@@ -86,15 +93,112 @@ def oi_floor(mins):
     return fo.OI_MIN * mins / 60
 
 
-def net_line(mins):
-    """The options 'no side' line, as a share of the zones' OI."""
-    return np.interp(mins, *NET_LINE)
+def net_line(mins, scale: float = 1.0):
+    """The options 'no side' line, as a share of the zones' OI. scale = the index's own (oo.LINE_BY_INDEX)."""
+    return np.interp(mins, *NET_LINE) * scale
 
 
-def net_text(v: float, line: float) -> str:
-    """'options net −4.6% (a side needs ±5.0%)'; two decimals where one would show the line itself."""
-    k = 2 if f"{abs(v) * 100:.1f}" == f"{line * 100:.1f}" else 1
-    return f"options net {v * 100:+.{k}f}% (a side needs ±{line * 100:.1f}%)"
+def _scale(b) -> float:
+    return float(b["ls"].iloc[0]) if b is not None and len(b) and "ls" in b else 1.0
+
+
+def side_word(sd) -> str:
+    """+1 / −1 / 0 → a coloured Bullish / Bearish / Neutral; '' when nothing was read."""
+    word, col = {1: ("Bullish", "#a5d6a7"), -1: ("Bearish", "#ef9a9a"), 0: ("Neutral", "#cfd8dc")}.get(sd, ("", ""))
+    return f"<b style='color:{col}'>{word}</b>" if word else ""
+
+
+def _split(r, day: bool, line: float) -> dict | None:
+    """The options read cut into its ATM side and OTM side; None when a part of it is not known. Each side's share is of
+    its OWN open contracts, so the total is their weighted average: it cannot take a side while both are Neutral."""
+    try:
+        k, z = "dd" if day else "d60", float(r["zoi"])
+        d = {q: float(r[f"{q[0]}_{q[1]}_{k}"]) for q in oo.ZS}
+        n = {q: float(r[f"{q[0]}_{q[1]}_oi"]) for q in oo.ZS}
+        a, s, far = float(r["a"]), float(r["step"]), int(r["far"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (z > 0 and s > 0 and all(np.isfinite(x) for x in (*d.values(), *n.values(), a))):
+        return None
+    thin = not day and oo.NET_MIN / z > line                      # the day rows keep the plain line (the paper test's)
+    out = {"d": d, "z": z, "a": a, "s": s, "far": far, "thin": thin, "line": oo.NET_MIN / z if thin else line}
+    for name, c, p in (("atm", ("atm", "c"), ("atm", "p")), ("otm", ("oc", "c"), ("op", "p"))):
+        own = n[c] + n[p]
+        out[name] = (d[p] - d[c], own)
+    return out
+
+
+def side_text(net: float, own: float, line: float, thin: bool) -> str:
+    """One side's 'calls ahead 2.5% · needs 1.2% · Bearish'; in contracts on a thin chain, like the total."""
+    if own <= 0:
+        return "no open contracts"
+    if thin:
+        who = "puts ahead" if net > 0 else "calls ahead" if net < 0 else "puts and calls even"
+        return f"{who} {abs(net):,.0f} contracts · needs {np.ceil(line * own):,.0f} · {side_word(oo.side_of(net / own, line) or 0)}"
+    return net_text(net / own, line)
+
+
+def split_tip(q: dict | None, v: float, since: str) -> str:
+    """The hover of the options lines: the strikes and contracts behind the ATM side, the OTM side and the total. The
+    strikes are the ones around the index NOW, compared with themselves earlier."""
+    if not q:
+        return ""
+    d, a, s, far = q["d"], q["a"], q["s"], q["far"]
+    at = lambda lo, hi: (" · " if hi - lo < 3 else " to ").join(                              # noqa: E731
+        f"{a + i * s:,.0f}" for i in (range(lo, hi + 1) if hi - lo < 3 else (lo, hi)))
+    who = lambda x: "puts ahead" if x > 0 else "calls ahead" if x < 0 else "even"            # noqa: E731
+    need = f"{oo.NET_MIN} contracts" if q["thin"] else f"{q['line'] * 100:.3g}%"
+    (na, oa), (no, oo_) = q["atm"], q["otm"]
+    own = lambda n: f"{np.ceil(q['line'] * n):,.0f}" if q["thin"] else need                  # noqa: E731
+    out = [f"New calls against new puts {since}.", "",
+           f"ATM side ({at(-1, 1)}): calls {oo._k(d['atm', 'c'])}, puts {oo._k(d['atm', 'p'])} "
+           f"= {who(na)} {oo._k(abs(na)).lstrip('+')} of {oa:,.0f} open, needs {own(oa)}",
+           f"OTM side (calls {at(2, far)}, puts {at(-far, -2)}): calls {oo._k(d['oc', 'c'])}, puts {oo._k(d['op', 'p'])} "
+           f"= {who(no)} {oo._k(abs(no)).lstrip('+')} of {oo_:,.0f} open, needs {own(oo_)}",
+           f"Total: {who(v)} {oo._k(abs(na + no)).lstrip('+')} of {q['z']:,.0f} open = {abs(v) * 100:.2f}%, needs {need}: "
+           + {1: "Bullish.", -1: "Bearish.", 0: "too small now, Neutral."}[oo.side_of(v, q["line"]) or 0]]
+    if na * no < 0:
+        out.append("The two sides pull opposite ways; the total decides.")
+    return "\n".join([*out, "", "Each side's % is of its own open contracts. The total sets the stance, not one side alone.",
+                      f"Only strikes every {s:,.0f} points count. They move with the index: ATM is now {a:,.0f}. "
+                      "Minus = contracts closed.", *_RULE])
+
+
+_RULE = ("Calls ahead past the line = SHORT, puts ahead past it = LONG, between = FLAT, after 2 checks in a row.",)
+_DOT = "border-bottom:1px dotted #78909c"
+
+
+def hover(txt: str, tip: str) -> str:
+    return f"<span title='{fo._tip(tip)}' style='cursor:help;{_DOT}'>{txt}</span>" if tip else txt
+
+
+def opt_lines(r, day: bool, v: float, line: float, since: str) -> str:
+    """The options cell's lines (user, 30 Dec 2026): ATM side and OTM side. The total that sets
+    the stance is on hover; it shows in the cell only when the two sides cannot be read apart."""
+    q = _split(r, day, line)
+    if not q:
+        return net_text(v, line, None if day else r.get("zoi"))
+    rows = [("ATM side", side_text(*q["atm"], q["line"], q["thin"])), ("OTM side", side_text(*q["otm"], q["line"], q["thin"]))]
+    short = lambda t: re.sub(r" · needs [^·]* · ", " | ", t)      # 'needs' is on hover (user, 30 Dec 2026: too much text)
+    return (f"<div title='{fo._tip(split_tip(q, v, since))}' style='cursor:help'>" + "".join(
+        f"<div><span{f' style={chr(39)}{_DOT}{chr(39)}' if n == 'OTM side' else ''}>{n} → {short(t)}</span></div>"
+        for n, t in rows) + "</div>")
+
+
+def net_text(v: float, line: float, zoi: float | None = None) -> str:
+    """'puts ahead 2.2% · needs 2.0% · Bullish': puts added minus calls added, against the no-side line (user, 30 Dec 2026: the
+    longer wording was confusing; the four words are on the hover card). Two decimals where one would show the line."""
+    if zoi and oo.NET_MIN / zoi > line:                          # a thin chain: the contracts decide, not the share
+        who = "puts ahead" if v > 0 else "calls ahead" if v < 0 else "puts and calls even"
+        return (f"{who} {abs(v) * zoi:,.0f} contracts · needs {oo.NET_MIN} · "
+                f"{side_word(oo.side_of(v, oo.NET_MIN / zoi) or 0)}")
+    x, y = abs(v) * 100, round(line * 100, 2)
+    need = f"{y:.1f}" if round(y, 1) == y else f"{y:g}"
+    k = 2 if f"{x:.1f}" == f"{y:.1f}" else 1
+    while k < 5 and (round(x, k) >= y) != (abs(v) >= line):       # the number shown sits on its side of the line
+        k += 1
+    side = "puts ahead" if v > 0 else "calls ahead" if v < 0 else "puts and calls even"
+    return f"{side} {x:.{k}f}% · needs {need}% · {side_word(oo.side_of(v, line) or 0)}"
 
 
 # ── the reads ───────────────────────────────────────────────────────────────────────────────
@@ -158,12 +262,13 @@ def opt_bars(code: str, chain: list | None, prim: str | None, day: dt.date, cal:
         return hit[1]
     out = {}
     for g in RUNGS:
-        x = oo.session_feats(chain, day, g.w, g.mn)
+        x = oo.session_feats(chain, day, g.w, g.mn, oo.ZONE_GAP.get(code))
         if not x.empty:
             lt = x.attrs.get("last_t")
             x["dte"] = (dt.date.fromisoformat(prim) - day).days
             x["mins"] = (x["bar"] - x["bar0"]).dt.total_seconds() / 60
             x = oo.label(x, cal, mins=x["mins"].to_numpy())
+            x["ls"] = oo.line_scale(code)
             x.attrs["last_t"] = lt
         out[g.w] = x
     if len(_BARS) > 8:
@@ -185,14 +290,17 @@ def opt_read(b: pd.DataFrame | None, g: Rung) -> dict:
     try:
         if b is None or b.empty:
             return _blank("no options readings")
-        x = b[b["flow60"].notna()]
+        x = b[b["pcr60"].notna()]
         if not len(x):
             return _blank(_wait(b["bar"].iloc[0], g))
         t = pd.Timestamp(b.attrs.get("last_t") if b.attrs.get("last_t") is not None else b["bar"].iloc[-1])
+        zoi = x["zoi"] if "zoi" in x else np.full(len(x), np.nan)
         sides = [oo.side_of(v, ln) if k > 0 else None
-                 for v, k, ln in zip(x["flow60"], oo.window_read(x), net_line(x["mins"]))]
+                 for v, k, ln in zip(x["pcr60"], oo.window_read(x), oo.least(net_line(x["mins"], _scale(x)), zoi))]
         r = x.iloc[-1]
-        txt = "no options reading near both ends" if sides[-1] is None else net_text(r["flow60"], net_line(r["mins"]))
+        ln = net_line(r["mins"], _scale(x))
+        txt = ("no options reading near both ends" if sides[-1] is None else
+               opt_lines(r, False, r["pcr60"], ln, f"since {r['bar0']:%H:%M}"))
         return _row(sides, list(x["bar"]), t, txt, r["bar0"])
     except Exception as exc:                                 # noqa: BLE001
         return _blank(f"not read: {type(exc).__name__}")
@@ -222,7 +330,7 @@ def far_rows(frows: list, orows: list, L: dict | None, b: pd.DataFrame | None, c
     last = b.iloc[-1] if b is not None and len(b) else None
     puts = None
     if last is not None and np.isfinite(last["pcrd"]):
-        puts = net_text(last["pcrd"], oo.PCR_BAND).replace("options net", "puts − calls added")
+        puts = opt_lines(last, True, last["pcrd"], oo.PCR_BAND, "since yesterday's close")
 
     def half(name: str, side: str, now: str | None) -> dict:
         r = by[name][side]
@@ -253,7 +361,7 @@ def far_rows(frows: list, orows: list, L: dict | None, b: pd.DataFrame | None, c
     out = [Far(dc.TODAY, CLOSED if shut else f"{t:%H:%M} to the close", "reads since yesterday's close",
                shut, half(dc.TODAY, "fut", today), half(dc.TODAY, "opt", puts)),
            Far(dc.BTST, "to the next session's open", "futures: place in the day's range · options: OI since "
-               "yesterday's close", False, half(dc.BTST, "fut", tonight), half(dc.BTST, "opt", puts)),
+               "yesterday's close", shut, half(dc.BTST, "fut", tonight), half(dc.BTST, "opt", puts)),
            Far(DAYS, "the next 2 sessions", "reads the last 5 finished sessions (DCM) — today is not in it", False,
                half(DAYS, "fut", None), half(DAYS, "opt", None))]
     return out
@@ -367,13 +475,13 @@ def stance_cell(r: dict, over: bool) -> str:
                + f"<div style='{_SM}'>from {fo.BTST_RAW} it follows each check; the 10-minute rule still reads "
                f"{fo.SIDE_NAME[tr['side']]} since {tr['since']:%H:%M}</div>")
     else:
-        out = fo.stance_html({**r, "track": {**tr, "pending": None}} if tr and over else r, True)
+        out = fo.stance_html(r, True, over)
         tip = track_tip(tr)
         out = f"<div title='{fo._tip(tip)}' style='cursor:help'>{out}</div>" if tip else out
     return out
 
 
-def since_cell(r: dict, path: list) -> str:
+def since_cell(r: dict, path: list, over: bool = False) -> str:
     """'Since 12:20: ▲ 45 pts … with the call', the two index levels, the read behind the stance."""
     if not r["stance"]:
         return "—"
@@ -383,6 +491,8 @@ def since_cell(r: dict, path: list) -> str:
     else:
         m = fm.since_call(r, path)
         out = fm.since_html(r, path) or f"<div style='{_SM}'>index move not read</div>"
+        if fo.last_only(r, over):            # a pale badge names another side: say whose 'since' this is
+            out = out.replace(" the call</div>", f" the {r['stance']} call</div>")
         if m:
             out += (f"<div style='font-size:0.82rem;line-height:1.45'>Index {m['u0']:,.0f} → <b>{m['u1']:,.0f}</b> "
                     f"<span style='opacity:.7'>at {m['t1']:%H:%M}</span></div>")
@@ -399,6 +509,23 @@ def reads_text(g: Rung, bar0, t, same: bool = False) -> str:
             else f"reads since {bar0:%H:%M}" + (" — same data as the row above" if same else " (window not full yet)"))
 
 
+# The last checks of a day (15:25 / 15:30) against the index at 09:50 the next morning, measured from the evening:
+# in 100, (futures, options). 30 Dec 2026, 4 indices, 22 Jun - 29 Dec (114 / 124 dates). User: "positions created in
+# the last 1-2 hours say where the next morning goes": they do not. Nifty's own last hour over 18 months: 50.
+MORNING = {3: (52, 46), 6: (54, 50), 12: (52, 50), 24: (49, 47)}
+MORNING_FROM = dt.time(14, 30)
+
+
+def morning_text(g: Rung, t) -> str:
+    """The hover card's line on tomorrow morning, late in the day only."""
+    k = MORNING.get(g.w)
+    if k is None or t is None or pd.Timestamp(t).time() < MORNING_FROM:
+        return ""
+    return ("<div style='margin-top:6px'><b>Tomorrow morning?</b> On earlier days the index was on this row's closing side "
+            f"at 09:50 the next day {k[0]} in 100 (futures) / {k[1]} (options): a coin flip. About half of "
+            "that move comes in the opening gap.</div>")
+
+
 def card(g: Rung, L: dict | None, b: pd.DataFrame | None, oi: str = "") -> str:
     """The hover card: the last checks, worked out. oi = the OI lines under the futures checks."""
     m, first = g.w * fo.BAR, "00:00"
@@ -408,8 +535,9 @@ def card(g: Rung, L: dict | None, b: pd.DataFrame | None, oi: str = "") -> str:
         "a 'now' line is the check still running, so it cannot turn the stance yet."
         "<div style='margin-top:6px'><b>FUTURES</b> · price up = LONG, price down = SHORT; OI change under "
         f"{oi_floor(m) * 100:g}% of all OI, or a price move under {fo.PX_MIN * 100:g}%, = FLAT.</div>" + hh.fut_checks(L, g.w, oi_floor, first, g.mn) + oi
-        + "<div><b>OPTIONS</b> · who added or cut (OI × IV). Green helps the index up, red pushes it down. Net "
-        f"under {net_line(m) * 100:g}% of the zones' OI = FLAT.</div>" + hh.opt_checks(b, net_line, first)
+        + "<div><b>OPTIONS</b> · puts added − calls added. Puts ahead = LONG (green), calls ahead = SHORT (red); closing "
+        f"counts the other way. Net under {net_line(m, _scale(b)) * 100:g}% of the zones' OI = FLAT. The words (OI × the option's "
+        "own price) do not set the stance.</div>" + hh.opt_checks(b, lambda mins: net_line(mins, _scale(b)), first)
         + f"<div style='opacity:.85'>On earlier days this row's stance was still standing {g.near} minutes later "
         f"{g.kept[0]} in 100 (futures) / {g.kept[1]} (options). It says what has happened, not what comes next: the "
         "index then went its way about 50 in 100.</div>")
@@ -418,13 +546,13 @@ def card(g: Rung, L: dict | None, b: pd.DataFrame | None, oi: str = "") -> str:
 HELP = ("Each row looks back as far as it looks ahead: 15–30 min reads the last 15 minutes, 4–5 hours the last 4 "
         "hours. **Now / since** = how far the index has gone since that stance came on. **Entry zone / Exit zone / SL** "
         "are on the hover card of 30 min – 1 hour, 1–2 hours and Rest of today: set when a LONG or SHORT comes on and stay until it turns; "
-        "FLAT shows the live Res / Sup. They bound the loss, they do not make the call right. Hover a stance for when it was first read and how often it turned. **Measured 25 Dec 2026: no "
+        "FLAT shows the live Res / Sup. They bound the loss, they do not make the call right. A **pale, dashed** stance = the last check of the day read that side once; a side counts after 2 checks in a row and the market closed first, so the confirmed one is written under it. Hover a stance for when it was first read and how often it turned. **Measured 25 Dec 2026: no "
         "row calls the direction** — the index went with the call 46–57 times in 100, never clear of chance on the "
         "right side. All six futures rows agreeing is no stronger: 51–54 in 100. A long row's stance often turns before its window even starts (3–4 hours: still standing 3 "
-        "hours later 9 in 100 futures, 4 options). Early in the day the long rows all read since the open: "
+        "hours later 9 in 100 futures, 18 options). Early in the day the long rows all read since the open: "
         "'same data as the row above' = one signal, not two. 4–5 hours fits inside the day only until 11:15. **Market closes in … min** = the row's window starts after today's close or in its last 15 minutes: the stance is live, but it says nothing about trading time left today. **Rest of today, Tonight and Next 1–2 days** are the same stances as in the futures and options outlook tables above; their history is there, and so is the range to expiry."
         " **'rolling Dec to Jan'** instead of build-up / covering = most of the OI change is the near month closing while a later one opens; the stance is still the price's side."
-        " **Options LONG in a short row and SHORT in Rest of today is normal** (63 in 100 when both have a side): the short rows ask who traded, Rest of today counts puts minus calls added; the index followed neither. **Likely close** (Rest of today) = the range the official close falls in 80 times in 100, from option volatility and the time left; strike chances are on hover. It names no side. Same measured answer: none calls the direction (the Tonight edge has faded since Aug 2026).")
+        " **The options cell shows the ATM side and the OTM side** (each % is of its own open contracts; the total, which sets the stance, is on hover with the strikes and contracts): Nifty and Fin Nifty on round 100 strikes, Midcap on 50s (ATM ±1, OTM the next two), Bank Nifty on every 100 (OTM = 2–6 away). **Options = puts added minus calls added in every row** (since 30 Dec 2026; the short rows used option volatility before and read LONG on falls). It mostly repeats the index: futures and options agreeing is one signal, not two. 'Long build-up, short build-up, short covering, long unwinding' = open interest and the option's own price; they do not set the stance. **Likely close** (Rest of today) = the range the official close falls in 80 times in 100, from option volatility and the time left; strike chances are on hover. It names no side. Same measured answer: none calls the direction (the Tonight edge has faded since Aug 2026).")
 
 
 def table(rows: list, t, path: list, cards: dict, far: list = (), first: str = "Trade horizon",
@@ -450,9 +578,9 @@ def table(rows: list, t, path: list, cards: dict, far: list = (), first: str = "
         lab = f"<div class='ldc{up}' tabindex='0'>{lab}<div class='ldcard'>{c}</div></div>" if c else lab
         s = td + top
         return (f"<tr><td style='{s}'>{lab}</td><td style='{s}'>{stance_cell(fr, over)}</td>"
-                f"<td style='{s}'>{since_cell(fr, path)}</td>"
+                f"<td style='{s}'>{since_cell(fr, path, over)}</td>"
                 f"<td style='{s};border-left:2px solid {bg}'>{stance_cell(op, over)}</td>"
-                f"<td style='{s}'>{since_cell(op, path)}</td></tr>")
+                f"<td style='{s}'>{since_cell(op, path, over)}</td></tr>")
     for i, (g, fr, op) in enumerate(rows):
         clock = CLOSED if shut else window(g, t)
         starts = (fr["bar0"], op["bar0"])
@@ -506,7 +634,7 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
         tail = hh.peak_line(months) + hh.near_warning(months, code, day)
     for g, fr, op in rows:
         with contextlib.suppress(Exception):                 # no card = the plain label
-            cards[g.name] = zones_part(fr, op) + card(g, L, ob.get(g.w), hh.month_line(months, L, g.w, "00:00", day, g.mn) + tail)
+            cards[g.name] = zones_part(fr, op) + card(g, L, ob.get(g.w), hh.month_line(months, L, g.w, "00:00", day, g.mn) + tail) + morning_text(g, t)
     far, close = [], {}
     if not closed:
         with contextlib.suppress(Exception):                 # the row draws without its likely close

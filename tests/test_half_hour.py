@@ -71,9 +71,9 @@ def test_gap_early_close_and_empty_never_name_a_side():
 
 def _opt(flow, last="10:15"):
     t = pd.date_range(f"{DAY} 09:50", periods=len(flow), freq="5min")
-    b = pd.DataFrame({"bar": t, "hm": t.strftime("%H:%M"), "flow60": flow, "nr": 1.0})
+    b = pd.DataFrame({"bar": t, "hm": t.strftime("%H:%M"), "pcr60": flow, "nr": 1.0})
     for z, s in oo.ZS:
-        b[f"{z}_{s}_s60"], b[f"{z}_{s}_d60"] = "SB", 1200.0
+        b[f"{z}_{s}_oi"], b[f"{z}_{s}_d60"], b[f"{z}_{s}_n60"], b[f"{z}_{s}_b60"] = 9e3, 1200.0, -5.0, 100.0
     b.attrs["last_t"] = pd.Timestamp(f"{DAY} {last}")
     return b
 
@@ -84,7 +84,7 @@ def test_options_net_line_is_two_percent():
     r = hh.opt_row(_opt([-.05] * 6), "2026-12-22")
     assert r["stance"] == "SHORT" and "last 30 min" in r["now"] and "22 Dec" in r["now"]
     c = hh.opt_checks(_opt([-.05] * 6), hh.NET_BAND, hh.FULL)
-    assert "writers +1.2k" in c and "-5.0%" in c
+    assert "+1.2k" in c and "short build-up" in c and "-5.0%" in c
 
 
 def test_usual_iv_change_adds_up_hour_by_hour():

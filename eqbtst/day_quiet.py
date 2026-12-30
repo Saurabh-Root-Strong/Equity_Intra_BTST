@@ -91,7 +91,7 @@ def read(hist: pd.DataFrame | None, code: str, day: dt.date, path: list, prev: f
     if hist is None or hist.empty:
         return {"why": "usual ranges still loading"}
     b = fo.day_bars([t for t, _u in path], [u for _t, u in path])
-    b = b[(b["bar"] <= now + pd.Timedelta(minutes=1)) & (b["bar"].dt.strftime("%H:%M") >= "09:20")]
+    b = b[b["bar"].map(lambda x: fo.complete(x, now)).astype(bool) & (b["bar"].dt.strftime("%H:%M") >= "09:20")]
     b = b.assign(hm=b["bar"].dt.strftime("%H:%M")).set_index("hm")
     use = usual(hist, code, day)
     if use is None:

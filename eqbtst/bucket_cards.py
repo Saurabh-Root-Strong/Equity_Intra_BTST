@@ -4,8 +4,8 @@
 Each card repeats its row's OWN rule from bucket_horizon, check by check, on the same bars, floors and
 clock, so its newest line is what the row shows. The bucket rules are not the Index F&O ones:
   short rows, futures  index-weighted futures price move x the stocks' live futures OI (₹ Cr)
-  short rows, options  change of the buyer/writer read, as a share of the bucket's whole option book
-  Rest of today        both against yesterday's close; options = puts − calls added
+  short rows, options  puts added minus calls added over the window, as a share of the bucket's whole option book
+  Rest of today        both against yesterday's close; options = the same puts − calls
   Tonight (BTST)       close-strength of the bucket's own futures price; the same options read
 Live stock futures OI cannot tell build-up from covering (audit above bucket_horizon.FUT_WORD), so the cards say
 'price up · live OI up' as the table does, never 'build-up'.
@@ -42,8 +42,8 @@ def shown(b: pd.DataFrame, mask, raw: list, seen, now, late: bool = False, raw_a
 def _newest(b: pd.DataFrame, now, first: str = "") -> list:
     """Row numbers of the last checks, newest first; of bars still running only the last one, which is
     the one the table reads."""
-    done = [i for i, (t, h) in enumerate(zip(b["bar"], b["hm"])) if h >= first and t <= now + pd.Timedelta(minutes=1)]
-    run = [len(b) - 1] if len(b) and b["bar"].iloc[-1] > now + pd.Timedelta(minutes=1) and b["hm"].iloc[-1] >= first else []
+    done = [i for i, (t, h) in enumerate(zip(b["bar"], b["hm"])) if h >= first and fo.complete(t, now)]
+    run = [len(b) - 1] if len(b) and not fo.complete(b["bar"].iloc[-1], now) and b["hm"].iloc[-1] >= first else []
     return (done + run)[::-1][:hh.CHECKS]
 
 
@@ -87,48 +87,43 @@ def fut_window(b: pd.DataFrame, h: str, now) -> str:
             if rows else _NONE.format("futures"))
 
 
-def _quad(book: dict, mem: list) -> tuple:
-    """(kinds that help the index up, kinds that push it down, every kind), ₹ Cr since yesterday per reading —
-    the two sums whose difference is the buyer/writer read the row uses."""
+def _legs(book: dict, mem: list) -> list:
+    """[calls, puts] added since yesterday's close, ₹ Cr per reading; empty in books cached before 22 Dec 2026."""
     from . import index_mgmt as im
-    net, q = im._bucket_quad(book, mem)
-    if net is None:
-        return None, None, None
-    if getattr(q.index, "tz", None) is not None:
-        q = q.tz_localize(None)
-        net = net.tz_localize(None)
-    q = q[net.notna()]
-    bull = [c for c in q.columns if c.split("|")[1] in im.OPT_BULL[c.split("|")[0]]]
-    return (q[bull].sum(axis=1), q[[c for c in q.columns if c not in bull]].sum(axis=1),
-            q.rename(columns={c: im.CP_DRIVER[tuple(c.split("|"))] for c in q.columns}).ffill())
+    out = []
+    for k in ("zce", "zpe"):
+        s = im._bucket_sum(book.get(k), mem)
+        out.append(s.tz_localize(None) if len(s) and getattr(s.index, "tz", None) is not None else s)
+    return out
 
 
-def opt_window(b: pd.DataFrame, h: str, now, quad: tuple) -> str:
-    """The options half of a short row: what the two sides added, their difference, and the kinds that grew most."""
+def _at(s: pd.Series, t) -> float:
+    j = s.index.searchsorted(t, side="right") - 1 if len(s) else -1
+    return s.iloc[j] if j >= 0 else np.nan
+
+
+def _opt_word(side: int) -> str:
+    return {1: "puts added more", -1: "calls added more", 0: "about even"}[side]
+
+
+def opt_window(b: pd.DataFrame, h: str, now, legs: list) -> str:
+    """The options half of a short row: calls and puts added over the window, and their difference."""
     k = bh.WINDOWS[h]["o"]
-    up, dn, kinds = quad
-    if not len(b) or "onet" not in b or up is None or k not in b:
+    if not len(b) or "cp" not in b or k not in b or not b["oday"].notna().any():
         return _NONE.format("options")
     raw = [bh._side(x, w) for x, w in zip(b[k], bh.opt_line(bh._mins(b[f"{k}_at"].to_numpy())))]
-    on = shown(b, b[f"{k}_at"] >= 0, raw, _seen(b, "n_onet"), now, raw_after_gap=False)
-
-    def added(s, i):
-        z, a = (s.index.searchsorted(b["bar"].iloc[j], side="right") - 1 for j in (i, int(b[f"{k}_at"].iloc[i])))
-        return s.iloc[z] - s.iloc[a] if z >= 0 and a >= 0 else np.nan
+    on = shown(b, b[f"{k}_at"] >= 0, raw, _seen(b, "n_cp"), now, raw_after_gap=False)
     rows = []
     for i in _newest(b, now, _first(b, k)):
         r, a = b.iloc[i], b.iloc[int(b[f"{k}_at"].iloc[i])]
         if raw[i] is None:
-            rows.append((hh._when(r["bar"], now), a["hm"], *("—",) * 4, "not read", hh._side_cell(on[i])))
+            rows.append((hh._when(r["bar"], now), a["hm"], *("—",) * 3, "not read", hh._side_cell(on[i])))
             continue
-        d = added(kinds, i)
-        d = d[d > 0].sort_values(ascending=False).head(2) if isinstance(d, pd.Series) else pd.Series(dtype=float)
-        rows.append((hh._when(r["bar"], now), a["hm"], f"<span style='color:{hh._C[1]}'>{bh._rs(added(up, i))}</span>",
-                     f"<span style='color:{hh._C[-1]}'>{bh._rs(added(dn, i))}</span>",
-                     f"<b>{bh._rs(r['onet'] - a['onet'])}</b> ({bh._pp(r[k], 2)})",
-                     " · ".join(f"{w} ₹{v:,.0f}" for w, v in d.items()) or "—", hh._side_cell(raw[i]), hh._side_cell(on[i])))
-    return (hh._grid(("Check", "Against", "Helps up", "Pushes down", "Difference (of the book)", "Grew most, ₹ Cr", "Reading",
-                      "Stance shown"), rows) if rows else _NONE.format("options"))
+        c, p = (_at(s, r["bar"]) - _at(s, a["bar"]) for s in legs)
+        rows.append((hh._when(r["bar"], now), a["hm"], f"<span style='color:{hh._C[-1]}'>{bh._rs(c)}</span>",
+                     f"<span style='color:{hh._C[1]}'>{bh._rs(p)}</span>", f"<b>{bh._rs(a['cp'] - r['cp'])}</b> ({bh._pp(r[k], 2)})",
+                     f"{_opt_word(raw[i])} → {hh._side_cell(raw[i])}", hh._side_cell(on[i])))
+    return (hh._grid(("Check", "Against", "Calls added", "Puts added", "Puts − calls (of the book)", "Reading", "Stance shown"), rows) if rows else _NONE.format("options"))
 
 
 def fut_day(b: pd.DataFrame, now) -> str:
@@ -171,30 +166,21 @@ def fut_close(b: pd.DataFrame, fr: pd.DataFrame, now) -> str:
 
 def opt_day(b: pd.DataFrame, book: dict, mem: list, now, late: bool) -> str:
     """Calls and puts added since yesterday's close, and their difference as a share of the option book."""
-    from . import index_mgmt as im
     if not len(b) or "cp" not in b or not b["oday"].notna().any():
         return _NONE.format("options")
     raw = [bh._side(x, bh.ODAY_BAND) for x in b["oday"]]
     on = shown(b, b["oday"].notna(), raw, _seen(b, "n_cp"), now, late=late)
-    legs = []
-    for k in ("zce", "zpe"):                                 # absent in books cached before 22 Dec
-        s = im._bucket_sum(book.get(k), mem)
-        legs.append(s.tz_localize(None) if len(s) and getattr(s.index, "tz", None) is not None else s)
-
-    def at(s, t):
-        j = s.index.searchsorted(t, side="right") - 1 if len(s) else -1
-        return s.iloc[j] if j >= 0 else np.nan
+    legs = _legs(book, mem)
     rows = []
     for i in _newest(b, now):
         r = b.iloc[i]
         if raw[i] is None:
             rows.append((hh._when(r["bar"], now), *("—",) * 3, "not read", hh._side_cell(on[i])))
             continue
-        c, p = (at(s, r["bar"]) for s in legs)
-        word = {1: "puts added more", -1: "calls added more", 0: "about even"}[raw[i]]
+        c, p = (_at(s, r["bar"]) for s in legs)
         rows.append((hh._when(r["bar"], now), f"<span style='color:{hh._C[-1]}'>{bh._rs(c)}</span>",
                      f"<span style='color:{hh._C[1]}'>{bh._rs(p)}</span>", f"<b>{bh._rs(-r['cp'])}</b> ({bh._pp(r['oday'])})",
-                     f"{word} → {hh._side_cell(raw[i])}", hh._side_cell(on[i])))
+                     f"{_opt_word(raw[i])} → {hh._side_cell(raw[i])}", hh._side_cell(on[i])))
     return hh._grid(("Check", "Calls added", "Puts added", "Puts − calls (of the book)", "Reading", "Stance shown"), rows)
 
 
@@ -216,7 +202,7 @@ def _opt_day_rule() -> str:
             "= FLAT.</div>")
 
 
-def window_card(h: str, b, now, quad: tuple, expiry: bool) -> str:
+def window_card(h: str, b, now, legs: list, expiry: bool) -> str:
     W = bh.WINDOWS[h]
     m, g = W["mins"], W["rung"]
     grow = f" Until {m} minutes of trading exist it is compared with the day's first check." if W["mn"] < W["n"] else ""
@@ -225,10 +211,9 @@ def window_card(h: str, b, now, quad: tuple, expiry: bool) -> str:
             f"price down = SHORT. FLAT when the price moved under {bh.px_line(m):g} points of % or OI under {bh.oi_line(m) * 100:g}% of "
             f"the bucket's futures OI. {_LIVE}</div>" + fut_window(b, h, now)
             + (_EXP if expiry else
-               f"<div><b>OPTIONS</b> · ₹ of option trading in {m} min by who made it (OI × IV). Helps up = calls bought, "
-               "puts written; pushes down = calls written, puts bought (closing the other way round). Difference under "
-               f"{bh.opt_line(m) * 100:g}% of the bucket's option book = FLAT. Grew most: C / P = call / put, B / W = buyers / writers, "
-               "+ opened, − closed.</div>" + opt_window(b, h, now, quad))
+               f"<div><b>OPTIONS</b> · contracts opened in {m} min, in ₹ (at share price; minus = closed). More puts added = LONG, more "
+               f"calls added = SHORT, whoever added them. Difference under {bh.opt_line(m) * 100:g}% of the bucket's option book = "
+               "FLAT.</div>" + opt_window(b, h, now, legs))
             + _foot(_TURN + f"On earlier days a call here was still standing {g.near} minutes later {g.kept[0]} in 100 (futures) / "
                     f"{g.kept[1]} (options). It says what happened, not what comes next: the index then went its way about "
                     "50 in 100, in every bucket."))
@@ -295,10 +280,10 @@ def _working(b: pd.DataFrame, fr: pd.DataFrame, book: dict, mem: list, now, expi
     if now is None or b is None or not len(b):
         return {}
     try:
-        quad = _quad(book, mem)
-    except Exception:                                        # noqa: BLE001 - the futures halves still draw
-        quad = (None, None, None)
-    make = {h: lambda h=h: window_card(h, b, now, quad, expiry) for h in bh.WINDOWS}
+        legs = _legs(book, mem)
+    except Exception:                                        # noqa: BLE001 - the difference still draws
+        legs = [pd.Series(dtype=float)] * 2
+    make = {h: lambda h=h: window_card(h, b, now, legs, expiry) for h in bh.WINDOWS}
     make[bh.ROWS[1]] = lambda: today_card(b, book, mem, now, expiry)
     make[bh.ROWS[2]] = lambda: btst_card(b, fr, book, mem, now, expiry)
     out = {}

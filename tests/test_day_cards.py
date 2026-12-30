@@ -58,14 +58,15 @@ def _opt(p, c):
     t = pd.date_range(f"{DAY} 11:00", periods=6, freq="5min")
     b = pd.DataFrame({"bar": t, "hm": t.strftime("%H:%M"), "nr": 1.0, "pcrd": (2 * p - 2 * c) / 100000})
     for z, s in oo.ZS:
-        b[f"{z}_{s}_dd"], b[f"{z}_{s}_sd"] = float(p if s == "p" else c), "LB"
+        b[f"{z}_{s}_dd"], b[f"{z}_{s}_oi"] = float(p if s == "p" else c), 25000.0
+        b[f"{z}_{s}_nd"], b[f"{z}_{s}_bd"] = 5.0, 100.0                             # its own price up 5%
     b.attrs["last_t"] = t[-1]
     return b
 
 
 def test_options_colours_follow_the_rows_rule_not_who_added():
     h = dc.opt_day(_opt(1000, 9000), False)
-    assert "color:#ef9a9a'>buyers +9.0k" in h and "color:#a5d6a7'>buyers +1.0k" in h
+    assert "color:#ef9a9a'>+9.0k" in h and "color:#a5d6a7'>+1.0k" in h and "long build-up" in h
     assert "-16.0%" in h and "SHORT" in h and "LONG" not in h
     assert "FLAT" in dc.opt_day(_opt(5000, 4000), False)
     b = _opt(1000, 9000)

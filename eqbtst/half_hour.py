@@ -2,7 +2,7 @@
 switch (user, 23 Dec 2026), plus the 'how it was worked out' hover card both rows carry.
 
 Same rules as the 1–2 h row with a 30-minute look-back (10:30 against 10:00): price × OI for futures,
-OI × IV by zone for options, a new side after 2 checks in a row. A half-length window sees smaller OI
+puts added − calls added for options (OI × IV until 30 Dec 2026, the options figures below), a new side after 2 checks in a row. A half-length window sees smaller OI
 changes, so its 'no side' lines are set to leave it FLAT about as often as the 1–2 h row.
 
 MEASURED 23 Dec 2026 (4 indices; futures 27 sessions, options 113; entry at the reading after the turn):
@@ -132,13 +132,13 @@ def opt_row(b: pd.DataFrame | None, prim: str | None) -> dict:
         t = pd.Timestamp(b.attrs.get("last_t") if b.attrs.get("last_t") is not None else b["bar"].iloc[-1])
         if t.time() >= dt.time(15, 29):
             return _blank("market closed")
-        x = b[(b["hm"] >= FULL) & b["flow60"].notna()]
+        x = b[(b["hm"] >= FULL) & b["pcr60"].notna()]
         if not len(x):
             return _blank(f"{t:%H:%M} — needs 30 minutes of trading (from {FULL})")
         r = x.iloc[-1]
-        sides = [oo.side_of(v, NET_BAND) if k > 0 else None for v, k in zip(x["flow60"], oo.window_read(x))]
-        txt = (f"last 30 min: {oo.zone_text(r, '60')} · net "
-               + oo._side_txt(r["flow60"], NET_BAND, "helps the index up", "pushes it down")
+        sides = [oo.side_of(v, NET_BAND) if k > 0 else None for v, k in zip(x["pcr60"], oo.window_read(x))]
+        txt = (f"last 30 min: {oo.zone_text(r, '60')} · puts − calls added "
+               + oo._side_txt(r["pcr60"], NET_BAND, "puts added more", "calls added more")
                + f" · expiry {dt.date.fromisoformat(prim):%d %b}")
         return _row(txt, sides, list(x["bar"]), t)
     except Exception as exc:                                 # noqa: BLE001
@@ -151,7 +151,6 @@ CSS = ("<style>.fnc{position:relative;display:block;cursor:help}.fnc>.fncard{dis
        "background:#1b2530;color:#f2f5f8;border:1px solid #5b6b7b;font-size:12px;line-height:1.4;"
        "white-space:normal;cursor:default}.fnc.fnup>.fncard{top:-210px}.fnc:hover>.fncard,.fnc:focus>.fncard{display:block}</style>")
 _C = {1: "#a5d6a7", -1: "#ef9a9a", 0: "#cfd8dc"}
-_WHO = {"LB": "buyers", "SB": "writers", "SC": "writers", "LU": "buyers", "Q+": "quiet", "Q-": "quiet"}
 
 
 def _side_cell(sd) -> str:
@@ -161,7 +160,7 @@ def _side_cell(sd) -> str:
 def _on_screen(bars: list, sides: list, t_now) -> list:
     """Per check, the stance the table showed then: the confirmed side; the check still running shows
     the last confirmed one."""
-    nc = max(1, sum(1 for t in bars if t <= t_now + pd.Timedelta(minutes=1)))
+    nc = max(1, sum(1 for t in bars if fo.complete(t, t_now)))
     conf = fo.settle(sides[:nc])
     return conf + [conf[-1]] * (len(bars) - nc)
 
@@ -176,7 +175,7 @@ def _grid(head: tuple, rows: list) -> str:
 
 def _when(bar, t_now) -> str:
     """A check's own time; the 5-min bar still running is shown at its last reading."""
-    return f"{bar:%H:%M}" if bar <= t_now + pd.Timedelta(minutes=1) else f"now {t_now:%H:%M}"
+    return f"{bar:%H:%M}" if fo.complete(bar, t_now) else f"now {t_now:%H:%M}"
 
 
 def month_split(L: dict | None, bar0, bar) -> list:
@@ -341,24 +340,31 @@ def near_warning(rows: list | None, code: str, day: dt.date) -> str:
             "A fall is real; a plus may not be.</div>")
 
 
+def zone_cell(r, z: str, s: str, when: str) -> str:
+    """A zone's OI change, coloured by the row's rule (puts added or calls closed = green), over its standard word."""
+    d = r[f"{z}_{s}_{'d60' if when == '60' else 'dd'}"]
+    if not np.isfinite(d):
+        return "—"
+    w = oo.four(r, [(z, s)], when)
+    return (f"<span style='color:{_C[int(np.sign(d)) * (1 if s == 'p' else -1)]}'>{oo._k(d)}</span>"
+            + (f"<div style='font-size:10.5px;opacity:.85'>{oo.FOUR[w]}</div>" if w else ""))
+
+
 def opt_checks(b: pd.DataFrame | None, band, first: str) -> str:
     """band = the net line, one number or a function of the minutes looked back (needs column 'mins')."""
-    x = b[(b["hm"] >= first) & b["flow60"].notna()] if b is not None and len(b) else pd.DataFrame()
+    x = b[(b["hm"] >= first) & b["pcr60"].notna()] if b is not None and len(b) else pd.DataFrame()
     if not len(x):
         return "<div style='opacity:.7'>no options check yet</div>"
     t = pd.Timestamp(b.attrs.get("last_t") if b.attrs.get("last_t") is not None else b["bar"].iloc[-1])
     lines = band(x["mins"]) if callable(band) else [band] * len(x)
-    sides = [oo.side_of(v, bd) if k > 0 else None for v, k, bd in zip(x["flow60"], oo.window_read(x), lines)]
+    lines = oo.least(lines, x["zoi"]) if "zoi" in x else lines
+    sides = [oo.side_of(v, bd) if k > 0 else None for v, k, bd in zip(x["pcr60"], oo.window_read(x), lines)]
     shown = _on_screen(list(x["bar"]), sides, t)
     rows = []
     for i in range(len(x) - 1, max(-1, len(x) - 1 - CHECKS), -1):
         r = x.iloc[i]
-        cells = []
-        for z, s in oo.ZS:
-            st_, d = r.get(f"{z}_{s}_s60"), r[f"{z}_{s}_d60"]
-            sg = oo.SGN.get((s, st_), 0)
-            cells.append(f"<span style='color:{_C[sg]}'>{_WHO[st_]} {oo._k(d)}</span>" if st_ in _WHO else "—")
-        rows.append((_when(r["bar"], t), *cells, f"<b>{r['flow60'] * 100:+.1f}%</b>", _side_cell(sides[i]),
+        cells = [zone_cell(r, z, s, "60") for z, s in oo.ZS]
+        rows.append((_when(r["bar"], t), *cells, f"<b>{r['pcr60'] * 100:+.1f}%</b>", _side_cell(sides[i]),
                      _side_cell(shown[i])))
     return _grid(("Check", *(oo.ZNAME[k] for k in oo.ZS), "Net", "Reading", "Stance shown"), rows)
 
