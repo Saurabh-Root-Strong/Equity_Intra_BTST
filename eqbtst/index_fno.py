@@ -7358,85 +7358,93 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                        "not read today. Showing the premium reading instead.")
             by = "premium"
         expiry_day = str(latest.get("e", ""))[:10] == str(latest.get("t", ""))[:10]
-        chk = None
-        if by == "premium":
-            try:
-                dday = dt.date.fromisoformat(str(latest.get("t", ""))[:10])
-                chk = day_check(df, latest, close_base(code, dday, str(latest.get("e", ""))[:10]))
-            except ValueError:
+        # the table in a closed dropdown (user, 30 Dec 2026). The two buttons stay outside: they also drive the
+        # futures row, the grids and the ranking below, and a button that is not drawn loses its pick
+        def _strike_table_section():
+            box, op = _lazy(st, "📋 Strike table — who is in calls and puts at each strike", f"if_lazy_table_{code}")
+            if not op:
+                return
+            with box:
                 chk = None
-        tab = drill_table(latest, df, ks, center, by, latest.get("u"), chk, expiry_day)
-        dx = "Δ premium" if by != "IV" else "Δ IV"
-        cc = st.column_config
-        cfg = {}
-        for nm in ("Call", "Put"):
-            cfg[f"{nm} OI"] = cc.NumberColumn(f"{nm} OI", format="%,.0f")
-            cfg[f"{nm} ΔOI"] = cc.NumberColumn(f"{nm} ΔOI", format="%+,.0f",
-                                               help="Contracts added (+) or cut (−) since "
-                                                    "yesterday's close.")
-            cfg[f"{nm} {dx}"] = cc.NumberColumn(
-                f"{nm} {dx}", format="%+,.2f",
-                help=("Premium change since yesterday's close (₹)." if by != "IV" else
-                      "IV pressure since the first reading: the strike's IV change minus "
-                      "what the index move alone explains (slide along the smile). Vol "
-                      f"points; under {IV_BAND} = unclear."))
-            cfg[f"{nm} volume"] = cc.NumberColumn(f"{nm} volume", format="%,.0f",
-                                                  help="Contracts traded today.")
-            cfg[f"{nm} fresh %"] = cc.NumberColumn(
-                f"{nm} fresh %", format="%+.1f%%",
-                help="OI change ÷ volume. Near ±100% = nearly every trade opened (+) or "
-                     "closed (−) a position: positional money. Near 0% = heavy trading that "
-                     "left positions unchanged: intraday churn, the state means little.")
-        cfg["Calls − puts ΔOI"] = cc.NumberColumn("Calls − puts ΔOI", format="%+,.0f")
-        for nm in ("Call", "Put"):
-            cfg[f"{nm} IV vs chain"] = cc.NumberColumn(
-                f"{nm} IV vs chain", format="%+.1f",
-                help="This strike's IV move today minus the whole chain's (vol points), with "
-                     "the index move's effect taken out. + = paid up here more than elsewhere "
-                     "(buyers), − = sold here more than elsewhere (writers).")
-            cfg[f"{nm} check"] = cc.TextColumn(
-                f"{nm} check",
-                help="Does the IV agree with the premium label? ✅ confirmed · ⚠️ IV points the "
-                     f"other way · ≈ IV moved under {CHECK_BAND} pts vs the chain (the premium "
-                     "move is just the index) · churn = OI change under "
-                     f"{CHURN_FRESH:.0%} of the volume.")
-        cfg["Strike says (checked)"] = cc.TextColumn(
-            "Strike says (checked)",
-            help="The verdict again, counting only sides whose label the IV confirmed (or "
-                 "using the IV's reading where it disagreed). Index-move-only sides count zero.")
-        if chk is not None and not tab.empty:
-            # most decision-useful first: strike, verdicts, then the numbers
-            lead = [c for c in ("Strike", "Call state", "Call check", "Put state", "Put check",
-                                "Strike says", "Strike says (checked)") if c in tab.columns]
-            tab = tab[lead + [c for c in tab.columns if c not in lead]]
-        st.dataframe(tab, column_config=cfg, hide_index=True, width="stretch")
-        with _fold(st, "ℹ️ How to read this table — states, dots, the IV check"):
-            if chk is not None:
-                if expiry_day:
-                    st.caption("Expiry day of this contract: IV is not used for the check today.")
-                elif chk.get("common") is not None:
-                    cm = chk["common"]
-                    st.caption(
-                        f"**The check** — IV since {'yesterday’s close' if chk['base'] == 'close' else 'the first reading today'}"
-                        f", index effect removed. Whole chain (strikes within ±5%): **{cm:+.1f} vol "
-                        "pts** — "
-                        + ("options got cheaper everywhere (sellers in charge market-wide)" if cm < -CHECK_BAND
-                           else "options got dearer everywhere (buyers in charge market-wide)" if cm > CHECK_BAND
-                           else "about flat")
-                        + ". Each strike is judged AGAINST that: ✅ when its own IV move agrees "
-                        "with the premium label, ⚠️ when it points the other way, ≈ when the premium "
-                        "label is just the index move. **One IV per strike:** put-call parity ties a "
-                        "strike's call and put to the same volatility, so IV says vol was bought or "
-                        "sold AT that strike, not through which side — it is pinned on the side whose "
-                        "OI grew (11 Nov Bank Nifty 60,600: call +1.0, put +1.1). A consistency check "
-                        "on the day's numbers, not a sight of the trades (NSE's chain does not show "
-                        "who hit whom).")
-            st.caption("**Calls:** long build-up / short covering = 🟢 bullish, short build-up "
-                       "(call writing) / long unwinding = 🔴 bearish. **Puts:** the mirror — put "
-                       "writing (short build-up) and put long unwinding are 🟢, put buying (long "
-                       "build-up) and put short covering are 🔴. An OI change under "
-                       f"{OI_FLOOR:.0%} of the strike's OI = quiet. ★ = the morning's centre strike, "
-                       "◀ index = strike nearest the index now.")
+                if by == "premium":
+                    try:
+                        dday = dt.date.fromisoformat(str(latest.get("t", ""))[:10])
+                        chk = day_check(df, latest, close_base(code, dday, str(latest.get("e", ""))[:10]))
+                    except ValueError:
+                        chk = None
+                tab = drill_table(latest, df, ks, center, by, latest.get("u"), chk, expiry_day)
+                dx = "Δ premium" if by != "IV" else "Δ IV"
+                cc = st.column_config
+                cfg = {}
+                for nm in ("Call", "Put"):
+                    cfg[f"{nm} OI"] = cc.NumberColumn(f"{nm} OI", format="%,.0f")
+                    cfg[f"{nm} ΔOI"] = cc.NumberColumn(f"{nm} ΔOI", format="%+,.0f",
+                                                       help="Contracts added (+) or cut (−) since "
+                                                            "yesterday's close.")
+                    cfg[f"{nm} {dx}"] = cc.NumberColumn(
+                        f"{nm} {dx}", format="%+,.2f",
+                        help=("Premium change since yesterday's close (₹)." if by != "IV" else
+                              "IV pressure since the first reading: the strike's IV change minus "
+                              "what the index move alone explains (slide along the smile). Vol "
+                              f"points; under {IV_BAND} = unclear."))
+                    cfg[f"{nm} volume"] = cc.NumberColumn(f"{nm} volume", format="%,.0f",
+                                                          help="Contracts traded today.")
+                    cfg[f"{nm} fresh %"] = cc.NumberColumn(
+                        f"{nm} fresh %", format="%+.1f%%",
+                        help="OI change ÷ volume. Near ±100% = nearly every trade opened (+) or "
+                             "closed (−) a position: positional money. Near 0% = heavy trading that "
+                             "left positions unchanged: intraday churn, the state means little.")
+                cfg["Calls − puts ΔOI"] = cc.NumberColumn("Calls − puts ΔOI", format="%+,.0f")
+                for nm in ("Call", "Put"):
+                    cfg[f"{nm} IV vs chain"] = cc.NumberColumn(
+                        f"{nm} IV vs chain", format="%+.1f",
+                        help="This strike's IV move today minus the whole chain's (vol points), with "
+                             "the index move's effect taken out. + = paid up here more than elsewhere "
+                             "(buyers), − = sold here more than elsewhere (writers).")
+                    cfg[f"{nm} check"] = cc.TextColumn(
+                        f"{nm} check",
+                        help="Does the IV agree with the premium label? ✅ confirmed · ⚠️ IV points the "
+                             f"other way · ≈ IV moved under {CHECK_BAND} pts vs the chain (the premium "
+                             "move is just the index) · churn = OI change under "
+                             f"{CHURN_FRESH:.0%} of the volume.")
+                cfg["Strike says (checked)"] = cc.TextColumn(
+                    "Strike says (checked)",
+                    help="The verdict again, counting only sides whose label the IV confirmed (or "
+                         "using the IV's reading where it disagreed). Index-move-only sides count zero.")
+                if chk is not None and not tab.empty:
+                    # most decision-useful first: strike, verdicts, then the numbers
+                    lead = [c for c in ("Strike", "Call state", "Call check", "Put state", "Put check",
+                                        "Strike says", "Strike says (checked)") if c in tab.columns]
+                    tab = tab[lead + [c for c in tab.columns if c not in lead]]
+                st.dataframe(tab, column_config=cfg, hide_index=True, width="stretch")
+                with _fold(st, "ℹ️ How to read this table — states, dots, the IV check"):
+                    if chk is not None:
+                        if expiry_day:
+                            st.caption("Expiry day of this contract: IV is not used for the check today.")
+                        elif chk.get("common") is not None:
+                            cm = chk["common"]
+                            st.caption(
+                                f"**The check** — IV since {'yesterday’s close' if chk['base'] == 'close' else 'the first reading today'}"
+                                f", index effect removed. Whole chain (strikes within ±5%): **{cm:+.1f} vol "
+                                "pts** — "
+                                + ("options got cheaper everywhere (sellers in charge market-wide)" if cm < -CHECK_BAND
+                                   else "options got dearer everywhere (buyers in charge market-wide)" if cm > CHECK_BAND
+                                   else "about flat")
+                                + ". Each strike is judged AGAINST that: ✅ when its own IV move agrees "
+                                "with the premium label, ⚠️ when it points the other way, ≈ when the premium "
+                                "label is just the index move. **One IV per strike:** put-call parity ties a "
+                                "strike's call and put to the same volatility, so IV says vol was bought or "
+                                "sold AT that strike, not through which side — it is pinned on the side whose "
+                                "OI grew (11 Nov Bank Nifty 60,600: call +1.0, put +1.1). A consistency check "
+                                "on the day's numbers, not a sight of the trades (NSE's chain does not show "
+                                "who hit whom).")
+                    st.caption("**Calls:** long build-up / short covering = 🟢 bullish, short build-up "
+                               "(call writing) / long unwinding = 🔴 bearish. **Puts:** the mirror — put "
+                               "writing (short build-up) and put long unwinding are 🟢, put buying (long "
+                               "build-up) and put short covering are 🔴. An OI change under "
+                               f"{OI_FLOOR:.0%} of the strike's OI = quiet. ★ = the morning's centre strike, "
+                               "◀ index = strike nearest the index now.")
+        _own_fragment(st, _strike_table_section)
 
         # states for the WHOLE ladder once (the IV fit runs per reading, not per strike):
         # the alert judges every strike against the ladder's day; the grids show the bucket
@@ -7591,11 +7599,17 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                     st.caption(f"The first bar counts from yesterday's close (the gap, "
                                f"{idx['pts'].iloc[0]:+,.0f}) and is cut to the session's scale so the "
                                "other bars stay readable — hover it for the full number.")
-        try:
-            _fut_strip(st, code, fut_rows or [], mins, x_enc, blocks, n, Y_W, first_b,
-                       running_b, dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
-        except Exception as exc:                             # noqa: BLE001 - never block the grids
-            st.caption(f"Futures row not shown: {type(exc).__name__}: {exc}")
+        def _fut_row_section():                              # closed dropdown (user, 30 Dec 2026)
+            box, op = _lazy(st, "🟩🟥 Index futures — who did what, block by block", f"if_lazy_futrow_{code}")
+            if not op:
+                return
+            with box:
+                try:
+                    _fut_strip(st, code, fut_rows or [], mins, x_enc, blocks, n, Y_W, first_b,
+                               running_b, dt.date.fromisoformat(str(latest.get("t", ""))[:10]))
+                except Exception as exc:                     # noqa: BLE001 - never block the grids
+                    st.caption(f"Futures row not shown: {type(exc).__name__}: {exc}")
+        _own_fragment(st, _fut_row_section)
         if not fut_rows and (latest or {}).get("src") == "fyers":
             st.caption("📈 Index futures: not available for this imported session — the "
                        "source (Tradebot's Fyers capture) has futures prices but no intraday "
@@ -10854,12 +10868,8 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
     _bucket_section(st, code, latest, first, df, strikes, center, lot, h.get("move_pct"),
                     fut_rows, fixed)
     # HELD in closed dropdowns (user, 16 Dec 2026: not watched — load faster, keep them):
-    # nothing inside runs until opened. ss is still built: Volatility below reads it (PCR,
-    # max pain, ATM IV, straddle — none depends on 'Count from', which only moves calls /
-    # puts); 'Count from' keeps its last choice while the box is shut.
-    base = st.session_state.get(f"if_base_{code}") or "since yesterday's close"
-    ss = session_series(df, rows, strikes, lot, "first" if base.startswith("since this") else "yday",
-                        step)
+    # nothing inside runs until opened. 'Count from' only moves calls / puts and keeps its last
+    # choice while the box is shut.
     # a FIXED label: the expander's identity includes it, so a count in it (the strike gap
     # changes the ladder) would shut the box whenever the count moved
     box, op = _lazy(st, "📈 Calls vs puts in the ladder's strikes through the session",
@@ -10871,9 +10881,8 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
                 "Count from", ["since yesterday's close", "since this morning's first reading"],
                 default="since yesterday's close", key=f"if_base_{code}") \
                 or "since yesterday's close"
-            if b2 != base:               # a pick inside the box: this run's lines follow it
-                ss = session_series(df, rows, strikes, lot,
-                                    "first" if b2.startswith("since this") else "yday", step)
+            ss = session_series(df, rows, strikes, lot,
+                                "first" if b2.startswith("since this") else "yday", step)
             if not ss.empty:
                 unit = "₹ Cr" if lot else "contracts"
                 _index_line(st, ss["spot"], DISPLAY[code], o_lvl)
@@ -10931,35 +10940,45 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
                        "block. The first block counts from yesterday's close, so the opening rush is "
                        "in it; each row sums to the strike's change at the last reading.")
 
-    st.subheader("Open interest now")
-    _profile(st, latest, strikes, atm_now)
+    # closed dropdowns, each its own fragment: a click draws that one only (user, 30 Dec 2026)
+    def _oi_now_section():
+        box, op = _lazy(st, "📊 Open interest now — calls and puts at each strike", f"if_lazy_oinow_{code}")
+        if op:
+            with box:
+                _profile(st, latest, strikes, atm_now)
+    _own_fragment(st, _oi_now_section)
 
-    st.subheader("Volatility")
-    v1, v2 = st.columns(2)
-    with v1:
-        st.caption("IV across strikes — now vs the first reading (dashed)")
-        _smile(st, latest, first, strikes, atm_now, ivbase)
-    with v2:
-        if not ss.empty:
-            st.caption("ATM IV and ATM straddle through the session")
-            _lines(st, ss[["atm iv"]].rename(columns={"atm iv": "ATM IV %"}), "IV %",
-                   height=120, fmt=".2f")
-            _lines(st, ss[["straddle"]].rename(columns={"straddle": "ATM straddle ₹"}), "₹",
-                   height=120, fmt=",.1f")
-    if not ss.empty:
-        p1, p2 = st.columns(2)
-        with p1:
-            st.caption("PCR (Put-Call Ratio) through the session")
-            _panel_lines(st, ss[["pcr_band", "pcr_all"]].rename(
-                columns={"pcr_band": f"{len(strikes)} strikes", "pcr_all": "whole chain"}),
-                "put ÷ call OI", height=160, fmt=".2f", width=230)
-        with p2:
-            st.caption("Max pain vs the index")
-            _lines(st, ss[["max pain", "spot"]].rename(columns={"spot": "index"}), "level",
-                   height=170, fmt=",.0f")
+    def _volatility_section():
+        box, op = _lazy(st, "🌊 Volatility — IV, straddle, PCR and max pain", f"if_lazy_vol_{code}")
+        if not op:
+            return
+        with box:
+            ss = session_series(df, rows, strikes, lot, "yday", step)
+            v1, v2 = st.columns(2)
+            with v1:
+                st.caption("IV across strikes — now vs the first reading (dashed)")
+                _smile(st, latest, first, strikes, atm_now, ivbase)
+            with v2:
+                if not ss.empty:
+                    st.caption("ATM IV and ATM straddle through the session")
+                    _lines(st, ss[["atm iv"]].rename(columns={"atm iv": "ATM IV %"}), "IV %",
+                           height=120, fmt=".2f")
+                    _lines(st, ss[["straddle"]].rename(columns={"straddle": "ATM straddle ₹"}), "₹",
+                           height=120, fmt=",.1f")
+            if not ss.empty:
+                p1, p2 = st.columns(2)
+                with p1:
+                    st.caption("PCR (Put-Call Ratio) through the session")
+                    _panel_lines(st, ss[["pcr_band", "pcr_all"]].rename(
+                        columns={"pcr_band": f"{len(strikes)} strikes", "pcr_all": "whole chain"}),
+                        "put ÷ call OI", height=160, fmt=".2f", width=230)
+                with p2:
+                    st.caption("Max pain vs the index")
+                    _lines(st, ss[["max pain", "spot"]].rename(columns={"spot": "index"}), "level",
+                           height=170, fmt=",.0f")
+    _own_fragment(st, _volatility_section)
 
     st.subheader("Index futures")
-    fs = fut_series(fut_rows)
     may_off = official_ok(st, code) and not pinned
     if not may_off and fut and str(fut.get("t", ""))[11:16] >= CLOSE_FROM.strftime("%H:%M"):
         fut = fut_rows[-1] if fut_rows else None      # an after-bell print is hindsight too
@@ -11010,13 +11029,22 @@ def _draw(st, code: str, expiry: str, day: dt.date, live: bool) -> None:
                                  help="Price change × OI change vs yesterday: long build "
                                       "(up, OI up), short build (down, OI up), short covering "
                                       "(up, OI down), long unwind (down, OI down).")})
-    if not fs.empty:
-        f1, f2 = st.columns(2)
-        with f1:
-            _lines(st, fs[["premium bps"]], "futures premium, bps", height=170, fmt="+.0f")
-        with f2:
-            _lines(st, fs[["oi %"]].rename(columns={"oi %": "futures OI vs yesterday %"}),
-                   "OI change %", height=170, zero=True, fmt="+.2f")
+    def _fut_lines_section():                                # closed dropdown (user, 30 Dec 2026)
+        box, op = _lazy(st, "📉 Futures premium and OI change through the session", f"if_lazy_futlines_{code}")
+        if not op:
+            return
+        with box:
+            fs = fut_series(fut_rows)
+            if not fs.empty:
+                f1, f2 = st.columns(2)
+                with f1:
+                    _lines(st, fs[["premium bps"]], "futures premium, bps", height=170, fmt="+.0f")
+                with f2:
+                    _lines(st, fs[["oi %"]].rename(columns={"oi %": "futures OI vs yesterday %"}),
+                           "OI change %", height=170, zero=True, fmt="+.2f")
+            else:
+                st.caption("No futures readings logged for this session.")
+    _own_fragment(st, _fut_lines_section)
     tr0 = fut_track(code, day).get(0)
     if tr0:
         st.caption(f"📏 Live futures OI change vs the evening file, nearest contract, the "

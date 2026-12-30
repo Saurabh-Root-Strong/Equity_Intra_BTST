@@ -898,7 +898,16 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
             "📊 Index futures — outlook by horizon (what the futures show now)",
             "🧾 Index options — outlook by horizon (who is buying / writing, by expiry)",
             "🕙 10:00 rest-of-day call — paper forward test (Nifty, Bank Nifty)",
-            "🕯 Each strike — calls − puts OI change, and who moved it"} <= held
+            "🕯 Each strike — calls − puts OI change, and who moved it",
+            # closed since 30 Dec 2026 (user)
+            "📋 Strike table — who is in calls and puts at each strike",
+            "🟩🟥 Index futures — who did what, block by block",
+            "📊 Open interest now — calls and puts at each strike",
+            "🌊 Volatility — IV, straddle, PCR and max pain",
+            "📉 Futures premium and OI change through the session"} <= held
+    # the two buttons drive other sections too: they stay in sight with the table shut
+    assert {"if_dby_NIFTY", "if_dblk_NIFTY"} <= {x.key for x in at.segmented_control}
+    assert not any("Max pain vs the index" in c.value for c in at.caption)
     assert any(x in held for x in ("🏆 Biggest blocks since the last expiry — cycle record",
                                    "📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour by hour · 🏆 cycle record"))
     said = " ".join(m.value for m in at.markdown)
@@ -910,6 +919,8 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
     at.run()
     assert not at.exception, at.exception
     assert any("Each cell = contracts opened" in c.value for c in at.caption)   # built now
+    assert any("Max pain vs the index" in c.value for c in at.caption)
+    assert any("Strike says" in d.value.columns for d in at.dataframe)
     said = " ".join(m.value for m in at.markdown)
     assert "Tug of war" in said and "who moved it" in said and "Day total per strike" in said
     assert "blocks ending at" in said and "Session:" in said
