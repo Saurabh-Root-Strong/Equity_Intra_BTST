@@ -4408,6 +4408,9 @@ def _backward_grids(st, df: pd.DataFrame, ks: list, mins: int, by: str, center,
     import altair as alt
     if df.empty:
         return
+    box, op = _lazy(st, "🔁 Same grids counted BACK from the latest reading", "if_lazy_back")
+    if not op:                                               # shut = not built (user, 29 Dec 2026: page load)
+        return
     anchor = df["t"].max()
     stb = strike_states(df, ks, mins, by, anchor)
     if stb.empty:
@@ -4436,11 +4439,9 @@ def _backward_grids(st, df: pd.DataFrame, ks: list, mins: int, by: str, center,
     n = len(blocks)
     stb["cell"] = (stb["word"] if n <= 14 else
                    stb["word"].map(SHORT_WORD).fillna("") if n <= 80 else "")
-    # collapsed by default (user, 13 Nov 2026): a second pair of grids doubles the page; the
-    # title carries what it is and when it was cut, so the closed box still says something
-    with st.expander(f"🔁 Same grids counted BACK from the latest reading — {span} blocks "
-                     f"ending at {anchor:%H:%M} (the right-most column is 'the last {span}')",
-                     expanded=False):
+    # collapsed by default (user, 13 Nov 2026): a second pair of grids doubles the page
+    with box:
+        st.markdown(f"**{span} blocks ending at {anchor:%H:%M}** (the right-most column is 'the last {span}')")
         st.caption(f"{pick}: each column is labelled by the time it ENDS; the forward grids "
                    "above are labelled by the start.")
         x_enc = alt.X("blk:O", title=None, sort=blocks, scale=alt.Scale(domain=blocks),
@@ -4481,9 +4482,13 @@ def _alerts(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap: dict,
                 return al
             # a dropdown, closed: a quiet day has nothing flagged (user, 10 Dec 2026). The
             # label stays fixed so Streamlit keeps it open across reruns once opened.
-            with st.expander("⚡ No unusual block yet today — rank the day's blocks "
-                             "(top 5 / 10 / 20 / 50)", expanded=False):
-                _top_box(st, code, stt_all, mins, center, bmap, latest, df, note)
+            def _quiet_section():
+                box, op = _lazy(st, "⚡ No unusual block yet today — rank the day's blocks (top 5 / 10 / 20 / 50)",
+                                f"if_lazy_quiet_{code}")
+                if op:
+                    with box:
+                        _top_box(st, code, stt_all, mins, center, bmap, latest, df, note)
+            _own_fragment(st, _quiet_section)
         return al
     # a flagged day: no separate ⚡ list — it repeated lines the 📊 ranking already shows
     # (user, 5 Dec 2026); the ranking marks them ⚡ and carries the rule
@@ -4507,19 +4512,27 @@ def _rank_expander(st, code: str, stt_all: pd.DataFrame, mins: int, center, bmap
     if al.empty or ranked_blocks(stt_all, mins, "oi").empty:
         return False
     flagged = {(float(k), s, pd.Timestamp(b)) for k, s, b in zip(al["K"], al["side"], al["block"])}
-    with st.expander(f"📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour "
-                     f"by hour · ⚡ {len(al)} unusual today", expanded=False):
-        if top is not None:
-            top()
-        _top_box(st, code, stt_all, mins, center, bmap, latest, df, flagged=flagged)
-        st.caption(
-            f"⚡ = unusual: one strike-side's OI change ≥ {ALERT_X:.0f}× the day's big blocks so "
-            f"far (the {ALERT_Q:.0%} point of |OI change| over every strike, side and block "
-            f"before it) and ≥ {ALERT_MIN_SHARE:.0%} of that side's OI on the ladder; the same "
-            "rule sends the 🔔 alerts. A ⚡ block outside the top you picked is not shown: pick a "
-            "bigger top. Live OI is provisional: 'half taken back next block' marks a print "
-            "that reversed. Size is not direction — Tradebot's archive found an OI surge "
-            "precedes SMALLER moves.")
+    # the count stands beside the box, not in its title: a title that changes is a new, shut box
+    st.caption(f"⚡ {len(al)} unusual today")
+
+    def _rank_section():
+        box, op = _lazy(st, "📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour by hour · 🏆 cycle record",
+                        f"if_lazy_rank_{code}")
+        if not op:                                           # shut = not built (user, 29 Dec 2026: page load)
+            return
+        with box:
+                if top is not None:
+                    top()
+                _top_box(st, code, stt_all, mins, center, bmap, latest, df, flagged=flagged)
+                st.caption(
+                    f"⚡ = unusual: one strike-side's OI change ≥ {ALERT_X:.0f}× the day's big blocks so "
+                    f"far (the {ALERT_Q:.0%} point of |OI change| over every strike, side and block "
+                    f"before it) and ≥ {ALERT_MIN_SHARE:.0%} of that side's OI on the ladder; the same "
+                    "rule sends the 🔔 alerts. A ⚡ block outside the top you picked is not shown: pick a "
+                    "bigger top. Live OI is provisional: 'half taken back next block' marks a print "
+                    "that reversed. Size is not direction — Tradebot's archive found an OI surge "
+                    "precedes SMALLER moves.")
+    _own_fragment(st, _rank_section)
     return True
 
 
@@ -4707,9 +4720,11 @@ def _fut_outlook_box(st, code: str, latest: dict, fut_rows: list | None) -> None
     charts (user, 21 Dec 2026). Own fragment; never blocks the page."""
     if not fut_rows:
         return
-    with st.expander("📊 Index futures — outlook by horizon (what the futures show now)",
-                     expanded=False):
-        def _fut_ol_section():
+    def _fut_ol_section():                                      # shut = not worked out (user, 29 Dec 2026: page load)
+        box, op = _lazy(st, "📊 Index futures — outlook by horizon (what the futures show now)", f"if_lazy_fut_ol_{code}")
+        if not op:
+            return
+        with box:
             try:
                 from . import fut_outlook
                 fut_outlook.render(st, code, fut_rows,      # fut_rows: already cut by the timer
@@ -4717,15 +4732,17 @@ def _fut_outlook_box(st, code: str, latest: dict, fut_rows: list | None) -> None
                                    now=_timer_upto(st)[1])
             except Exception as exc:                         # noqa: BLE001 - never block the page
                 st.caption(f"Futures outlook not shown: {type(exc).__name__}: {exc}")
-        _own_fragment(st, _fut_ol_section)
+    _own_fragment(st, _fut_ol_section)
 
 
 def _opt_outlook_box(st, code: str, latest: dict) -> None:
     """🧾 the options twin of the futures outlook (opt_outlook): who buys / writes by zone, per
     horizon. Its own fragment; never blocks the page."""
-    with st.expander("🧾 Index options — outlook by horizon (who is buying / writing, by expiry)",
-                     expanded=False):
-        def _opt_section():
+    def _opt_section():                                      # shut = not worked out (user, 29 Dec 2026: page load)
+        box, op = _lazy(st, "🧾 Index options — outlook by horizon (who is buying / writing, by expiry)", f"if_lazy_opt_ol_{code}")
+        if not op:
+            return
+        with box:
             try:
                 from . import opt_outlook
                 upto, now = _timer_upto(st)
@@ -4733,7 +4750,7 @@ def _opt_outlook_box(st, code: str, latest: dict) -> None:
                                    latest.get("t"), upto=upto, now=now)
             except Exception as exc:                         # noqa: BLE001 - never block the page
                 st.caption(f"Options outlook not shown: {type(exc).__name__}: {exc}")
-        _own_fragment(st, _opt_section)
+    _own_fragment(st, _opt_section)
 
 
 def _ladder_box(st, code: str, latest: dict, fut_rows: list | None) -> None:
@@ -4750,18 +4767,30 @@ def _ladder_box(st, code: str, latest: dict, fut_rows: list | None) -> None:
         _own_fragment(st, _ladder_section)
 
 
+def _rod_record() -> None:
+    try:
+        from . import opt_outlook, rod_call
+        rod_call.catch_up_soon(_now(), opt_outlook.history().get("cal"))
+    except Exception as exc:                                 # noqa: BLE001 - never block the page
+        _log_error("rod", f"{type(exc).__name__}: {exc}")
+
+
 def _rod_box(st, code: str, latest: dict) -> None:
     """🕙 the 10:00 rest-of-day call — paper forward test, rule fixed 22 Dec 2026 (rod_call).
     Fixed label: a label carrying the live P&L would be a new, closed box every minute."""
-    with st.expander("🕙 10:00 rest-of-day call — paper forward test (Nifty, Bank Nifty)", expanded=False):
-        def _rod_section():
+    def _rod_section():                                      # shut = not worked out (user, 29 Dec 2026: page load)
+        box, op = _lazy(st, "🕙 10:00 rest-of-day call — paper forward test (Nifty, Bank Nifty)", f"if_lazy_rod_ol_{code}")
+        if not op:
+            _rod_record()                                    # its forward ledger is written shut or open
+            return
+        with box:
             try:
                 from . import rod_call
                 rod_call.render(st, code, dt.date.fromisoformat(str(latest.get("t", ""))[:10]),
                                 upto=_timer_upto(st)[0])
             except Exception as exc:                         # noqa: BLE001 - never block the page
                 st.caption(f"10:00 call not shown: {type(exc).__name__}: {exc}")
-        _own_fragment(st, _rod_section)
+    _own_fragment(st, _rod_section)
 
 
 def _wrong_side(st, code: str, df: pd.DataFrame, strikes: list, expiry_day: bool) -> None:
@@ -5425,6 +5454,8 @@ def _log_draw(what: str, secs: float) -> None:
     """One line a draw in data/index_fno/draw_times.log (user, 16 Dec 2026: 'Wall view takes
     much time to open' — the browser's wait, measured where the test harness can't: it runs
     no partial fragments). Kept under ~200 KB; never raises."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):               # a test run is not the user's page
+        return
     try:
         if DRAW_LOG.exists() and DRAW_LOG.stat().st_size > 200_000:
             DRAW_LOG.replace(DRAW_LOG.with_suffix(".log.1"))
@@ -7570,10 +7601,14 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                        "source (Tradebot's Fyers capture) has futures prices but no intraday "
                        "futures OI, and drawing build-up / covering without it would invent it.")
         if fut_rows:
-            with st.expander("📈 Index futures — OI through the day (build-up · covering · "
-                             "unwinding)", expanded=True):
-                # its own fragment: Window / Chart / Wall view redraw only this chart
-                def _fut_section():
+            # its own fragment: Window / Chart / Wall view redraw only this chart; shut = not built
+            # (user, 29 Dec 2026: page load)
+            def _fut_section():
+                box, op = _lazy(st, "📈 Index futures — OI through the day (build-up · covering · unwinding)",
+                                f"if_lazy_fut_{code}")
+                if not op:
+                    return
+                with box:
                     try:
                         st.markdown("Session:" + session_tag(latest, fut_rows)[2:])
                         sty = _pick(st, st, "seg", f"if_fut_style_{code}", "Chart",
@@ -7608,7 +7643,7 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                                               blk_where=cb)
                     except Exception as exc:                     # noqa: BLE001 - never block the grids
                         st.caption(f"Futures chart not shown: {type(exc).__name__}: {exc}")
-                _own_fragment(st, _fut_section)
+            _own_fragment(st, _fut_section)
         ectx = _expiry_ctx(st)
         # CALLS / PUTS grids in a dropdown, closed (user, 10 Dec 2026); fixed label so an
         # opened one stays open across reruns. The index + expiry row between them has a
@@ -7647,83 +7682,88 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         _backward_grids(st, df, ks, mins, by, center, order, pick, Y_W, klab, expiry_day)
 
         # 2) the day added up, per strike
-        with st.expander(f"Day total per strike — who did what, added up ({pick})"):
-            # 1) THE DAY IN ONE PICTURE: per strike and side, today's contracts split by who did it
-            flow = day_flow(stt)
-            if not flow.empty:
-                flow["strike"] = [klab(k) for k in flow["K"]]
-                flow["panel"] = flow["side"].map({"CE": "CALLS", "PE": "PUTS"})
-                net = (flow.groupby(["panel", "strike"])
-                       .agg(total=("v", "sum"), net=("signed", "sum")).reset_index())
-                net["lab"] = [("🟢 " if n > 0 else "🔴 " if n < 0 else "⚪ ") + f"net {n:+,.0f}"
-                              for n in net["net"]]
-                # one data frame for every layer (Altair facets need it): the label rides on the
-                # first row of each strike-side
-                flow = flow.merge(net, on=["panel", "strike"], how="left")
-                flow["first"] = ~flow.duplicated(["panel", "strike"])
-                y_enc = alt.Y("strike:N", sort=order, title=None,
-                              axis=alt.Axis(labelFontSize=11, labelFontWeight="bold"))
-                bars = (alt.Chart().mark_bar().encode(
-                    y=y_enc, x=alt.X("v:Q", title="contracts", stack="zero",
-                                     axis=alt.Axis(format="~s")),
-                    color=alt.Color("word:N", title=None,
-                                    scale=alt.Scale(domain=list(WHO_COLORS),
-                                                    range=list(WHO_COLORS.values())),
-                                    legend=alt.Legend(orient="bottom")),
-                    order=alt.Order("rank:Q"),
-                    tooltip=[alt.Tooltip("panel:N", title="side"), alt.Tooltip("strike:N"),
-                             alt.Tooltip("word:N", title="who"),
-                             alt.Tooltip("v:Q", title="contracts", format=",.0f"),
-                             alt.Tooltip("effect:N", title="for the index")]))
-                labels = (alt.Chart().mark_text(align="left", dx=4, fontSize=10, color="#d0d4da")
-                          .transform_filter("datum.first")
-                          .encode(y=y_enc, x="total:Q", text="lab:N"))
-                ch = (alt.layer(bars, labels, data=flow).properties(height=34 * len(ks), width=430)
-                      .facet(column=alt.Column("panel:N", title=None, sort=["CALLS", "PUTS"],
-                                               header=alt.Header(labelFontSize=13,
-                                                                 labelFontWeight="bold"))))
-                _show_chart(st, ch)
-                st.caption(
-                    "Each bar = the contracts that changed hands into or out of positions at that "
-                    "strike today, split by who: **Buyers in** (new longs) · **Writers in** (new "
-                    "shorts — they sold the option) · **Writers out** (shorts buying back) · "
-                    "**Buyers out** (longs selling). **Net** = contracts that help the index UP minus "
-                    "those that push it DOWN — calls: buyers in + writers out are up; puts: the "
-                    "mirror, writers in + buyers out are up.")
+        def _totals_section():
+            box, op = _lazy(st, "🧮 Day total per strike and tug of war — who did what, added up", f"if_lazy_totals_{code}")
+            if not op:                                       # shut = not built (user, 29 Dec 2026: page load)
+                return
+            with box:
+                st.markdown(f"**Day total per strike** — {pick}")
+                # 1) THE DAY IN ONE PICTURE: per strike and side, today's contracts split by who did it
+                flow = day_flow(stt)
+                if not flow.empty:
+                    flow["strike"] = [klab(k) for k in flow["K"]]
+                    flow["panel"] = flow["side"].map({"CE": "CALLS", "PE": "PUTS"})
+                    net = (flow.groupby(["panel", "strike"])
+                           .agg(total=("v", "sum"), net=("signed", "sum")).reset_index())
+                    net["lab"] = [("🟢 " if n > 0 else "🔴 " if n < 0 else "⚪ ") + f"net {n:+,.0f}"
+                                  for n in net["net"]]
+                    # one data frame for every layer (Altair facets need it): the label rides on the
+                    # first row of each strike-side
+                    flow = flow.merge(net, on=["panel", "strike"], how="left")
+                    flow["first"] = ~flow.duplicated(["panel", "strike"])
+                    y_enc = alt.Y("strike:N", sort=order, title=None,
+                                  axis=alt.Axis(labelFontSize=11, labelFontWeight="bold"))
+                    bars = (alt.Chart().mark_bar().encode(
+                        y=y_enc, x=alt.X("v:Q", title="contracts", stack="zero",
+                                         axis=alt.Axis(format="~s")),
+                        color=alt.Color("word:N", title=None,
+                                        scale=alt.Scale(domain=list(WHO_COLORS),
+                                                        range=list(WHO_COLORS.values())),
+                                        legend=alt.Legend(orient="bottom")),
+                        order=alt.Order("rank:Q"),
+                        tooltip=[alt.Tooltip("panel:N", title="side"), alt.Tooltip("strike:N"),
+                                 alt.Tooltip("word:N", title="who"),
+                                 alt.Tooltip("v:Q", title="contracts", format=",.0f"),
+                                 alt.Tooltip("effect:N", title="for the index")]))
+                    labels = (alt.Chart().mark_text(align="left", dx=4, fontSize=10, color="#d0d4da")
+                              .transform_filter("datum.first")
+                              .encode(y=y_enc, x="total:Q", text="lab:N"))
+                    ch = (alt.layer(bars, labels, data=flow).properties(height=34 * len(ks), width=430)
+                          .facet(column=alt.Column("panel:N", title=None, sort=["CALLS", "PUTS"],
+                                                   header=alt.Header(labelFontSize=13,
+                                                                     labelFontWeight="bold"))))
+                    _show_chart(st, ch)
+                    st.caption(
+                        "Each bar = the contracts that changed hands into or out of positions at that "
+                        "strike today, split by who: **Buyers in** (new longs) · **Writers in** (new "
+                        "shorts — they sold the option) · **Writers out** (shorts buying back) · "
+                        "**Buyers out** (longs selling). **Net** = contracts that help the index UP minus "
+                        "those that push it DOWN — calls: buyers in + writers out are up; puts: the "
+                        "mirror, writers in + buyers out are up.")
 
-
-        bb = bull_bear(stt)
-        if not bb.empty:
-            bb["blk"] = pd.to_datetime(bb["block"]).dt.strftime("%H:%M")
-            bb["span"] = block_span(bb["block"], mins, first_b, running_b).values
-            long = pd.concat([
-                bb.assign(kind="bullish contracts", v=bb["bull"]),
-                bb.assign(kind="bearish contracts", v=-bb["bear"])])
-            last = bb.iloc[-1]
-            st.markdown(f"**Tug of war in {pick}: bullish vs bearish contracts per block**")
-            bars = (alt.Chart(long).mark_bar(opacity=0.85).encode(
-                x=x_enc, y=alt.Y("v:Q", title="contracts", axis=alt.Axis(format="~s")),
-                color=alt.Color("kind:N", title=None,
-                                scale=alt.Scale(domain=["bullish contracts", "bearish contracts"],
-                                                range=["#1f9d55", "#d64545"]),
-                                legend=alt.Legend(orient="bottom")),
-                tooltip=[alt.Tooltip("span:N", title="block"),
-                         alt.Tooltip("bull:Q", title="bullish contracts", format=",.0f"),
-                         alt.Tooltip("bear:Q", title="bearish contracts", format=",.0f"),
-                         alt.Tooltip("net:Q", title="net (bullish − bearish)", format="+,.0f")]))
-            net = (alt.Chart(bb).mark_tick(color="#ffffff", thickness=3, size=28)
-                   .encode(x=x_enc, y="net:Q",
-                           tooltip=[alt.Tooltip("net:Q", title="net", format="+,.0f")]))
-            zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#888").encode(y="y:Q")
-            _show_chart(st, (bars + zero + net).properties(height=200), width="stretch")
-            st.caption(
-                "Every strike's OI change in the block, sorted by what it does to the index: "
-                "**green up** = call buyers in, call writers out, put writers in, put buyers out; "
-                "**red down** = call writers in, call buyers out, put buyers in, put writers "
-                f"out. White tick = the difference. Last block ({last['blk']}): "
-                f"{last['bull']:,.0f} bullish vs {last['bear']:,.0f} bearish contracts. "
-                "These colours come from the premium, which mostly follows the index: they "
-                "restate where the index went in the block, not who is winning.")
+                bb = bull_bear(stt)
+                if not bb.empty:
+                    bb["blk"] = pd.to_datetime(bb["block"]).dt.strftime("%H:%M")
+                    bb["span"] = block_span(bb["block"], mins, first_b, running_b).values
+                    long = pd.concat([
+                        bb.assign(kind="bullish contracts", v=bb["bull"]),
+                        bb.assign(kind="bearish contracts", v=-bb["bear"])])
+                    last = bb.iloc[-1]
+                    st.markdown(f"**Tug of war in {pick}: bullish vs bearish contracts per block**")
+                    bars = (alt.Chart(long).mark_bar(opacity=0.85).encode(
+                        x=x_enc, y=alt.Y("v:Q", title="contracts", axis=alt.Axis(format="~s")),
+                        color=alt.Color("kind:N", title=None,
+                                        scale=alt.Scale(domain=["bullish contracts", "bearish contracts"],
+                                                        range=["#1f9d55", "#d64545"]),
+                                        legend=alt.Legend(orient="bottom")),
+                        tooltip=[alt.Tooltip("span:N", title="block"),
+                                 alt.Tooltip("bull:Q", title="bullish contracts", format=",.0f"),
+                                 alt.Tooltip("bear:Q", title="bearish contracts", format=",.0f"),
+                                 alt.Tooltip("net:Q", title="net (bullish − bearish)", format="+,.0f")]))
+                    net = (alt.Chart(bb).mark_tick(color="#ffffff", thickness=3, size=28)
+                           .encode(x=x_enc, y="net:Q",
+                                   tooltip=[alt.Tooltip("net:Q", title="net", format="+,.0f")]))
+                    zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#888").encode(y="y:Q")
+                    _show_chart(st, (bars + zero + net).properties(height=200), width="stretch")
+                    st.caption(
+                        "Every strike's OI change in the block, sorted by what it does to the index: "
+                        "**green up** = call buyers in, call writers out, put writers in, put buyers out; "
+                        "**red down** = call writers in, call buyers out, put buyers in, put writers "
+                        f"out. White tick = the difference. Last block ({last['blk']}): "
+                        f"{last['bull']:,.0f} bullish vs {last['bear']:,.0f} bearish contracts. "
+                        "These colours come from the premium, which mostly follows the index: they "
+                        "restate where the index went in the block, not who is winning.")
+        _own_fragment(st, _totals_section)
 
         # 📊 ranking and 🏆 record above ⚡ unusual blocks, the index + expiry row above
         # them all (user, 4 Dec 2026)
@@ -7736,7 +7776,12 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         # the 🏆 cycle record sits INSIDE the 📊 rank box, at its top (user, 22 Dec 2026); on a
         # quiet day there is no rank box, so it stands alone where it was
         if not _rank_expander(st, code, stt_all, mins, center, bmap, latest, al, df, top=_cycle):
-            _cycle()
+            def _cycle_section():
+                box, op = _lazy(st, "🏆 Biggest blocks since the last expiry — cycle record", f"if_lazy_cycle_{code}")
+                if op:
+                    with box:
+                        _cycle()
+            _own_fragment(st, _cycle_section)
         # futures then options outlook, each its own box, under the 🏆 same-stage record (user, 21 Dec 2026)
         _fut_outlook_box(st, code, latest, fut_rows)
         _opt_outlook_box(st, code, latest)
@@ -7757,6 +7802,12 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
         px = session_tag(latest) + px             # which day + expiry, on every heading
         # its own fragment: its switches redraw only the panels, not the whole page
         def _drv_section():
+            box, op = _lazy(st, "🕯 Each strike — calls − puts OI change, and who moved it", f"if_lazy_drv_{code}")
+            if op:                                           # shut = not built: it was a third of the page's load
+                with box:
+                    _drv_panels()
+
+        def _drv_panels():
             try:
                 dcw, dcb = st.columns([3, 2])
             except Exception:                                    # noqa: BLE001 - stub / no columns

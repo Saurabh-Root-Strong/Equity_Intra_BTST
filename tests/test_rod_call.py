@@ -119,3 +119,19 @@ def test_render_shows_both_indices_and_the_rule(logs, monkeypatch, tmp_path):
     html = next(x for x in out if "<table" in x)
     assert "\n" not in html and "NIFTY" in html and "BANKNIFTY" in html and "▲ LONG" in html
     assert any("Judged after 40 forward trades" in x for x in out)
+
+
+def test_the_ledger_is_written_with_the_box_shut(monkeypatch):
+    """29 Dec 2026: the box runs nothing while shut, so its daily record goes on by itself."""
+    import threading
+    calls = []
+    monkeypatch.setattr(rc, "catch_up", lambda today, cal: calls.append(today))
+    monkeypatch.setattr(rc, "_DONE", set())
+    now = dt.datetime(2026, 12, 30, 11, 0)
+    assert rc.catch_up_soon(now, None) is False                             # the usual IV change is still loading
+    assert rc.catch_up_soon(now, {"x": 1}) and not rc.catch_up_soon(now, {"x": 1})
+    assert rc.catch_up_soon(now.replace(hour=16), {"x": 1})                 # once more after the close
+    for t in threading.enumerate():
+        if t.name == "rod-call":
+            t.join(5)
+    assert calls == [now.date()] * 2

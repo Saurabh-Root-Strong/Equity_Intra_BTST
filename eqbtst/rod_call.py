@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import threading
 
 import numpy as np
 import pandas as pd
 
+_LOCK, _DONE = threading.Lock(), set()
 RULE = {"call_at": "10:00", "entry_within_min": 3, "exit_at": "15:25", "stop_bp": 60.0,
         "read": "options rest-of-day stance (puts − calls added since yesterday's close), confirmed"}
 RULE_VERSION = "rod-1 (22 Dec 2026)"
@@ -171,10 +173,32 @@ def record(code: str, day: dt.date, c: dict, name: str = LEDGER) -> bool:
 def catch_up(today: dt.date, cal: dict | None = None) -> int:
     """Write every finished forward day the page has not written yet (it may not have been
     opened that day) — computed from the logs, cut at 10:00, so it is the same call."""
-    from . import index_fno as f
-    n = 0
     if today < FORWARD_FROM:
         return 0
+    with _LOCK:                                              # the open box and catch_up_soon may meet
+        return _catch_up(today, cal)
+
+
+def catch_up_soon(now: dt.datetime, cal: dict | None) -> bool:
+    """catch_up() in the background, once a day and once more after the close: the ledger does not
+    wait for the box to be opened. Not before the options' usual IV change (`cal`) is loaded."""
+    key = (now.date(), now.time() >= dt.time(15, 45))
+    if cal is None or key in _DONE:
+        return False
+    _DONE.add(key)
+
+    def run():
+        try:
+            catch_up(now.date(), cal)
+        except Exception:                                    # noqa: BLE001 - tried again after the close / tomorrow
+            _DONE.discard(key)
+    threading.Thread(target=run, daemon=True, name="rod-call").start()
+    return True
+
+
+def _catch_up(today: dt.date, cal: dict | None) -> int:
+    from . import index_fno as f
+    n = 0
     have = load()
     done = set(zip(have["code"], have["d"]))
     for code in CODES:

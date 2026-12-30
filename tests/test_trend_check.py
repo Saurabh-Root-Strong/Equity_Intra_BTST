@@ -26,6 +26,7 @@ def log(tmp_path, monkeypatch):
     monkeypatch.setattr(f, "DATA_DIR", tmp_path)
 
     def put(rs, code="NIFTY"):
+        f._READ.clear()     # rewritten to the same size within a clock tick; the real log only grows
         f._path("chain", code, DAY).write_text("".join(json.dumps(r) + "\n" for r in rs))
     return put
 

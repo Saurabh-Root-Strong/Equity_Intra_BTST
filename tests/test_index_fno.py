@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 
 import numpy as np
 import pandas as pd
@@ -889,7 +890,19 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
             "📊 INDEX — points moved in each block, and the level",
             "📈 Calls vs puts in the ladder's strikes through the session",
             "📉 Strike by strike — calls vs puts through the session",
-            "🟦 Where positions were opened and closed — by block (heatmap)"} <= held
+            "🟦 Where positions were opened and closed — by block (heatmap)",
+            # held since 29 Dec 2026 (user: 'why its page getting much time to load')
+            "📈 Index futures — OI through the day (build-up · covering · unwinding)",
+            "🧮 Day total per strike and tug of war — who did what, added up",
+            "🔁 Same grids counted BACK from the latest reading",
+            "📊 Index futures — outlook by horizon (what the futures show now)",
+            "🧾 Index options — outlook by horizon (who is buying / writing, by expiry)",
+            "🕙 10:00 rest-of-day call — paper forward test (Nifty, Bank Nifty)",
+            "🕯 Each strike — calls − puts OI change, and who moved it"} <= held
+    assert any(x in held for x in ("🏆 Biggest blocks since the last expiry — cycle record",
+                                   "📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour by hour · 🏆 cycle record"))
+    said = " ".join(m.value for m in at.markdown)
+    assert "Tug of war" not in said and "who moved it" not in said and "Day total per strike" not in said
     # closed = nothing inside was built: none of their charts' captions is on the page
     assert not any("Each cell = contracts opened" in c.value for c in at.caption)
     assert boxes[top + "_twin_alerts"].value == boxes[top].value
@@ -897,6 +910,11 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
     at.run()
     assert not at.exception, at.exception
     assert any("Each cell = contracts opened" in c.value for c in at.caption)   # built now
+    said = " ".join(m.value for m in at.markdown)
+    assert "Tug of war" in said and "who moved it" in said and "Day total per strike" in said
+    assert "blocks ending at" in said and "Session:" in said
+    bad = [c.value for c in at.caption if re.search(r"not shown: \w+(Error|Exception)", c.value)]
+    assert not bad, bad
     assert top + "_twin" in {b.key for b in at.selectbox}                        # grids' twin
     pick = dt.date(2026, 11, 17)
     at.selectbox(key=top + "_twin_alerts").set_value(pick).run()
@@ -3598,6 +3616,9 @@ def test_chart_style_switch_works(tmpdir_fno, monkeypatch):
         index_fno.render_page(st)
 
     at = AppTest.from_function(app, default_timeout=60).run()
+    assert not calls and not at.exception                               # the box is shut: nothing drawn
+    at.session_state["if_lazy_drv_NIFTY"] = True                        # opened
+    at.run()
     assert calls and not at.exception
     calls.clear()
     at.button_group(key="if_drv_style").set_value("Line").run()
