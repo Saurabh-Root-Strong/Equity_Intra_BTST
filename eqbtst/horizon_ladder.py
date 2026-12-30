@@ -86,6 +86,7 @@ SHUT, CLOSED = dt.time(15, 29), "market closed"
 TAIL = 15                                    # minutes of the window that must fit before the close
 NET_LINE = ((15, 30, 60, 120, 180, 240), (0.012, hh.NET_BAND, oo.NET_BAND, 0.05, 0.065, 0.075))
 COL_W = (14, 19, 24, 19, 24)
+HALF = sum(COL_W[:3])                        # % of the width where the options half starts
 
 
 def oi_floor(mins):
@@ -102,10 +103,7 @@ def _scale(b) -> float:
     return float(b["ls"].iloc[0]) if b is not None and len(b) and "ls" in b else 1.0
 
 
-def side_word(sd) -> str:
-    """+1 / −1 / 0 → a coloured Bullish / Bearish / Neutral; '' when nothing was read."""
-    word, col = {1: ("Bullish", "#a5d6a7"), -1: ("Bearish", "#ef9a9a"), 0: ("Neutral", "#cfd8dc")}.get(sd, ("", ""))
-    return f"<b style='color:{col}'>{word}</b>" if word else ""
+side_word = hh.side_word
 
 
 def _split(r, day: bool, line: float) -> dict | None:
@@ -138,41 +136,54 @@ def side_text(net: float, own: float, line: float, thin: bool) -> str:
     return net_text(net / own, line)
 
 
-def split_tip(q: dict | None, v: float, since: str) -> str:
-    """The hover of the options lines: the strikes and contracts behind the ATM side, the OTM side and the total. The
-    strikes are the ones around the index NOW, compared with themselves earlier."""
-    if not q:
-        return ""
-    d, a, s, far = q["d"], q["a"], q["s"], q["far"]
-    at = lambda lo, hi: (" · " if hi - lo < 3 else " to ").join(                              # noqa: E731
-        f"{a + i * s:,.0f}" for i in (range(lo, hi + 1) if hi - lo < 3 else (lo, hi)))
-    who = lambda x: "puts ahead" if x > 0 else "calls ahead" if x < 0 else "even"            # noqa: E731
+def _strikes(q: dict, lo: int, hi: int) -> str:
+    """'25,000 · 25,100 · 25,200', or 'first to last' when there are more than three."""
+    at = [f"{q['a'] + i * q['s']:,.0f}" for i in range(lo, hi + 1)]
+    return " · ".join(at) if len(at) < 4 else f"{at[0]} to {at[-1]}"
+
+
+def _who(net: float) -> str:
+    return "Puts ahead" if net > 0 else "Calls ahead" if net < 0 else "Even"
+
+
+def _share(txt: str) -> str:
+    """The cell's own percent, so that the box and the cell never show two numbers; '' on a thin chain."""
+    m = re.search(r"ahead ([\d.]+%)", txt)
+    return m[1] if m else ""
+
+
+def split_lines(q: dict, v: float) -> list:
+    """The options box's lines (the user's layout, 30 Dec 2026): 'ATM side (25,000 · 25,100 · 25,200): Calls +300 · Puts +100
+    | Calls ahead +200 (3.3%) | Bearish'. The strikes are the ones around the index NOW, compared with themselves earlier."""
+    d, far, out = q["d"], q["far"], []
+    for name, k, at, c, p in (
+            ("ATM side", "atm", _strikes(q, -1, 1), d["atm", "c"], d["atm", "p"]),
+            ("OTM side", "otm", f"calls {_strikes(q, 2, far)}, puts {_strikes(q, -far, -2)}", d["oc", "c"], d["op", "p"])):
+        net, own = q[k]
+        sh = _share(side_text(net, own, q["line"], q["thin"])) if own > 0 else ""
+        end = (f"{_who(net)} <b>{oo._k(abs(net))}</b>{f' ({sh})' if sh else ''} | {side_word(oo.side_of(net / own, q['line']) or 0)}"
+               if own > 0 else "no open contracts")
+        out.append(f"<span class='ldp'><b>{name}</b> ({at}):</span> <span class='ldp'>Calls {oo._k(c)} · Puts {oo._k(p)} | {end}</span>")
+    net = q["atm"][0] + q["otm"][0]
     need = f"{oo.NET_MIN} contracts" if q["thin"] else f"{q['line'] * 100:.3g}%"
-    (na, oa), (no, oo_) = q["atm"], q["otm"]
-    own = lambda n: f"{np.ceil(q['line'] * n):,.0f}" if q["thin"] else need                  # noqa: E731
-    out = [f"New calls against new puts {since}.", "",
-           f"ATM side ({at(-1, 1)}): calls {oo._k(d['atm', 'c'])}, puts {oo._k(d['atm', 'p'])} "
-           f"= {who(na)} {oo._k(abs(na)).lstrip('+')} of {oa:,.0f} open, needs {own(oa)}",
-           f"OTM side (calls {at(2, far)}, puts {at(-far, -2)}): calls {oo._k(d['oc', 'c'])}, puts {oo._k(d['op', 'p'])} "
-           f"= {who(no)} {oo._k(abs(no)).lstrip('+')} of {oo_:,.0f} open, needs {own(oo_)}",
-           f"Total: {who(v)} {oo._k(abs(na + no)).lstrip('+')} of {q['z']:,.0f} open = {abs(v) * 100:.2f}%, needs {need}: "
-           + {1: "Bullish.", -1: "Bearish.", 0: "too small now, Neutral."}[oo.side_of(v, q["line"]) or 0]]
-    if na * no < 0:
-        out.append("The two sides pull opposite ways; the total decides.")
-    return "\n".join([*out, "", "Each side's % is of its own open contracts. The total sets the stance, not one side alone.",
-                      f"Only strikes every {s:,.0f} points count. They move with the index: ATM is now {a:,.0f}. "
-                      "Minus = contracts closed.", *_RULE])
+    sh = _share(net_text(v, q["line"], q["z"] if q["thin"] else None))
+    out.append(f"<b>Total</b>: Calls {oo._k(d['atm', 'c'] + d['oc', 'c'])} · Puts {oo._k(d['atm', 'p'] + d['op', 'p'])} | {_who(net)} "
+               f"<b>{oo._k(abs(net))}</b> ({f'{sh}, ' if sh else ''}needs {need}) | {side_word(oo.side_of(v, q['line']) or 0)}")
+    return out
 
 
-_RULE = ("Calls ahead past the line = SHORT, puts ahead past it = LONG, between = FLAT, after 2 checks in a row.",)
 _DOT = "border-bottom:1px dotted #78909c"
 
 
-def hover(txt: str, tip: str) -> str:
-    return f"<span title='{fo._tip(tip)}' style='cursor:help;{_DOT}'>{txt}</span>" if tip else txt
+def tip_box(txt: str, inner: str) -> str:
+    """txt with a hover box (HTML) drawn by the page. The browser's own tooltip (title=) closes on any key press, so it could
+    not be put in a screenshot (user, 30 Dec 2026). A click pins the box, a second click closes it."""
+    if not inner:
+        return txt
+    return f"<div class='ldt'><details><summary>{txt}</summary></details><div class='ldtip'>{inner}</div></div>"
 
 
-def opt_lines(r, day: bool, v: float, line: float, since: str) -> str:
+def opt_lines(r, day: bool, v: float, line: float) -> str:
     """The options cell's lines (user, 30 Dec 2026): ATM side and OTM side. The total that sets
     the stance is on hover; it shows in the cell only when the two sides cannot be read apart."""
     q = _split(r, day, line)
@@ -180,14 +191,55 @@ def opt_lines(r, day: bool, v: float, line: float, since: str) -> str:
         return net_text(v, line, None if day else r.get("zoi"))
     rows = [("ATM side", side_text(*q["atm"], q["line"], q["thin"])), ("OTM side", side_text(*q["otm"], q["line"], q["thin"]))]
     short = lambda t: re.sub(r" · needs [^·]* · ", " | ", t)      # 'needs' is on hover (user, 30 Dec 2026: too much text)
-    return (f"<div title='{fo._tip(split_tip(q, v, since))}' style='cursor:help'>" + "".join(
-        f"<div><span{f' style={chr(39)}{_DOT}{chr(39)}' if n == 'OTM side' else ''}>{n} → {short(t)}</span></div>"
-        for n, t in rows) + "</div>")
+    return "".join(f"<div><span{f' style={chr(39)}{_DOT}{chr(39)}' if n == 'OTM side' else ''}>{n} → {short(t)}</span></div>"
+                   for n, t in rows)
+
+
+def opt_sheet(b: pd.DataFrame | None, day: bool, w: int = 0, raw_late: bool = False, notes: list = ()) -> str:
+    """The options box of any row on today's readings. day = against yesterday's close, else w checks back;
+    raw_late = the Tonight row, which follows each check from 15:00."""
+    col = "pcrd" if day else "pcr60"
+    x = b if b is None or day else b[b["pcr60"].notna()]
+    if x is None or not len(x):
+        return "<div style='opacity:.7'>no options check yet</div>"
+    t = pd.Timestamp(b.attrs.get("last_t") if b.attrs.get("last_t") is not None else b["bar"].iloc[-1])
+    if day:
+        lines, seen = np.full(len(x), oo.PCR_BAND), dc._seen(x)
+    else:
+        mins = x["mins"] if "mins" in x else (x["bar"] - x["bar0"]).dt.total_seconds() / 60
+        lines, seen = np.asarray(net_line(mins, _scale(x)), float), oo.window_read(x)
+    least = lines if day or "zoi" not in x else oo.least(lines, x["zoi"])
+    sides = [oo.side_of(v, ln) if k else None for v, ln, k in zip(x[col], least, seen)]
+    shown = dc._shown(list(x["bar"]), sides, t, raw_late)
+    n = len(x) - 1
+    r = x.iloc[n]
+    q = _split(r, day, lines[n])
+    total = lambda i: net_text(x[col].iloc[i], lines[i], None if day or "zoi" not in x else x["zoi"].iloc[i])      # noqa: E731
+    top = (["No options reading now." if day else "No options reading near both ends."] if sides[n] is None else
+           split_lines(q, r[col]) if q else [f"<b>Total</b>: {total(n)}"])
+    ahead = lambda net, sd: (f"<span style='color:{hh._C[sd or 0]}'>{'puts' if net > 0 else 'calls' if net < 0 else 'even'} "      # noqa: E731
+                             f"{oo._k(abs(net))}</span>")
+    rows = []
+    for i in range(n - 1, max(-1, n - 1 - hh.EARLIER), -1):
+        ri, cells = x.iloc[i], ["—", "—", "not read"]
+        if sides[i] is not None:
+            qi = _split(ri, day, lines[i])
+            if qi:
+                cells[:2] = [ahead(net, oo.side_of(net / own, qi["line"])) if own > 0 else "—" for net, own in (qi["atm"], qi["otm"])]
+                cells[2] = ahead(qi["atm"][0] + qi["otm"][0], sides[i])
+            else:
+                cells[2] = re.sub(r" · needs [^·]* · ", " | ", total(i))
+        rows.append((hh._when(ri["bar"], t), *cells, hh._side_cell(shown[i])))
+    when = (f"since yesterday's close (to {hh._when(r['bar'], t)})" if day else
+            hh.span(r["bar0"] if "bar0" in x else r["bar"] - pd.Timedelta(minutes=w * fo.BAR), r["bar"], t, w))
+    return hh.sheet("OPTIONS", when, top, ("Check", "ATM ahead", "OTM ahead", "Total ahead", "Stance shown"), rows,
+                    ["The total sets the stance.",
+                     hh.waits(sides[n], shown[n]), *notes])
 
 
 def net_text(v: float, line: float, zoi: float | None = None) -> str:
     """'puts ahead 2.2% · needs 2.0% · Bullish': puts added minus calls added, against the no-side line (user, 30 Dec 2026: the
-    longer wording was confusing; the four words are on the hover card). Two decimals where one would show the line."""
+    longer wording was confusing; the four words are in the options outlook table). Two decimals where one would show the line."""
     if zoi and oo.NET_MIN / zoi > line:                          # a thin chain: the contracts decide, not the share
         who = "puts ahead" if v > 0 else "calls ahead" if v < 0 else "puts and calls even"
         return (f"{who} {abs(v) * zoi:,.0f} contracts · needs {oo.NET_MIN} · "
@@ -300,7 +352,7 @@ def opt_read(b: pd.DataFrame | None, g: Rung) -> dict:
         r = x.iloc[-1]
         ln = net_line(r["mins"], _scale(x))
         txt = ("no options reading near both ends" if sides[-1] is None else
-               opt_lines(r, False, r["pcr60"], ln, f"since {r['bar0']:%H:%M}"))
+               opt_lines(r, False, r["pcr60"], ln))
         return _row(sides, list(x["bar"]), t, txt, r["bar0"])
     except Exception as exc:                                 # noqa: BLE001
         return _blank(f"not read: {type(exc).__name__}")
@@ -330,7 +382,7 @@ def far_rows(frows: list, orows: list, L: dict | None, b: pd.DataFrame | None, c
     last = b.iloc[-1] if b is not None and len(b) else None
     puts = None
     if last is not None and np.isfinite(last["pcrd"]):
-        puts = opt_lines(last, True, last["pcrd"], oo.PCR_BAND, "since yesterday's close")
+        puts = opt_lines(last, True, last["pcrd"], oo.PCR_BAND)
 
     def half(name: str, side: str, now: str | None) -> dict:
         r = by[name][side]
@@ -382,14 +434,15 @@ def _daily_since(r: dict, closes: pd.Series | None, path: list) -> str:
             f"<span style='opacity:.7'>at {t1:%H:%M}</span></div>")
 
 
-def days_card() -> str:
-    """The Next 1–2 days hover card: what each half reads, from the two tables' own notes."""
-    def part(head: str, info: dict) -> str:
-        return f"<div style='margin-top:6px'><b>{head}</b></div>" + "".join(
-            f"<div><b>{k}:</b> {v}</div>" for k, v in info[fo_days][1])
-    fo_days = "Next 1–2 days (DCM)"
-    return ("<b>How this row is worked out</b> — from DCM's end-of-day data, once a day; it does not move while the "
-            "market is open." + part("FUTURES", fo.ROW_INFO) + part("OPTIONS", oo.ROW_INFO))
+def days_card() -> dict:
+    """The Next 1–2 days boxes, one per half."""
+    when = "last 5 finished sessions (DCM), today is not in it"
+    return {"fut": hh.sheet("FUTURES", when, ["Price move × OI change over 5 sessions. Small moves = FLAT."], notes=[
+                "Changes once a day. On earlier days the next 2 sessions rose after the same word 47–51 in 100: no edge."]),
+            "opt": hh.sheet("OPTIONS", when, ["New positions that help the index up − those that push it down.",
+                                              "+15% or more = Bullish, −15% or less = Bearish, between = Neutral."], notes=[
+                "Nifty = its nearest weekly, the others = the whole book. Changes once a day. No edge: the next 2 days rose "
+                "about as often as after any day."])}
 
 
 # ── Entry zone / Exit zone / SL, Res / Sup ──────────────────────────────────────────────────
@@ -439,7 +492,30 @@ CSS = ("<style>.st-key-ladder_box{position:relative;z-index:2;container-type:inl
        # on part-way or fully upward so the box does not cut them (26 Dec 2026)
        ".ldnear .ldc{position:relative}.ldnear .ldc>.ldcard{left:calc(100% + 10px);max-width:78cqw}"
        ".ldnear .ldup>.ldcard{top:auto;bottom:0}.ldnear .ldmid>.ldcard{bottom:-190px}"
-       ".ldc:hover>.ldcard,.ldc:focus>.ldcard{display:block}</style>")
+       ".ldc:hover>.ldcard,.ldc:focus>.ldcard{display:block}"
+       # tip_box: stays in its OWN half (user, 30 Dec 2026: a futures box over the options side hid it): under its row,
+       # above it when the screen has no room below; when neither side has room it slides up until all of it shows.
+       # Browsers without anchor positioning get the plain rule: the first rows open down, the others up.
+       ".ldtab>table>tbody>tr{position:relative}.ldt summary{list-style:none;cursor:help}.ldt summary::-webkit-details-marker{display:none}"
+       f".ldtip{{display:none;position:absolute;left:{COL_W[0]}%;top:calc(100% + 4px);z-index:70;width:max-content;max-width:{100 - HALF}%;"
+       "box-sizing:border-box;padding:12px 18px;border-radius:8px;background:#1b2530;color:#f2f5f8;"
+       "border:1px solid #5b6b7b;font-size:14px;line-height:1.5;white-space:normal;cursor:default}"
+       ".ldtab td:nth-child(n+4) .ldtip{left:auto;right:0}.ldlow .ldtip{top:auto;bottom:calc(100% + 4px)}"
+       ".ldtip>.ldz>div{display:flex;flex-wrap:wrap;gap:0 20px}.ldp{display:inline-block}"
+       "@supports (anchor-scope:--a) and (position-area:bottom){"
+       ".ldtab>table>tbody>tr{anchor-scope:--ldf,--ldo}.ldtab>table>tbody>tr>td:nth-child(2){anchor-name:--ldf}"
+       ".ldtab>table>tbody>tr>td:nth-child(4){anchor-name:--ldo}"
+       ".ldtab .ldtip,.ldtab .ldlow .ldtip{position:fixed;position-anchor:--ldf;position-area:bottom span-right;inset:4px 0 8px 0;"
+       f"max-width:calc(anchor-size(width) * {(100 - HALF) / COL_W[1]:.3f});position-try-fallbacks:--ldup}}"
+       ".ldtab td:nth-child(n+4) .ldtip{position-anchor:--ldo;left:0;right:0}"
+       "@position-try --ldup{position-area:top span-right;inset:64px 0 4px 0}}"
+       ".ldt:hover>.ldtip,.ldt>details[open]~.ldtip{display:block}.ldt:hover>.ldtip{z-index:71}</style>")
+
+
+IC = " <span style='opacity:.6'>ⓘ</span>"
+
+
+LOW = " class='ldlow'"          # the 4th row on: without anchor positioning its hover boxes open upward
 
 
 def _mins(m: int) -> str:
@@ -455,13 +531,9 @@ def track_tip(tr: dict | None) -> str:
     return f"{first}Turned {tr.get('flips', 0)}× today (a turn counts after {fo.SETTLE * fo.BAR} min)."
 
 
-def zones_part(fr: dict, op: dict) -> str:
-    """The hover card's Entry zone / Exit zone / SL (Res / Sup when FLAT), futures beside options; '' = none."""
-    if not fr.get("zones") and not op.get("zones"):
-        return ""
-    return ("<div style='display:flex;gap:24px;margin-top:4px'>" + "".join(
-        f"<div style='flex:1'><b>ZONES · {w}</b>{r.get('zones') or '<div>—</div>'}</div>"
-        for w, r in (("FUTURES", fr), ("OPTIONS", op))) + "</div>")
+def zones_part(r: dict) -> str:
+    """One half's Entry zone / Exit zone / SL (Res / Sup when FLAT) for its hover box; '' = none."""
+    return f"<div class='ldz'>{r['zones']}</div>" if r.get("zones") else ""
 
 
 def stance_cell(r: dict, over: bool) -> str:
@@ -476,13 +548,11 @@ def stance_cell(r: dict, over: bool) -> str:
                f"{fo.SIDE_NAME[tr['side']]} since {tr['since']:%H:%M}</div>")
     else:
         out = fo.stance_html(r, True, over)
-        tip = track_tip(tr)
-        out = f"<div title='{fo._tip(tip)}' style='cursor:help'>{out}</div>" if tip else out
     return out
 
 
-def since_cell(r: dict, path: list, over: bool = False) -> str:
-    """'Since 12:20: ▲ 45 pts … with the call', the two index levels, the read behind the stance."""
+def since_cell(r: dict, path: list, over: bool = False, box: str = "") -> str:
+    """'Since 12:20: ▲ 45 pts … with the call', the two index levels, the read behind the stance (box = its hover box)."""
     if not r["stance"]:
         return "—"
     tr = r.get("track") or {}
@@ -496,7 +566,9 @@ def since_cell(r: dict, path: list, over: bool = False) -> str:
         if m:
             out += (f"<div style='font-size:0.82rem;line-height:1.45'>Index {m['u0']:,.0f} → <b>{m['u1']:,.0f}</b> "
                     f"<span style='opacity:.7'>at {m['t1']:%H:%M}</span></div>")
-    out += f"<div style='{_SM}'>{r['now']}</div>"
+    # the box sits outside the small see-through text: inside it would be see-through too, and under the next rows
+    now = r["now"] if not box or _DOT in r["now"] else f"<span style='{_DOT}'>{r['now']}</span>"     # dotted = hover me
+    out += tip_box(f"<div style='{_SM}'>{now}</div>", box)
     return out
 
 
@@ -509,57 +581,29 @@ def reads_text(g: Rung, bar0, t, same: bool = False) -> str:
             else f"reads since {bar0:%H:%M}" + (" — same data as the row above" if same else " (window not full yet)"))
 
 
-# The last checks of a day (15:25 / 15:30) against the index at 09:50 the next morning, measured from the evening:
-# in 100, (futures, options). 30 Dec 2026, 4 indices, 22 Jun - 29 Dec (114 / 124 dates). User: "positions created in
-# the last 1-2 hours say where the next morning goes": they do not. Nifty's own last hour over 18 months: 50.
-MORNING = {3: (52, 46), 6: (54, 50), 12: (52, 50), 24: (49, 47)}
-MORNING_FROM = dt.time(14, 30)
-
-
-def morning_text(g: Rung, t) -> str:
-    """The hover card's line on tomorrow morning, late in the day only."""
-    k = MORNING.get(g.w)
-    if k is None or t is None or pd.Timestamp(t).time() < MORNING_FROM:
-        return ""
-    return ("<div style='margin-top:6px'><b>Tomorrow morning?</b> On earlier days the index was on this row's closing side "
-            f"at 09:50 the next day {k[0]} in 100 (futures) / {k[1]} (options): a coin flip. About half of "
-            "that move comes in the opening gap.</div>")
-
-
-def card(g: Rung, L: dict | None, b: pd.DataFrame | None, oi: str = "") -> str:
-    """The hover card: the last checks, worked out. oi = the OI lines under the futures checks."""
-    m, first = g.w * fo.BAR, "00:00"
-    grow = (f" Until {m} minutes of trading exist it is compared with the day's first check." if g.mn < g.w else "")
-    return (
-        f"<b>How this row is worked out</b> — every 5 minutes, now against {m} minutes ago.{grow} Newest first; "
-        "a 'now' line is the check still running, so it cannot turn the stance yet."
-        "<div style='margin-top:6px'><b>FUTURES</b> · price up = LONG, price down = SHORT; OI change under "
-        f"{oi_floor(m) * 100:g}% of all OI, or a price move under {fo.PX_MIN * 100:g}%, = FLAT.</div>" + hh.fut_checks(L, g.w, oi_floor, first, g.mn) + oi
-        + "<div><b>OPTIONS</b> · puts added − calls added. Puts ahead = LONG (green), calls ahead = SHORT (red); closing "
-        f"counts the other way. Net under {net_line(m, _scale(b)) * 100:g}% of the zones' OI = FLAT. The words (OI × the option's "
-        "own price) do not set the stance.</div>" + hh.opt_checks(b, lambda mins: net_line(mins, _scale(b)), first)
-        + f"<div style='opacity:.85'>On earlier days this row's stance was still standing {g.near} minutes later "
-        f"{g.kept[0]} in 100 (futures) / {g.kept[1]} (options). It says what has happened, not what comes next: the "
-        "index then went its way about 50 in 100.</div>")
+def cards_of(g: Rung, L: dict | None, b: pd.DataFrame | None, oi: str = "") -> dict:
+    """A short row's two hover boxes. oi = the OI lines under the futures checks."""
+    kept = lambda k: (f"Stance held {g.near} min later: {g.kept[k]} in 100 · index then went its way: about 50 in 100.")      # noqa: E731
+    return {"fut": hh.fut_checks(L, g.w, oi_floor, "00:00", g.mn, [oi, kept(0)]), "opt": opt_sheet(b, False, g.w, notes=[kept(1)])}
 
 
 HELP = ("Each row looks back as far as it looks ahead: 15–30 min reads the last 15 minutes, 4–5 hours the last 4 "
         "hours. **Now / since** = how far the index has gone since that stance came on. **Entry zone / Exit zone / SL** "
-        "are on the hover card of 30 min – 1 hour, 1–2 hours and Rest of today: set when a LONG or SHORT comes on and stay until it turns; "
+        "are in the hover box of 30 min – 1 hour, 1–2 hours and Rest of today (hover the stance or the small line under the index price; a click keeps the box open): set when a LONG or SHORT comes on and stay until it turns; "
         "FLAT shows the live Res / Sup. They bound the loss, they do not make the call right. A **pale, dashed** stance = the last check of the day read that side once; a side counts after 2 checks in a row and the market closed first, so the confirmed one is written under it. Hover a stance for when it was first read and how often it turned. **Measured 25 Dec 2026: no "
         "row calls the direction** — the index went with the call 46–57 times in 100, never clear of chance on the "
         "right side. All six futures rows agreeing is no stronger: 51–54 in 100. A long row's stance often turns before its window even starts (3–4 hours: still standing 3 "
         "hours later 9 in 100 futures, 18 options). Early in the day the long rows all read since the open: "
         "'same data as the row above' = one signal, not two. 4–5 hours fits inside the day only until 11:15. **Market closes in … min** = the row's window starts after today's close or in its last 15 minutes: the stance is live, but it says nothing about trading time left today. **Rest of today, Tonight and Next 1–2 days** are the same stances as in the futures and options outlook tables above; their history is there, and so is the range to expiry."
         " **'rolling Dec to Jan'** instead of build-up / covering = most of the OI change is the near month closing while a later one opens; the stance is still the price's side."
-        " **The options cell shows the ATM side and the OTM side** (each % is of its own open contracts; the total, which sets the stance, is on hover with the strikes and contracts): Nifty and Fin Nifty on round 100 strikes, Midcap on 50s (ATM ±1, OTM the next two), Bank Nifty on every 100 (OTM = 2–6 away). **Options = puts added minus calls added in every row** (since 30 Dec 2026; the short rows used option volatility before and read LONG on falls). It mostly repeats the index: futures and options agreeing is one signal, not two. 'Long build-up, short build-up, short covering, long unwinding' = open interest and the option's own price; they do not set the stance. **Likely close** (Rest of today) = the range the official close falls in 80 times in 100, from option volatility and the time left; strike chances are on hover. It names no side. Same measured answer: none calls the direction (the Tonight edge has faded since Aug 2026).")
+        " **The options cell shows the ATM side and the OTM side** (each % is of its own open contracts; the total, which sets the stance, is on hover with the strikes and contracts): Nifty and Fin Nifty on round 100 strikes, Midcap on 50s (ATM ±1, OTM the next two), Bank Nifty on every 100 (OTM = 2–6 away). **Options = puts added minus calls added in every row** (since 30 Dec 2026; the short rows used option volatility before and read LONG on falls). It mostly repeats the index: futures and options agreeing is one signal, not two. 'Long build-up, short build-up, short covering, long unwinding' = open interest and the option's own price; they do not set the stance. **Likely close** (Rest of today) = the range the official close falls in 80 times in 100, from option volatility and the time left; strike chances are on hover. It names no side. Same measured answer: none calls the direction, and the day's last checks do not say where the next morning goes (47–54 in 100) (the Tonight edge has faded since Aug 2026).")
 
 
 def table(rows: list, t, path: list, cards: dict, far: list = (), first: str = "Trade horizon",
           names: tuple = ("FUTURES", "OPTIONS"), bg: str = fo.HEADER_BG, shut: bool = False) -> str:
     """rows = [(Rung, futures half, options half)], far = far_rows() → the table's HTML (no newline: st.markdown).
     first / names / bg = the header's words and colour (Index Management draws one table per bucket); shut = the
-    session is over although t is earlier (its log stopped)."""
+    session is over although t is earlier (its log stopped). cards = {row: {"fut": box, "opt": box, "name": box}}."""
     th = (f"background:{bg};color:#fff;font-weight:700;text-align:left;padding:7px 8px;"
           "border:1px solid #0e1117;white-space:nowrap;overflow:hidden;text-overflow:ellipsis")
     td = fo._TD
@@ -569,27 +613,31 @@ def table(rows: list, t, path: list, cards: dict, far: list = (), first: str = "
     body, above = [], None
 
     def line(name: str, clock: str, rd: str, over: bool, fr: dict, op: dict, top: str = "", up: str = "",
-             extra: str = "") -> str:
+             extra: str = "", at: int = 0) -> str:
         if clock.startswith("market close"):
             clock = f"<b style='color:#ffb74d'>{clock}</b>"
-        lab = (f"<b>{name}</b> <span style='opacity:.6'>ⓘ</span><div style='font-size:0.82rem;margin-top:3px'>"
+        c = cards.get(name) or {}
+        own = c.get("name")
+        lab = (f"<b>{name}</b>{IC if own else ''}<div style='font-size:0.82rem;margin-top:3px'>"
                f"{clock}</div>" + (f"<div style='{_SM}'>{rd}</div>" if rd else "") + extra)
-        c = cards.get(name)
-        lab = f"<div class='ldc{up}' tabindex='0'>{lab}<div class='ldcard'>{c}</div></div>" if c else lab
+        lab = f"<div class='ldc{up}' tabindex='0'>{lab}<div class='ldcard'>{own}</div></div>" if own else lab
+        fb, ob = (c.get(k, "") + hh.note(track_tip(r.get("track")) if r["stance"] and not r.get("raw") else "") + hh.signs(c.get(k, ""))
+                  for k, r in (("fut", fr), ("opt", op)))
         s = td + top
-        return (f"<tr><td style='{s}'>{lab}</td><td style='{s}'>{stance_cell(fr, over)}</td>"
-                f"<td style='{s}'>{since_cell(fr, path, over)}</td>"
-                f"<td style='{s};border-left:2px solid {bg}'>{stance_cell(op, over)}</td>"
-                f"<td style='{s}'>{since_cell(op, path, over)}</td></tr>")
+        return (f"<tr{LOW if at > 2 else ''}><td style='{s}'>{lab}</td><td style='{s}'>{tip_box(stance_cell(fr, over), fb)}</td>"
+                f"<td style='{s}'>{since_cell(fr, path, over, fb)}</td>"
+                f"<td style='{s};border-left:2px solid {bg}'>{tip_box(stance_cell(op, over), ob)}</td>"
+                f"<td style='{s}'>{since_cell(op, path, over, ob)}</td></tr>")
     for i, (g, fr, op) in enumerate(rows):
         clock = CLOSED if shut else window(g, t)
         starts = (fr["bar0"], op["bar0"])
         rd = reads_text(g, starts[0] if starts[0] is not None else starts[1], t, starts == above)
         above = starts
-        body.append(line(g.name, clock, rd, clock == CLOSED, fr, op, up=" ldup ldmid" if far and i > 1 else ""))
+        body.append(line(g.name, clock, rd, clock == CLOSED, fr, op, up=" ldup ldmid" if far and i > 1 else "",
+                         at=i))
     for i, x in enumerate(far):
         body.append(line(x.name, x.clock, x.reads, x.over, x.fut, x.opt, "" if i else f";border-top:2px solid {bg}",
-                         " ldup" if i else " ldup ldmid", x.extra))    # two rows lie below the first: opens part-way up
+                         " ldup" if i else " ldup ldmid", x.extra, len(rows) + i))    # two rows lie below the first: opens part-way up
     return (CSS + f"<div class='ldwrap' style='width:100%;overflow-x:auto'><div class='ldtab{' ldnear' if far else ''}'>"
             f"<table style='width:100%;min-width:{fm.MIN_PX}px;table-layout:fixed;font-size:0.84rem;line-height:1.35;"
             "border-collapse:collapse'><colgroup>" + "".join(f"<col style='width:{w}%'>" for w in COL_W)
@@ -634,7 +682,8 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
         tail = hh.peak_line(months) + hh.near_warning(months, code, day)
     for g, fr, op in rows:
         with contextlib.suppress(Exception):                 # no card = the plain label
-            cards[g.name] = zones_part(fr, op) + card(g, L, ob.get(g.w), hh.month_line(months, L, g.w, "00:00", day, g.mn) + tail) + morning_text(g, t)
+            c = cards_of(g, L, ob.get(g.w), tail)
+            cards[g.name] = {"fut": c["fut"] + zones_part(fr), "opt": c["opt"] + zones_part(op)}
     far, close = [], {}
     if not closed:
         with contextlib.suppress(Exception):                 # the row draws without its likely close
@@ -649,12 +698,18 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
                                opt=frozen(x.opt, "options", (OL or {}).get("last_t"), t))
             a, b = zn.add(x.name, x.fut, x.opt)
             far.append(x._replace(fut=a, opt=b, extra=cr.line(close) if x.name == dc.TODAY else ""))
-        for name, make in ((dc.TODAY, lambda: dc.today_card(L, months, b60, day, tail)),
-                           (dc.BTST, lambda: dc.btst_card(L, months, b60)), (DAYS, days_card)):
-            with contextlib.suppress(Exception):
-                cards[name] = "".join(zones_part(x.fut, x.opt) for x in far if x.name == name) + make()
-        with contextlib.suppress(Exception):
-            cards[dc.TODAY] = cr.card(close, ch[-1] if ch else None) + cards.get(dc.TODAY, "")
+        no_edge = "It says where the day stands, not where it closes: no measured edge."
+        for name, half, make in (
+                (dc.TODAY, "fut", lambda: dc.fut_today(L, [tail, no_edge])),
+                (dc.TODAY, "opt", lambda: opt_sheet(b60, True, notes=[no_edge])),
+                (dc.BTST, "fut", lambda: dc.fut_btst(L, months)),
+                (dc.BTST, "opt", lambda: opt_sheet(b60, True, raw_late=True, notes=[
+                    f"From {fo.BTST_RAW} the stance follows each check. No measured edge."])),
+                (DAYS, "fut", lambda: days_card()["fut"]), (DAYS, "opt", lambda: days_card()["opt"]),
+                (dc.TODAY, "name", lambda: cr.card(close, ch[-1] if ch else None))):
+            with contextlib.suppress(Exception):             # one box, not the table
+                z = "".join(zones_part(x.fut if half == "fut" else x.opt) for x in far if x.name == name and half != "name")
+                cards.setdefault(name, {})[half] = make() + z
     except Exception as exc:                                 # noqa: BLE001 - the six short rows still draw
         far = []
         st.caption(f"Rest of today, Tonight and Next 1–2 days not shown: {type(exc).__name__}")

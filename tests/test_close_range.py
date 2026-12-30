@@ -93,7 +93,7 @@ def test_the_line_sits_in_rest_of_today_only():
     r = cr.read(*_in())
     blank = hl._blank("x")
     far = [hl.Far(n, "c", "reads", False, blank, blank, e) for n, e in ((hl.dc.TODAY, cr.line(r)), (hl.dc.BTST, ""))]
-    h = hl.table([], T("13:25"), [], {hl.dc.TODAY: cr.card(r, CHAIN)}, far)
+    h = hl.table([], T("13:25"), [], {hl.dc.TODAY: {"name": cr.card(r, CHAIN)}}, far)
     cell = h[h.index(f"<b>{hl.dc.TODAY}"):h.index("ldcard'>")]
     assert "Likely close" in cell and h.count("Likely close") == 1 and "\n" not in h
     assert hl.Far("n", "c", "r", False, blank, blank).extra == ""             # Index Management's rows are unchanged

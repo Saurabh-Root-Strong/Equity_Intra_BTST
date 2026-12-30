@@ -49,8 +49,8 @@ def _at(book, hm, expiry=False):
 
 
 def _lines(card, half):
-    """The cells (text) of a card's futures (0) or options (1) table."""
-    g = re.search(r"<table.*?</table>", card.split("<b>OPTIONS</b>")[half])
+    """The cells (text) of the earlier checks in a row's futures (0) or options (1) box."""
+    g = re.search(r"<table.*?</table>", card[("fut", "opt")[half]])
     return [[re.sub("<.*?>", "", c) for c in re.findall(r"<td[^>]*>(.*?)</td>", r)]
             for r in re.findall(r"<tr>(.*?)</tr>", g[0])[1:]] if g else []
 
@@ -64,21 +64,23 @@ def test_newest_line_is_what_the_row_shows(seed, drop):
         assert set(cards) == set(bh.ORDER)
         for r in rows[:8]:
             for i, k in enumerate(("fut", "opt")):
-                ls = _lines(cards[r["h"]], i)
-                assert (ls[0][-1] if ls and ls[0][-1] != "not read" else None) == r[k]["stance"], (hm, r["h"], k)
-                assert len(ls) <= 5
-                n += bool(ls)
+                box = cards[r["h"]][k]
+                read = {"Bullish": "LONG", "Bearish": "SHORT", "Neutral": "FLAT"}.get(
+                    (re.findall(r">(Bullish|Bearish|Neutral)</b>", box.split("Earlier checks")[0]) or [None])[-1])
+                still = re.search(r"Stance still <b[^>]*>(\w+)<", box)
+                assert (still[1] if still else read) == r[k]["stance"], (hm, r["h"], k)
+                assert len(_lines(cards[r["h"]], i)) <= 4 and {"fut": "OPTIONS", "opt": "FUTURES"}[k] not in box
+                n += read is not None
     assert n > 100
 
 
 def test_option_sides_add_up_and_day_legs_match():
     num = lambda s: float(re.search(r"([+−])₹([\d,]+)", s).expand(r"\1\2").replace("−", "-").replace(",", ""))     # noqa: E731
     _rows, cards = _at(_book(), "13:20")
-    for h in bh.WINDOWS:
+    for h in (*bh.WINDOWS, bh.ROWS[1]):
         for c in _lines(cards[h], 1):
-            assert num(c[3]) - num(c[2]) == pytest.approx(num(c[4]), abs=1.01)
-    for c in _lines(cards[bh.ROWS[1]], 1):
-        assert num(c[2]) - num(c[1]) == pytest.approx(num(c[3]), abs=1.01)
+            d = num(c[2]) - num(c[1])
+            assert abs(d) == pytest.approx(num(c[3]), abs=1.01) and (abs(d) < 1.01 or c[3].startswith("puts" if d > 0 else "calls"))
 
 
 def test_flat_names_the_line_it_stayed_under_and_never_says_build_up():
@@ -87,14 +89,16 @@ def test_flat_names_the_line_it_stayed_under_and_never_says_build_up():
     assert w("", 1.0, 0.01) == "price move and OI change too small"
     assert w("SB", 50.0, -0.5) == "price down · live OI up"
     _rows, cards = _at(_book(), "13:20")
-    assert not any("build-up" in c or "covering" in c or "\n" in c for c in cards.values())
+    assert not any("build-up" in c or "covering" in c or "\n" in c for x in cards.values() for c in x.values())
 
 
 def test_expiry_day_and_no_data():
     rows, cards = _at(_book(), "13:20", expiry=True)
     assert len(cards) == 9
-    assert all("not read today: stock F&O expiry day" in cards[h] and not _lines(cards[h], 1) for h in bh.ORDER[:8])
-    assert set(bc.cards(pd.DataFrame(), pd.DataFrame(), {}, MEM, None, rows, False)) == {bh.ROWS[3]}
+    assert all("not read today: stock F&O expiry day" in cards[h]["opt"] and  not _lines(cards[h], 1) for h in bh.ORDER[:8])
+    assert all("drains all day" in cards[h]["fut"] for h in bh.ORDER[:7])
+    none = bc.cards(pd.DataFrame(), pd.DataFrame(), {}, MEM, None, rows, False)
+    assert [h for h, c in none.items() if c] == [bh.ROWS[3]]
 
 
 def test_zones_and_earlier_days_are_on_the_card_not_in_the_cell():
@@ -106,17 +110,17 @@ def test_zones_and_earlier_days_are_on_the_card_not_in_the_cell():
     r = next(x for x in rows if x["h"] == bh.ROWS[1])
     r["fut"].update(zones="<div>Res: 1</div>", held="on earlier days …")
     c = bc.cards(b, fr, book, MEM, now, rows, False)
-    assert "ZONES · FUTURES" in c[bh.ROWS[1]] and "Futures: on earlier days" in c[bh.ROWS[1]]
-    assert "ZONES" not in c[bh.ROWS[0]]
+    assert "Res: 1" in c[bh.ROWS[1]]["fut"] and "On earlier days …" in c[bh.ROWS[1]]["fut"]
+    assert "ldz" not in c[bh.ROWS[1]]["opt"] and "ldz" not in c[bh.ROWS[0]]["fut"]
     out = []
     bh._table(type("S", (), {"markdown": lambda self, h, **k: out.append(h)})(), "Top", MEM, rows, "#000", {}, [], now, False)
     assert "Res: 1" not in out[0] and "on earlier days" not in out[0]
 
 
-def test_a_card_that_fails_leaves_the_plain_label(monkeypatch):
+def test_a_box_that_fails_leaves_the_others(monkeypatch):
     monkeypatch.setattr(bc, "fut_day", lambda *a: 1 / 0)
     _rows, cards = _at(_book(), "13:20")
-    assert bh.ROWS[1] not in cards and len(cards) == 8
+    assert set(cards[bh.ROWS[1]]) == {"opt"} and set(cards[bh.ROWS[0]]) == {"fut", "opt"}
 
 
 def test_page_draws_one_table_per_bucket_and_no_switch(monkeypatch):
@@ -137,4 +141,4 @@ def test_page_draws_one_table_per_bucket_and_no_switch(monkeypatch):
     assert not at.exception and not at.toggle
     tables = [m.value for m in at.markdown if "ldtab" in m.value]
     assert len(tables) == 2 and ["st-key-bucket_box_" in t for t in tables] == [True, False]
-    assert all(h in t and t.count("class='ldcard'") == 9 for t in tables for h in bh.ORDER)
+    assert all(h in t and "class='ldcard'" not in t and t.count("class='ldtip'") > 27 for t in tables for h in bh.ORDER)

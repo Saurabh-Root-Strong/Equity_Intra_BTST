@@ -369,27 +369,13 @@ def _ahead(share: float, band: float) -> str:
 
 
 def _otxt(share: float, band: float, q: dict | None = None) -> str:
-    """The options cell, as on Index F&O (user, 30 Dec 2026): ATM side and OTM side; the total, which sets the stance, the
-    'needs' lines and the rupees on hover. q = bucket_sides.read(); without it the total alone."""
-    word = {1: "Bullish.", -1: "Bearish."}.get(_side(share, band), "too small now, Neutral.")
-    total = (f"Total, all strikes: {_ahead(share, band).split(' | ')[0]} of the stocks' whole option book, needs "
-             f"{band * 100:.3g}%: {word}")
+    """The options cell, as on Index F&O (user, 30 Dec 2026): ATM side and OTM side; the total, which sets the stance, is in
+    the hover box (bucket_cards). q = bucket_sides.read(); without it the total alone."""
     if not q:
-        return hl.hover(f"Total → {_ahead(share, band)}", total + "\nThe ATM and OTM sides are not readable right now.\n"
-                        + hl._RULE[0])
-    line, rows, tip = band * bs.SIDE_LINE, [], []
-    for k, name, what in (("atm", "ATM side", "each stock's nearest strike and 1 either side"),
-                          ("otm", "OTM side", "next 2 calls above, next 2 puts below")):
-        net, own = q[k]
-        rows.append(f"{name} → {_ahead(net / own, line)}")
-        tip.append(f"{name} ({what}): calls {_rs(q['legs'][k, 'C'])}, puts {_rs(q['legs'][k, 'P'])} = "
-                   f"{_ahead(net / own, line).split(' | ')[0]} of ₹{own:,.0f} Cr open, needs {line * 100:.3g}%")
-    when = f"{q['t0']:%H:%M} to {q['t1']:%H:%M}" if q["t0"] is not None else f"since yesterday's close, read at {q['t1']:%H:%M}"
-    tip = "\n".join([f"New calls against new puts, {when} (strikes are saved about every 10 minutes).", "", *tip, total, "",
-                     "The total sets the stance. It is newer and also holds far and in-the-money strikes, so it can differ "
-                     f"from both sides. Stocks read: {q['n']} of {q['of']}.", hl._RULE[0]])
-    return (f"<div title='{fo._tip(tip)}' style='cursor:help'><div>{rows[0]}</div>"
-            f"<div><span style='{hl._DOT}'>{rows[1]}</span></div></div>")
+        return f"Total → {_ahead(share, band)}"
+    line = band * bs.SIDE_LINE
+    a, o = (f"{name} → {_ahead(q[k][0] / q[k][1], line)}" for k, name in (("atm", "ATM side"), ("otm", "OTM side")))
+    return f"<div>{a}</div><div><span style='{hl._DOT}'>{o}</span></div>"
 
 
 def _track(b: pd.DataFrame, mask, sides: list, now) -> dict | None:
@@ -1211,10 +1197,10 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
         b = bucket_bars(fr)
         if not b.empty:
             b = opt_reads(b, option_book(book, mem))
+        sides_at = bs.reader(snap.get("oi_tape"), book, mem, now, (snap.get("code"), day, upto, snap.get("expiry")))
         # 'on earlier days …' was counted on all months together: not said about one month
         rows = bucket_rows(b, book, mem, now, closed, words, None if snap.get("expiry") else hist, role,
-                           expiry=expiry, ended=ended, sides_at=bs.reader(
-                               snap.get("oi_tape"), book, mem, now, (snap.get("code"), day, upto, snap.get("expiry"))))
+                           expiry=expiry, ended=ended, sides_at=sides_at)
         if not closed:
             try:
                 z = zone_rec(book, mem, tape)
@@ -1222,7 +1208,7 @@ def render(st, snap: dict, labels: list, buckets: dict) -> None:
                 z = None
             add_levels(rows, z, rix, bk, expiry, mem, plans)
         cards = bc.cards(b, fr, book, mem, now, rows, expiry,
-                         (snap.get("code"), day, upto, snap.get("expiry"), bk, len(snap.get("oi_tape") or [])))
+                         (snap.get("code"), day, upto, snap.get("expiry"), bk, len(snap.get("oi_tape") or [])), sides_at)
         _table(box, bk, mem, rows, header_bg, cards, path, now, closed, not drawn[1:])
         day_row = next(x for x in rows if x["h"] == ROWS[1])   # by name: the switch adds a row before it
         return (day_row["fut"] or {}).get("stance")

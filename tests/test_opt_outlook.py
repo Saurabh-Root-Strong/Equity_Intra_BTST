@@ -92,8 +92,9 @@ def test_calls_added_on_a_fall_are_short_whatever_iv_does():
     assert row["stance"] == "SHORT" and "calls added more" in row["now"] and "short build-up" in row["now"]
     from eqbtst import horizon_ladder as hl
     for g in hl.RUNGS[:3]:
-        half = hl.opt_read(hl.opt_bars("NIFTY", rows, "2026-12-22", DAY, None)[g.w], g)
-        assert half["stance"] == "SHORT" and "Total: calls ahead" in half["now"], g.name
+        b = hl.opt_bars("NIFTY", rows, "2026-12-22", DAY, None)[g.w]
+        total = hl.opt_sheet(b, False, g.w).split("<b>Total</b>")[1].split("Earlier checks")[0]
+        assert hl.opt_read(b, g)["stance"] == "SHORT" and "Calls ahead" in total and "Bearish" in total, g.name
 
 
 def test_the_four_words_from_oi_and_the_options_own_price():

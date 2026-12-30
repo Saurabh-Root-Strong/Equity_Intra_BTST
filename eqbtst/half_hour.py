@@ -36,7 +36,6 @@ OI_MIN = fo.OI_MIN / 2
 NET_BAND = 0.02
 HELD = ("on earlier days a confirmed stance here lasted 25 min (median); 40 in 100 lasted 30 min or more, "
         "11 an hour or more")
-CHECKS = 5                                   # checks listed on the hover card
 
 
 def fut_sides(b: pd.DataFrame | None, w: int = W, floor=OI_MIN, mn: int | None = None) -> pd.DataFrame:
@@ -166,8 +165,8 @@ def _on_screen(bars: list, sides: list, t_now) -> list:
 
 
 def _grid(head: tuple, rows: list) -> str:
-    td = "padding:2px 6px;border:1px solid #3a4756;text-align:left;vertical-align:top"
-    return ("<table style='width:100%;border-collapse:collapse;font-size:11.5px;margin:4px 0 8px'><tr>"
+    td = "padding:4px 11px;border:1px solid #3a4756;text-align:left;vertical-align:top"
+    return ("<table style='width:100%;border-collapse:collapse;font-size:13.5px;margin:5px 0 8px'><tr>"
             + "".join(f"<th style='{td};background:#263442;overflow-wrap:normal'>{h}</th>" for h in head) + "</tr>"
             + "".join("<tr>" + "".join(f"<td style='{td}'>{c}</td>" for c in r) + "</tr>" for r in rows)
             + "</table>")
@@ -212,69 +211,91 @@ def state_words(state, ch: list) -> str | None:
 def split_txt(ch: list) -> str:
     """The small line under a total: 'Dec −82 · Jan +102'."""
     t = " · ".join(f"{m} {d:+,.0f}" for m, d in ch if round(d)).replace("-", "−")
-    return f"<div style='font-size:10.5px;opacity:.85;white-space:nowrap'>{t}</div>" if t else ""
+    return f"<div style='font-size:12.5px;opacity:.85;white-space:nowrap'>{t}</div>" if t else ""
 
 
-def fut_checks(L: dict | None, w: int, floor, first: str, mn: int | None = None) -> str:
+_SQ = {1: "#00e676", -1: "#ff1744", 0: "#8a939c"}
+
+
+def side_word(sd) -> str:
+    """+1 / −1 / 0 → a solid green / red / grey square and a coloured Bullish / Bearish / Neutral (user, 30 Dec 2026);
+    '' when nothing was read."""
+    word = {1: "Bullish", -1: "Bearish", 0: "Neutral"}.get(sd)
+    return (f"<span style='display:inline-block;width:.8em;height:.8em;border-radius:2px;background:{_SQ[sd]};margin:0 .35em 0 .2em;"
+            f"vertical-align:-.05em'></span><b style='color:{_C[sd]}'>{word}</b>") if word else ""
+
+
+EARLIER = 4                  # checks listed under the newest one
+
+
+def sheet(what: str, when: str, lines: list, head: tuple = (), earlier: list = (), notes: list = ()) -> str:
+    """One half's hover box (user, 30 Dec 2026: too much text, and futures and options in one box): what was
+    compared, the newest check in plain lines, the checks before it, small notes."""
+    return (f"<div style='margin-bottom:6px;font-size:15px'><b>{what}</b> · {when}</div>" + "".join(f"<div style='margin-top:3px'>{x}</div>" for x in lines if x)
+            + (f"<div style='margin-top:8px;opacity:.75'>Earlier checks</div>{_grid(head, earlier)}" if earlier else "")
+            + "".join(x if x.startswith("<div") else "" for x in notes)
+            + note(" ".join(x for x in notes if x and not x.startswith("<div"))))
+
+
+def note(txt: str) -> str:
+    return f"<div style='margin-top:4px;font-size:12.5px;opacity:.85'>{txt}</div>" if txt else ""
+
+
+def signs(box: str) -> str:
+    """The box's last line: what + and − mean (user, 30 Dec 2026). It names the numbers it is about, because 'Puts ahead
+    +15.9k' is a gap, not positions added; '' when the box shows none of them."""
+    what = "Calls / Puts" if "Calls " in box else "OI" if "OI <b>" in box else ""
+    return note(f"{what}: <b>+</b> = positions added, <b>−</b> = positions closed.") if what else ""
+
+
+def span(bar0, bar, t_now, w: int) -> str:
+    """'last 15 min (15:15 → 15:30)'; while the window is still filling 'since 09:20 (1h 20m so far)'."""
+    m = int((bar - bar0).total_seconds() // 60)
+    long = f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m} min"
+    if m < w * fo.BAR:
+        return f"since {bar0:%H:%M} ({long} so far, to {_when(bar, t_now)})"
+    return f"last {long} ({bar0:%H:%M} → {_when(bar, t_now)})"
+
+
+def waits(read, stance) -> str:
+    """Why the badge does not follow the newest check."""
+    if read is None or stance is None or read == stance:
+        return ""
+    return f"Stance still {_side_cell(stance)}: a turn needs 2 checks in a row."
+
+
+def fut_checks(L: dict | None, w: int, floor, first: str, mn: int | None = None, notes: list = ()) -> str:
+    """The futures box of a row that looks back w checks."""
     x = fut_sides((L or {}).get("bars"), w, floor, mn)
     x = x[x["bar"].dt.strftime("%H:%M") >= first] if len(x) else x
     if not len(x):
         return "<div style='opacity:.7'>no futures check yet</div>"
     t, sides = L["now"], [_none(v) for v in x["side"]]
     shown = _on_screen(list(x["bar"]), sides, t)
-    rows = []
-    for i in range(len(x) - 1, max(-1, len(x) - 1 - CHECKS), -1):
+
+    def parts(i: int) -> tuple:
         r = x.iloc[i]
+        ch = month_split(L, r["bar0"], r["bar"])
+        return r, ch, state_words(r["state"], ch) or ("price hardly moved" if fo.px_flat(r["dp"], r["p1"]) else "OI change too small")
+    n = len(x) - 1
+    r, ch, word = parts(n)
+    lines = (["No futures reading near both ends."] if sides[n] is None else
+             [f"Price {r['p0']:,.1f} → {r['p1']:,.1f} (<b>{r['dp']:+,.1f}</b>) | OI <b>{r['doi']:+,.0f}</b> | {word} | "
+              + side_word(sides[n]), split_txt(ch)])
+    rows = []
+    for i in range(n - 1, max(-1, n - 1 - EARLIER), -1):
+        r, _ch, word = parts(i)
         ok = sides[i] is not None
-        ch = month_split(L, r["bar0"], r["bar"]) if ok else []
-        word = state_words(r["state"], ch) or "no clear side" + fo.px_flat(r["dp"], r["p1"])
-        rows.append((_when(r["bar"], t), f"{r['bar0']:%H:%M}",
-                     f"{r['p0']:,.1f} → {r['p1']:,.1f} (<b>{r['dp']:+,.1f}</b>)" if ok else "—",
-                     f"<b>{r['doi']:+,.0f}</b>{split_txt(ch)}" if ok else "—",
-                     f"{word} → {_side_cell(sides[i])}" if ok else "not read", _side_cell(shown[i])))
-    return _grid(("Check", "Against", "Futures price", "OI change", "Reading", "Stance shown"), rows)
+        rows.append((_when(r["bar"], t), f"{r['dp']:+,.1f}" if ok else "—", f"{r['doi']:+,.0f}" if ok else "—",
+                     f"<span style='color:{_C[sides[i]]}'>{word}</span>" if ok else "not read", _side_cell(shown[i])))
+    r = x.iloc[n]
+    return sheet("FUTURES", span(r["bar0"], r["bar"], t, w), lines, ("Check", "Price", "OI", "Reading", "Stance shown"), rows,
+                 [waits(sides[n], shown[n]), *notes])
 
 
-def month_line(rows: list | None, L: dict | None, w: int, first: str, day: dt.date, mn: int | None = None) -> str:
-    """'By month … Dec −194 · Jan +2,545 · Feb +25 → closing in Dec, opening in Jan': the newest check's
-    OI change contract by contract (user, 24 Dec 2026: the total hides closing in one month behind
-    opening in another). `rows` = cleaned futures readings; the same two moments as the table's top line.
-    '' when either moment is not read, or a contract is missing at one of them (its whole OI would pass
-    for a build).
-
-    MEASURED 24 Dec 2026 (28 sessions, 4 indices): no edge. Calls with the near month closing and later
-    months opening went the call's way after 60 min 45 in 100 (30-min row) / 43 (hour row), all calls 49.
-    Hidden closing (OI falls added up reading by reading) and OI change ÷ volume: 46–52 in 100 in every
-    third, so neither is shown."""
-    x = fut_sides((L or {}).get("bars"), w, mn=mn)
-    x = x[x["bar"].dt.strftime("%H:%M") >= first] if len(x) else x
-    if not len(x) or _none(x["side"].iloc[-1]) is None:
-        return ""
-    ends = {}
-    for r in rows or []:
-        F = fo.live_months(r.get("F") or {}, day)
-        if not F or not all(v and v[0] and v[2] for v in F.values()):
-            continue
-        t = pd.Timestamp(r["t"])
-        for k in ("bar0", "bar"):
-            if t <= x[k].iloc[-1] and (k not in ends or t >= ends[k][0]):
-                ends[k] = (t, F)
-    if len(ends) < 2 or set(ends["bar0"][1]) != set(ends["bar"][1]):
-        return ""
-    a, b = ends["bar0"][1], ends["bar"][1]
-    return month_words([(f"{dt.date.fromisoformat(e):%b}", b[e][2] - a[e][2]) for e in sorted(b)],
-                       f"{_when(x['bar'].iloc[-1], L['now'])} against {x['bar0'].iloc[-1]:%H:%M}")
-
-
-def month_words(ch: list, when: str) -> str:
-    """[(month, OI change)] nearest first → the 'OI by month' line."""
-    out = [m for m, d in ch if d <= -fo.OI_MIN_ABS]
-    new = [m for m, d in ch if d >= fo.OI_MIN_ABS]
-    word = (f"closing in {', '.join(out)}, opening in {', '.join(new)}" if out and new else
-            "no month closing" if new else "no month opening" if out else "hardly any change")
-    roll = " (part of it may be a roll to the later month)" if out and new and out[0] == ch[0][0] else ""
-    cells = " · ".join(f"{m} <b style='color:#fff'>{d:+,.0f}</b>" for m, d in ch)
-    return f"<div style='margin:-2px 0 8px'><b>OI by month</b>, {when}: {cells} → {word}{roll}</div>"
+# The nearest month closing while later ones open (user, 24 Dec 2026) is in the month split and in state_words.
+# MEASURED 24 Dec 2026 (28 sessions, 4 indices): no edge. Calls with the near month closing and later months opening
+# went the call's way after 60 min 45 in 100 (30-min row) / 43 (hour row), all calls 49.
 
 
 PEAK_MIN = 0.005             # OI this far under the day's peak = positions closing (first 0.5% fall: 46 of 116
@@ -324,7 +345,9 @@ def peak_line(rows: list | None) -> str:
     parts = [part("all", "all months" if len(ms) > 1 else _month(ms[0]))]
     if len(ms) > 1:
         parts.append(part(ms[0], _month(ms[0])))
-    return f"<div style='margin:-2px 0 8px'><b>OI since today's peak</b>: {' · '.join(parts)}</div>"
+    if all(x.endswith("at today's peak now") for x in parts):
+        return "<div>OI is at today's peak now.</div>"
+    return f"<div><b>OI since today's peak</b>: {' · '.join(parts)}</div>"
 
 
 def near_warning(rows: list | None, code: str, day: dt.date) -> str:
@@ -335,53 +358,6 @@ def near_warning(rows: list | None, code: str, day: dt.date) -> str:
     n = (dt.date.fromisoformat(min(F)) - day).days
     if n > NEAR_DAYS:
         return ""
-    return (f"<div style='margin:-2px 0 8px;color:#ffcc80'>⚠ {_month(min(F))} expires in {n} day{'s' if n != 1 else ''}: "
+    return (f"<div style='color:#ffcc80'>⚠ {_month(min(F))} expires in {n} day{'s' if n != 1 else ''}: "
             f"NSE's live OI for it has read about {NEAR_HIGH[code]}% too high in this week against the evening file. "
             "A fall is real; a plus may not be.</div>")
-
-
-def zone_cell(r, z: str, s: str, when: str) -> str:
-    """A zone's OI change, coloured by the row's rule (puts added or calls closed = green), over its standard word."""
-    d = r[f"{z}_{s}_{'d60' if when == '60' else 'dd'}"]
-    if not np.isfinite(d):
-        return "—"
-    w = oo.four(r, [(z, s)], when)
-    return (f"<span style='color:{_C[int(np.sign(d)) * (1 if s == 'p' else -1)]}'>{oo._k(d)}</span>"
-            + (f"<div style='font-size:10.5px;opacity:.85'>{oo.FOUR[w]}</div>" if w else ""))
-
-
-def opt_checks(b: pd.DataFrame | None, band, first: str) -> str:
-    """band = the net line, one number or a function of the minutes looked back (needs column 'mins')."""
-    x = b[(b["hm"] >= first) & b["pcr60"].notna()] if b is not None and len(b) else pd.DataFrame()
-    if not len(x):
-        return "<div style='opacity:.7'>no options check yet</div>"
-    t = pd.Timestamp(b.attrs.get("last_t") if b.attrs.get("last_t") is not None else b["bar"].iloc[-1])
-    lines = band(x["mins"]) if callable(band) else [band] * len(x)
-    lines = oo.least(lines, x["zoi"]) if "zoi" in x else lines
-    sides = [oo.side_of(v, bd) if k > 0 else None for v, k, bd in zip(x["pcr60"], oo.window_read(x), lines)]
-    shown = _on_screen(list(x["bar"]), sides, t)
-    rows = []
-    for i in range(len(x) - 1, max(-1, len(x) - 1 - CHECKS), -1):
-        r = x.iloc[i]
-        cells = [zone_cell(r, z, s, "60") for z, s in oo.ZS]
-        rows.append((_when(r["bar"], t), *cells, f"<b>{r['pcr60'] * 100:+.1f}%</b>", _side_cell(sides[i]),
-                     _side_cell(shown[i])))
-    return _grid(("Check", *(oo.ZNAME[k] for k in oo.ZS), "Net", "Reading", "Stance shown"), rows)
-
-
-def card(mins: int, fut: str, opt: str) -> str:
-    """The hover card's inside for the 60-min or the 30-min row."""
-    hour = mins == 60
-    floor, band = (fo.OI_MIN, oo.NET_BAND) if hour else (OI_MIN, NET_BAND)
-    ex = "10:30 is compared with 09:30" if hour else "10:30 is compared with 10:00"
-    return (
-        f"<b>How this row is worked out</b> — every 5 minutes, now against {mins} minutes ago ({ex}). "
-        "Newest first; a 'now' line is the 5-minute check still running, so it cannot turn the stance yet."
-        f"<div style='margin-top:6px'><b>FUTURES</b> · price up = LONG, price down = SHORT; OI up = build-up, OI "
-        f"down = covering / unwinding. OI change under {floor * 100:g}% of all OI, or a price move "
-        f"under {fo.PX_MIN * 100:g}%, = FLAT.</div>" + fut
-        + f"<div><b>OPTIONS</b> · OI change in {mins} min and who made it (OI × IV). Green helps the index up, red "
-        f"pushes it down, grey takes no side. Net under {band * 100:g}% of the zones' OI = FLAT.</div>" + opt
-        + "<div style='opacity:.85'><b>Stance shown</b> turns only after 2 checks in a row read the new side (10 min). "
-        "It says what happened, not what comes next: measured, the index went with the call about 50 in 100"
-        + ("." if hour else ", and a stance here lasted 20–25 min (median).") + "</div>")

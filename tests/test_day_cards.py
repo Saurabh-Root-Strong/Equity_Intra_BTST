@@ -13,7 +13,7 @@ DAY = dt.date(2026, 12, 18)
 
 
 def _txt(h):
-    return re.sub("<[^>]+>", " ", h)
+    return re.sub(" +", " ", re.sub("<[^>]+>", " ", h))
 
 
 def _fut(px, start="09:16", oi=100000, prev=100.0, step=50):
@@ -26,12 +26,12 @@ def _fut(px, start="09:16", oi=100000, prev=100.0, step=50):
 def test_today_card_is_against_yesterdays_close():
     R = _fut([98 - i * 0.05 for i in range(60)])
     L = fo.live_read(R, DAY)
-    h = _txt(dc.fut_today(L))
+    h = dc.fut_today(L)
     b = L["bars"].iloc[-1]
-    assert f"101.0 → {b['fpx']:,.1f}" in h and "short build-up →  SHORT" in h and f"{b['do']:+,.0f}" in h
-    m = _txt(dc.month_today(R, DAY))
-    assert "Dec  +2,950" in m and "Jan  -20" in m and "against yesterday's close" in m
-    assert "no futures check" in dc.fut_today({}) and dc.month_today([], DAY) == ""
+    top = _txt(h[:h.index("Earlier checks")])
+    assert f"101.0 → {b['fpx']:,.1f}" in top and "| short build-up | Bearish" in top and f"{b['do']:+,.0f}" in top
+    assert "since yesterday's close" in top and "Dec +2,950 · Jan −20" in top and "OPTIONS" not in h
+    assert h.count("<tr>") == 1 + dc.hh.EARLIER and "no futures check" in dc.fut_today({})
 
 
 def test_btst_card_low_high_and_strength_add_up():
@@ -39,7 +39,7 @@ def test_btst_card_low_high_and_strength_add_up():
     R = _fut(px)
     L = fo.live_read(R, DAY)
     h = _txt(dc.fut_btst(L, R))
-    assert "90" in h and "110" in h and "0.70" in h and "strong →  LONG" in h      # (104 − 90) ÷ 20
+    assert "90" in h and "110" in h and "0.70" in h and "strong | Bullish" in h      # (104 − 90) ÷ 20
     assert "no check yet" in dc.fut_btst(None, None)
 
 
@@ -64,19 +64,20 @@ def _opt(p, c):
     return b
 
 
-def test_options_colours_follow_the_rows_rule_not_who_added():
-    h = dc.opt_day(_opt(1000, 9000), False)
-    assert "color:#ef9a9a'>+9.0k" in h and "color:#a5d6a7'>+1.0k" in h and "long build-up" in h
-    assert "-16.0%" in h and "SHORT" in h and "LONG" not in h
-    assert "FLAT" in dc.opt_day(_opt(5000, 4000), False)
+def test_options_box_follows_the_rows_rule_and_the_earlier_checks():
+    from eqbtst import horizon_ladder as hl
+    h = hl.opt_sheet(_opt(1000, 9000), True)                                       # no strikes known: the total alone
+    assert "Total</b>: calls ahead 16.0%" in h and "Bearish" in h and "SHORT" in h and "LONG" not in h and "FUTURES" not in h
+    assert "Neutral" in hl.opt_sheet(_opt(5000, 4000), True)
     b = _opt(1000, 9000)
     b.loc[5, "pcrd"] = np.nan
-    assert "not read" in dc.opt_day(b, False) and "no options check" in dc.opt_day(None, True)
+    assert "No options reading now" in hl.opt_sheet(b, True) and "no options check" in hl.opt_sheet(None, True)
 
 
-def test_cards_are_one_line_of_html():
+def test_boxes_are_one_line_of_html():
+    from eqbtst import horizon_ladder as hl
     R = _fut([98 - i * 0.05 for i in range(60)])
     L = fo.live_read(R, DAY)
-    for h in (dc.today_card(L, R, _opt(1, 2), DAY), dc.btst_card(L, R, _opt(1, 2)),
-              dc.today_card({}, [], None, DAY), dc.btst_card({}, [], None)):
-        assert "\n" not in h and h.count("<div") == h.count("</div>") and "How this row is worked out" in h
+    for h in (dc.fut_today(L), dc.fut_btst(L, R), hl.opt_sheet(_opt(1, 2), True, raw_late=True), dc.fut_today({}), dc.fut_btst({}, []),
+              *hl.days_card().values()):
+        assert "\n" not in h and h.count("<div") == h.count("</div>")

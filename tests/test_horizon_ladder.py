@@ -15,8 +15,13 @@ DAY = dt.date(2026, 12, 18)
 G = {g.w: g for g in hl.RUNGS}
 
 
-def _plain(h):
+def _all(h):
     return re.sub("<[^>]+>", "", h)
+
+
+def _plain(h):
+    """What the cell shows: without the hover box."""
+    return re.sub("<[^>]+>", "", re.sub("<div class='ldtip'>.*?</div>", "", h))
 
 
 def T(hm):
@@ -109,12 +114,12 @@ def _table(t, path_end=None):
     L["bars"] = L["bars"][L["bars"]["bar"] <= T(t).ceil("5min")]
     path = [(x, 25000.0 + i) for i, x in enumerate(L["bars"]["bar"])]
     rows = [(g, hl.fut_read(L, g), hl.opt_read(None, g)) for g in hl.RUNGS]
-    return hl.table(rows, T(t), path, {g.name: hl.card(g, L, None) for g in hl.RUNGS}), rows
+    return hl.table(rows, T(t), path, {g.name: hl.cards_of(g, L, None) for g in hl.RUNGS}), rows
 
 
 def test_table_shows_window_stance_and_index_since_the_call():
     h, rows = _table("12:10")
-    assert "\n" not in h and h.count("<tr>") >= 7 and h.count("class='ldcard'") == 6
+    assert "\n" not in h and h.count("<tr>") >= 7 and "class='ldcard'" not in h and h.count("class='ldtip'") == 3 * 6
     five = h.index(f"<b>{hl.RUNGS[-1].name}")
     assert "12:25–12:40" in h and "15:10 to the close" in h and "market closes in 200 min" in h[five:] and "market closes" not in h[:five]
     assert "▲ LONG" in h and "with the call" in h and "Index 25,0" in h and "no options readings" in h
@@ -217,10 +222,12 @@ def test_options_need_a_reading_at_both_ends_of_the_window():
 def test_stance_cell_is_short_and_the_rest_is_on_hover():
     r = hl.fut_read(_L(24, [100 + i for i in range(15)] + [114 - 4 * i for i in range(1, 10)]), G[3])
     c = hl.stance_cell(r, False)
-    text = re.sub("<[^>]*>", "", c)
+    text = _plain(c)
     assert r["stance"] == "SHORT" and "SHORT" in text and "before: LONG" in text and "since " in text
     assert not any(x in text for x in ("irst read", "confirmed", "urned")) and "the day, bar by bar" not in c
-    assert "title='First read " in c and ", confirmed " in c and "Turned 1× today (a turn counts after 10 min)." in c
+    assert "title=" not in c
+    box = hl.table([(G[3], r, hl._blank("x"))], T("11:20"), [], {}).split("class='ldtip'>")[1]
+    assert "First read " in box and ", confirmed " in box and "Turned 1× today (a turn counts after 10 min)." in box
     full = fo.stance_html(r)                                                      # the outlook tables keep all of it
     assert all(x in full for x in ("first read", "turned 1× today", "the day, bar by bar"))
     assert hl.track_tip(None) == "" == hl.track_tip({"daily": True, "since": 1}) == hl.track_tip({"since": None})
@@ -246,7 +253,7 @@ def _far(hm="12:20", btst="LONG", now_opt="x"):
     b = pd.DataFrame({"pcrd": [-0.02]})
     closes = pd.Series([25200.0], index=[pd.Timestamp("2026-12-14")])
     far = hl.far_rows(f, o, L, b, closes, path, T(hm))
-    h = hl.table([], T(hm), path, {x.name: "card" for x in far}, far)
+    h = hl.table([], T(hm), path, {x.name: {"name": "card"} for x in far}, far)
     return far, h
 
 
@@ -292,7 +299,7 @@ def test_a_call_keeps_its_own_zones_and_the_page_has_one_horizon_table():
     path = [(x, 25000.0 + i) for i, x in enumerate(L["bars"]["bar"])]
     z = hl.Zoner("NIFTY", DAY, [], [], {}, path, None)
     r = z.add("Next 1–2 hours", hl.fut_read(L, G[12]), hl.opt_read(None, G[12]))[0]
-    assert r["stance"] == "LONG" and "no entry / exit zones: too few readings" in hl.zones_part(r, {})
+    assert r["stance"] == "LONG" and "no entry / exit zones: too few readings" in hl.zones_part(r)
     assert "zones" not in hl.since_cell(r, path)
     assert t is not None and not hasattr(f, "_fno_master_box") and "dq.line(" in inspect.getsource(hl.render)
 
@@ -390,14 +397,6 @@ def test_the_index_price_sits_just_above_the_table(monkeypatch):
     assert any("<table" in x for x in st2.out)
 
 
-def test_tomorrow_morning_line_only_late_in_the_day_and_only_where_measured():
-    """User, 30 Dec 2026: do the last 1-2 hours say where the next morning goes? Measured: a coin flip."""
-    assert hl.morning_text(G[12], T("14:29")) == "" and hl.morning_text(G[12], None) == ""
-    s = hl.morning_text(G[12], T("15:30"))
-    assert "52 in 100 (futures) / 50 (options)" in s and "coin flip" in s
-    assert hl.morning_text(G[36], T("15:30")) == "" and hl.morning_text(G[48], T("15:30")) == ""
-
-
 def _late(sides, last, first="15:05"):
     t = list(pd.date_range(f"{DAY} {first}", periods=len(sides), freq="5min"))
     tr = fo.track(t, sides, T(last))
@@ -466,22 +465,22 @@ _V = (100 - 300 + 160 - 50) / 10_000
 
 
 def test_the_cell_shows_the_atm_side_and_the_otm_side_total_on_hover():
-    h = hl.opt_lines(_Z, False, _V, 0.012, "since 13:20")
+    h = hl.opt_lines(_Z, False, _V, 0.012)
     assert "\n" not in h
     rows = [_plain(x) for x in h.split("</div>")[:2]]
-    assert "Total →" not in h and "Total: calls ahead" in h
+    assert "Total" not in h
     assert rows == ["ATM side → calls ahead 3.3% | Bearish", "OTM side → puts ahead 2.8% | Bullish"]
-    tip = hl.split_tip(hl._split(_Z, False, 0.012), _V, "since 13:20")
-    assert "ATM side (25,000 · 25,100 · 25,200): calls +300, puts +100 = calls ahead 200 of 6,000 open, needs 1.2%" in tip
-    assert "OTM side (calls 25,300 · 25,400, puts 24,800 · 24,900): calls +50, puts +160 = puts ahead 110 of 4,000 open, needs 1.2%" in tip
-    assert "Total: calls ahead 90 of 10,000 open = 0.90%, needs 1.2%: too small now, Neutral." in tip and "opposite ways" in tip
-    moved = hl.split_tip(hl._split({**_Z, "a": 25_000.0}, False, 0.012), _V, "since 13:20")
-    assert "24,900 · 25,000 · 25,100" in moved and "ATM is now 25,000" in moved               # follows the index
-    bank = hl.split_tip(hl._split({**_Z, "a": 62_600.0, "far": 6}, False, 0.012), _V, "since 13:20")
-    assert "calls 62,800 to 63,200, puts 62,000 to 62,400" in bank
+    tip = [_plain(x) for x in hl.split_lines(hl._split(_Z, False, 0.012), _V)]
+    assert tip[0] == "ATM side (25,000 · 25,100 · 25,200): Calls +300 · Puts +100 | Calls ahead +200 (3.3%) | Bearish"
+    assert tip[1] == ("OTM side (calls 25,300 · 25,400, puts 24,800 · 24,900): Calls +50 · Puts +160 | Puts ahead +110 (2.8%) | Bullish")
+    assert tip[2] == "Total: Calls +350 · Puts +260 | Calls ahead +90 (0.9%, needs 1.2%) | Neutral"
+    moved = hl.split_lines(hl._split({**_Z, "a": 25_000.0}, False, 0.012), _V)
+    assert "24,900 · 25,000 · 25,100" in moved[0]                                          # follows the index
+    bank = hl.split_lines(hl._split({**_Z, "a": 62_600.0, "far": 6}, False, 0.012), _V)
+    assert "calls 62,800 to 63,200, puts 62,000 to 62,400" in bank[1]
     for bad in ({}, {**_Z, "zoi": 0.0}, {**_Z, "oc_c_d60": float("nan")}, {**_Z, "a": None}):
-        assert _plain(hl.opt_lines(bad, False, _V, 0.012, "x")).startswith("calls ahead")      # the total alone
-    assert "no open contracts" in hl.opt_lines({**_Z, "oc_c_oi": 0.0, "op_p_oi": 0.0}, False, _V, 0.012, "x")
+        assert _plain(hl.opt_lines(bad, False, _V, 0.012)).startswith("calls ahead")      # the total alone
+    assert "no open contracts" in hl.opt_lines({**_Z, "oc_c_oi": 0.0, "op_p_oi": 0.0}, False, _V, 0.012)
 
 
 def test_the_total_never_takes_a_side_both_sides_lack():
@@ -493,7 +492,7 @@ def test_the_total_never_takes_a_side_both_sides_lack():
         r = {**_Z, "zoi": n.sum(), **dict(zip(("atm_c_oi", "atm_p_oi", "oc_c_oi", "op_p_oi"), n)),
              **dict(zip(("atm_c_d60", "atm_p_d60", "oc_c_d60", "op_p_d60"), d))}
         v = (d[1] + d[3] - d[0] - d[2]) / n.sum()
-        a, o = map(word, hl.opt_lines(r, False, v, 0.012, "x").split("</div>")[:2])
+        a, o = map(word, hl.opt_lines(r, False, v, 0.012).split("</div>")[:2])
         t = _plain(hl.net_text(v, 0.012, n.sum())).split("· ")[-1]
         assert t == "Neutral" or t in (a, o), (a, o, t)
 
@@ -503,13 +502,43 @@ def test_a_thin_chain_needs_contracts_not_a_share():
     thin, full = hl.opt_read(b.assign(zoi=200.0), G[12]), hl.opt_read(b.assign(zoi=20_000.0), G[12])
     assert thin["stance"] == "FLAT" and _plain(thin["now"]) == "calls ahead 4 contracts · needs 50 · Neutral"
     assert full["stance"] == "SHORT" and "needs 1.5%" in full["now"]
-    assert "SHORT" not in hh.opt_checks(b.assign(zoi=200.0), 0.015, "00:00")                  # the card says the same
+    assert "SHORT" not in hl.opt_sheet(b.assign(zoi=200.0), False, 12)                        # the box says the same
     assert oo.least(0.03, float("nan")) == 0.03 and oo.least(0.03, 0.0) == 0.03
 
 
 def test_the_day_rows_name_the_line_they_use():
     r = {k.replace("_d60", "_dd"): v for k, v in _Z.items()} | {"zoi": 200.0}
-    h = hl.opt_lines(r, True, -0.45, oo.PCR_BAND, "since yesterday's close")
-    assert "needs 5%" in h and "needs" not in _plain(h) and "Bearish" in h and "50 contracts" not in h
-    thin = hl.opt_lines({**_Z, "zoi": 200.0, "atm_c_oi": 60., "atm_p_oi": 60., "oc_c_oi": 40., "op_p_oi": 40.}, False, -0.1, 0.012, "x")
-    assert "needs 50 contracts" in thin and "of 120 open, needs 30" in thin and "of 80 open, needs 20" in thin and "needs" not in _plain(thin)
+    assert "needs" not in _plain(hl.opt_lines(r, True, -0.45, oo.PCR_BAND))
+    assert "needs 5%" in hl.split_lines(hl._split(r, True, oo.PCR_BAND), -0.45)[2]
+    thin = hl.split_lines(hl._split({**_Z, "zoi": 200.0, "atm_c_oi": 60., "atm_p_oi": 60., "oc_c_oi": 40., "op_p_oi": 40.}, False, 0.012), -0.1)
+    assert "needs 50 contracts" in thin[2] and "Calls ahead <b>+200</b> |" in thin[0]
+
+
+def test_each_half_opens_its_own_box():
+    """User, 30 Dec 2026: the futures side showed futures and options in one box."""
+    b = _opt([.02, .02, .02, -.02], 15, "11:00")
+    c = hl.cards_of(G[3], _L(24), b)
+    assert "FUTURES" in c["fut"] and "OPTIONS" not in c["fut"] and "OPTIONS" in c["opt"] and "FUTURES" not in c["opt"]
+    assert "last 15 min (11:00 → 11:15)" in c["fut"] and "Stance still" in c["opt"]
+    assert c["opt"].count("<tr>") == 1 + 3 and c["fut"].count("<tr>") == 1 + hh.EARLIER             # newest = the lines on top
+    h = hl.table([(G[3], hl.fut_read(_L(24), G[3]), hl.opt_read(b, G[3]))], T("11:15"), [], {G[3].name: c})
+    cells = re.findall(r"<td style='[^']*'>(.*?)</td>(?=<td|</tr>)", h)
+    assert "ⓘ" not in h and h.count("class='ldtip'") == 4 and cells
+    left, right = h.split("border-left:2px")
+    assert _all(left).count("OI: + = positions added, − = positions closed.") == 2 and hh.signs("close-strength") == ""
+    assert "Calls / Puts: + = positions added" in _all(hh.signs(hl.opt_sheet(b, False, 3).replace("<b>Total</b>: ", "Calls ")))
+    assert left.count(hl._DOT) == 1 and hl._DOT not in hl.since_cell(hl.fut_read(_L(24), G[3]), [])     # dotted = has a box
+    assert [hh._SQ[k] in hl.side_word(k) for k in (1, -1, 0)] == [True] * 3 and hl.side_word(None) == ""
+    assert "<b>OPTIONS</b>" not in left and "<b>FUTURES</b>" not in right
+    assert "since 09:20 (1h 40m so far" in hh.span(T("09:20"), T("11:00"), T("11:00"), 24)
+
+
+def test_hover_boxes_are_drawn_by_the_page():
+    """A title= tooltip closes on any key press, so it could not be put in a screenshot (user, 30 Dec 2026)."""
+    r = {**hl.fut_read(_L(24), G[3]), "now": hl.opt_lines(_Z, False, _V, 0.012)}
+    c = hl.since_cell(r, [], box="b")
+    assert "title=" not in c and "\n" not in c and c.count("class='ldtip'") == 1
+    assert c.endswith("<div class='ldtip'>b</div></div>") and hl.tip_box("x", "") == "x"      # no see-through parent
+    rows = [(g, r, r) for g in hl.RUNGS]
+    assert hl.table(rows, T("12:00"), [], {}).count("<tr class='ld") == 3
+    assert "position-anchor:--ldf" in hl.CSS and "td:nth-child(n+4) .ldtip{position-anchor:--ldo;" in hl.CSS     # each half keeps to its side

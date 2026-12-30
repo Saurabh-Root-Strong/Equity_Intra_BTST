@@ -792,9 +792,11 @@ def test_an_older_history_file_with_the_old_columns_still_loads(tmp_path, monkey
     assert len(bh.build_history(dt.date(2026, 11, 9))) == 2
 
 
-def test_options_line_explains_itself_on_hover():
-    t = bh._otxt(-0.0085, 0.006)                                                          # no strikes: the total alone
-    assert "Total, all strikes: calls ahead 0.85%" in t and "needs 0.6%: Bearish." in t and "not readable" in t and "\n" not in t
+def test_options_box_without_strikes_says_the_total_alone():
+    from eqbtst import bucket_cards as bc
+    t, note = bc._opt_lines(120.0, 20.0, -0.0085, 0.006, None)
+    t = [re.sub("<[^>]+>", "", x) for x in t]
+    assert t == ["Total: Calls +₹120 Cr · Puts +₹20 Cr | Calls ahead +₹100 Cr (0.85%, needs 0.6%) | Bearish"] and note == ""
 
 
 # ── ATM side / OTM side on Index Management (user, 30 Dec 2026) ─────────────────────────────
@@ -844,7 +846,11 @@ def test_bucket_cell_shows_two_sides_and_the_total_on_hover():
     seen = [re.sub("<[^>]+>", "", x) for x in t.split("</div>")][:2]
     assert seen[0].startswith("ATM side → calls ahead") and seen[0].endswith("| Bearish")
     assert seen[1].startswith("OTM side → calls ahead") and "needs" not in "".join(seen)
-    assert "Total, all strikes: calls ahead 0.85%" in t and "14:00 to 14:30" in t and "\n" not in t
+    from eqbtst import bucket_cards as bc
+    x, note = bc._opt_lines(120.0, 20.0, -0.0085, 0.006, _sides(_sides_tape(), 30))
+    assert "ATM side" in x[0] and "OTM side" in x[1] and "Total" in x[2] and "14:00 → 14:30" in note and "Total" not in t
+    pct = lambda z: re.search(r"[\d.]+%", re.sub("<[^>]+>", "", z))[0]                      # noqa: E731
+    assert [pct(z) for z in x[:2]] == [pct(z) for z in seen]                               # box and cell: one number
 
 
 def test_one_month_keeps_only_that_months_strikes():

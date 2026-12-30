@@ -53,14 +53,15 @@ def test_a_turn_needs_two_checks_and_a_running_bar_cannot_confirm():
     r = hh.fut_row(_L(b))
     assert r["stance"] == "LONG" and f"{r['track']['since']:%H:%M}" == "10:05" and "+7.0 pts" in r["now"]
     c = hh.fut_checks(_L(b, f"{DAY} 10:02"), hh.W, hh.OI_MIN, hh.FULL)
-    assert "now 10:02" in c and c.index("now 10:02") < c.index("09:55")          # newest first
+    assert "last 30 min (09:35 → now 10:02)" in c and c.index("now 10:02") < c.index("Earlier checks") < c.index("09:55")
+    assert "Stance still" in c and "a turn needs 2 checks in a row" in c
 
 
 def test_gap_early_close_and_empty_never_name_a_side():
     b = _bars(range(100, 112), range(100000, 101200, 100), nfr=np.array([1.0] * 11 + [0.0]))
     r = hh.fut_row(_L(b))
     assert r["stance"] is None and "no futures reading" in r["now"]
-    assert "not read" in hh.fut_checks(_L(b), hh.W, hh.OI_MIN, hh.FULL)
+    assert "No futures reading near both ends" in hh.fut_checks(_L(b), hh.W, hh.OI_MIN, hh.FULL)
     assert "needs 30 minutes" in hh.fut_row(_L(b.iloc[:4]))["now"]
     assert hh.fut_row(_L(b, f"{DAY} 15:29"))["now"] == "market closed"
     for bad in (None, {}, {"bars": pd.DataFrame(), "now": None}, {"bars": 3, "now": 1}):
@@ -83,8 +84,6 @@ def test_options_net_line_is_two_percent():
     assert hh.opt_row(_opt([.019] * 6), "2026-12-22")["stance"] == "FLAT"
     r = hh.opt_row(_opt([-.05] * 6), "2026-12-22")
     assert r["stance"] == "SHORT" and "last 30 min" in r["now"] and "22 Dec" in r["now"]
-    c = hh.opt_checks(_opt([-.05] * 6), hh.NET_BAND, hh.FULL)
-    assert "+1.2k" in c and "short build-up" in c and "-5.0%" in c
 
 
 def test_usual_iv_change_adds_up_hour_by_hour():
@@ -94,35 +93,6 @@ def test_usual_iv_change_adds_up_hour_by_hour():
     assert got == [0.15, 0.3, 0.6, 0.7, 0.8, 0.9]
     assert oo.drift_over(bar, 30, 9, None)[0] == 0 and oo.drift_over(bar, 30, 0, cal)[0] == 0     # not measured = 0
     assert cal["d60"].iloc[0] == 0.6
-
-
-def _month_rows(near, far):
-    t = pd.date_range(f"{DAY} 09:20", periods=len(near), freq="5min")
-    return [{"t": x.isoformat(), "F": {"2026-12-29": [100.0 + i, 99, a, 1, 1],
-                                       **({"2027-01-25": [101.0, 99, b, 1, 1]} if b else {})}}
-            for i, (x, a, b) in enumerate(zip(t, near, far))]
-
-
-def test_month_line_uncovers_closing_hidden_by_the_total():
-    near, far = [100000 - 40 * i for i in range(8)], [50000 + 400 * i for i in range(8)]
-    L = _L(_bars(range(100, 108), [a + b for a, b in zip(near, far)]))
-    h = hh.month_line(_month_rows(near, far), L, hh.W, hh.FULL, DAY)
-    assert "Dec <b style='color:#fff'>-240</b>" in h and "Jan <b style='color:#fff'>+2,400</b>" in h
-    assert "closing in Dec, opening in Jan" in h and "may be a roll" in h and "09:55 against 09:25" in h
-    assert hh.fut_sides(L["bars"])["doi"].iloc[-1] == 2400 - 240             # adds up to the table's line
-    h = hh.month_line(_month_rows(far, far), L, hh.W, hh.FULL, DAY)
-    assert "no month closing" in h and "roll" not in h
-
-
-def test_month_line_is_silent_when_months_cannot_be_compared():
-    near, far = [100000] * 8, [0, 0] + [50000] * 6                          # Jan missing at the first moment
-    L = _L(_bars(range(100, 108), range(100000, 100800, 100)))
-    assert hh.month_line(_month_rows(near, far), L, hh.W, hh.FULL, DAY) == ""
-    assert hh.month_line([], L, hh.W, hh.FULL, DAY) == "" == hh.month_line(None, None, hh.W, hh.FULL, DAY)
-    # expiry day: the dying contract is left out, like in the reading itself
-    h = hh.month_line(_month_rows([100000 - 900 * i for i in range(8)], [50000 + 100 * i for i in range(8)]), L,
-                      hh.W, hh.FULL, dt.date(2026, 12, 29))
-    assert "Dec" not in h and "Jan" in h
 
 
 # ── OI lines on the ladder's card (user, 26 Dec 2026) ───────────────────────────────────────
@@ -170,7 +140,7 @@ def test_every_check_shows_its_months_and_names_a_roll():
     assert ch == [("Dec", -246.0), ("Jan", 306.0)] and hh.rolling_to(ch) == "Jan"
     from eqbtst import horizon_ladder as hl
     h, r = hh.fut_checks(L, 3, hl.oi_floor, "00:00", 3), hl.fut_read(L, hl.RUNGS[0])
-    assert h.count("Dec −246 · Jan +306") == hh.CHECKS and "price up · rolling Dec to Jan" in h and "build-up" not in h
+    assert h.count("Dec −246 · Jan +306") == 1 and h.count("rolling Dec to Jan") == 1 + hh.EARLIER and "price up · rolling Dec to Jan" in h and "build-up" not in h
     assert r["stance"] == "LONG" and r["now"].startswith("price up · rolling Dec to Jan · futures +30 pts, OI +60")
     from eqbtst import day_cards as dc
     t = dc.fut_today(L)                                                       # against yesterday's close
