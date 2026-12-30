@@ -57,8 +57,8 @@ def test_options_missing_altogether():
     assert "too few" in mr.read([(T("15:29"), 25000.0)], None, DAY, NXT, T("15:29"))["why"]
 
 
-def test_not_before_14_30_and_not_without_a_calendar():
-    assert _r("14:29", _b("14:25")) == {} == _r(nxt=None) and "lo" in _r("14:30", _b("14:25"))
+def test_not_before_14_00_and_not_without_a_calendar():
+    assert _r("13:59", _b("13:55")) == {} == _r(nxt=None) and "lo" in _r("14:00", _b("13:55"))
     assert mr.line({}) == "" == mr.card({})
 
 

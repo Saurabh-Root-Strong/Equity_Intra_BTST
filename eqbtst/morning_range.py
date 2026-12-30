@@ -4,12 +4,13 @@ probable range based on data in last 1-2 hr, tomorrow morning till 10:30").
 
     range = index now ± 1.15 × (median ATM IV of the last 2 hours ÷ √252), × 1.2 when a weekend or holiday lies between.
 
-Shown from 14:30, and again on the morning itself until 10:30, as it stood at the close before.
+Shown from 14:00 (user, 30 Dec 2026), and again on the morning itself until 10:30, as it stood at the close before.
 
 MEASURED 30 Dec 2026, 4 indices, 114 dates (22 Jun–29 Dec 2026), read at 14:30 / 15:00 / 15:15 / 15:30, target = the
 furthest the index went from there, either way, by 10:30 next session. Re-fitted every 7 sessions, tested on the next 7
 (65 dates): held 82 in 100 (± 4 over dates), 79–84 by the hour, Bank Nifty 79, Midcap 88. Without the 1.2, mornings
 after a weekend held only 75. On the contract's last day it is too wide (92).
+Read at 14:00 the same rule held 80 (Nifty 76, the others 80–83).
 Tried and left out, no better on unseen days: the range of the last 1 h, last 2 h or the day, the last 20 mornings' size.
 It names NO side: puts − calls added in the last hour (total, ATM, OTM) picked the morning's side 46–52 in 100; the
 index's own last 1–2 hours 50–53.
@@ -24,7 +25,7 @@ import pandas as pd
 from . import close_range as cr
 from . import fut_outlook as fo
 
-FROM, TILL = dt.time(14, 30), dt.time(10, 30)
+FROM, TILL = dt.time(14, 0), dt.time(10, 30)
 K80, GAP_K = 1.15, 1.2
 USUAL = 0.36                                 # median reach up, and down, in the same unit
 LOOK, MIN_BARS = pd.Timedelta(hours=2), 6    # of 5-minute IV reads
@@ -44,7 +45,7 @@ def next_session(day: dt.date) -> dt.date | None:
 
 def read(path: list, b: pd.DataFrame | None, day: dt.date, nxt: dt.date | None, t) -> dict:
     """{'u', 't', 'lo', 'hi', 'usual', 'iv', 'day'} for the morning of nxt; {'why', 'day'} when it cannot be said; {}
-    before 14:30. path = fm.index_path(), b = the options bars, both already cut at the ⏱ timer."""
+    before FROM. path = fm.index_path(), b = the options bars, both already cut at the ⏱ timer."""
     t = pd.Timestamp(t)
     if t.time() < FROM or nxt is None:
         return {}
