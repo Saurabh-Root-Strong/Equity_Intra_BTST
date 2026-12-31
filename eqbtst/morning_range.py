@@ -22,6 +22,15 @@ figure 272 times in 272.
 Tried and left out, no better on unseen days: the range of the last 1 h, last 2 h or the day, the last 20 mornings' size.
 It names NO side: puts − calls added in the last hour (total, ATM, OTM) picked the morning's side 46–52 in 100; the
 index's own last 1–2 hours 50–53.
+
+THE NEXT 1–2 HOURS, 10:30–15:00 (user, 31 Dec 2026: "after 10:30 there should be the next 1 to 2 hour level", "not much
+wider"): hours(). Two ranges from the index now, one hour and two hours ahead (or to the close), each held 50 in 100; the 80
+ones are on hover. Size = geometric mean of the option volatility and the day's own 5-minute swings, × √time.
+MEASURED 31 Dec 2026, 4 indices, 114 dates (22 Jun–29 Dec 2026), every 15 minutes 10:30–15:00:
+held 50 and 80 in 100 (halves of the dates 51 / 49 and 80 / 80; expiry days 50 / 80; Nifty 48 / 78), 48 and 80 on unseen
+days (re-fitted every 7 sessions). A little less after 14:00 (47 / 78). Expiry days swing 1.2 × wider than the volatility says.
+Tried and left out: a time-of-day pattern (held too rarely before noon, too often after 14:00), the last hour's or last
+2 hours' swings alone, option volatility alone (same width, holds less evenly).
 """
 from __future__ import annotations
 
@@ -37,6 +46,10 @@ FROM, TILL = dt.time(14, 0), dt.time(10, 30)
 K80, K50, GAP_K = 1.15, 0.70, 1.2
 # replayed on 115 mornings (Dec 2026): the narrow live band held 53 in 100, the wide one 84
 LIVE_FROM, LIVE80, LIVE50 = dt.time(9, 45), 1.18, 0.78
+# next 1–2 hours: from / to, the two widths, and how much wider on an expiry day
+HRS, HRS_TO, HRS80, HRS50, HRS_EXP = dt.time(10, 30), dt.time(15, 0), 1.18, 0.76, 1.20
+OWN_USUAL, OWN_OK = 0.70, (0.35, 2.0)        # the day's own swings ÷ option volatility: its median, and what is believed
+BELL = dt.time(15, 30)
 USUAL = 0.36                                 # median reach up, and down, in the same unit
 LOOK, MIN_BARS = pd.Timedelta(hours=2), 6    # of 5-minute IV reads
 IV_AGE = pd.Timedelta(minutes=30)
@@ -119,7 +132,7 @@ def from_logs(code: str, day: dt.date, upto: str | None = None) -> tuple:
 
 def for_buckets(code: str, day: dt.date, upto: str | None, now) -> dict:
     """Index Management's: the same range as on Index F&O. now = that page's last reading."""
-    if now is None or TILL < pd.Timestamp(now).time() < FROM:
+    if now is None:
         return {}
     path, b = from_logs(code, day, upto)
     return for_page(code, day, path, b, max(pd.Timestamp(now), path[-1][0]) if path else now, upto)
@@ -158,9 +171,57 @@ def live(r: dict, path: list, t) -> dict:
             "hi5": u * (1 + LIVE50 * s), "iv": r["iv"], "day": r["day"], "live": True, "wild": bool(own > s)}
 
 
+def hours(path: list, b: pd.DataFrame | None, day: dt.date, t, expiry: bool = False) -> dict:
+    """The range of the next hour and the next two, from the index now: {'u', 't', 'iv', 'spans': [{'till', 'bell', 'lo', 'hi',
+    'lo5', 'hi5'}]}; {'why'} when it cannot be said; {} outside 10:30–15:00. path and b already cut at the ⏱ timer.
+    expiry = a contract of the index expires that day."""
+    t = pd.Timestamp(t)
+    if not HRS <= t.time() < HRS_TO:
+        return {}
+    p = [(x, u) for x, u in path or [] if x <= t]
+    if not p or (t - p[-1][0]).total_seconds() / 60 >= fo.STALE_MIN:
+        return {"why": "no fresh index reading"}
+    x = b[["bar", "atm_iv"]].dropna() if b is not None and "atm_iv" in b else pd.DataFrame({"bar": [], "atm_iv": []})
+    x = x[(x["atm_iv"] >= cr.IV_OK[0]) & (x["atm_iv"] <= cr.IV_OK[1])]
+    x = x[(x["bar"] > t - LOOK) & (x["bar"] <= t)] if len(x) else x
+    if len(x) < MIN_BARS or x["bar"].iloc[-1] < t - IV_AGE:
+        return {"why": "too few option volatility readings"}
+    iv = float(x["atm_iv"].median())
+    day_iv = iv / 100 / np.sqrt(252)
+    # the day's own swings from 5-minute closes: highs and lows of a log that samples once a minute read too small
+    k = pd.Series([u for _, u in p], index=pd.DatetimeIndex([i for i, _ in p])).resample("5min").last()
+    k = np.log(k[k.index + pd.Timedelta(minutes=5) <= t]).diff().dropna()                  # NaN over a hole in the log
+    own = float(np.sqrt((k ** 2).mean() * 75)) / day_iv if len(k) >= MIN_BARS else OWN_USUAL
+    s = day_iv * np.sqrt(np.clip(own, *OWN_OK)) * (HRS_EXP if expiry else 1.0)
+    t_u, u = p[-1]
+    bell, out = pd.Timestamp(dt.datetime.combine(day, BELL)), []
+    for h in (1, 2):
+        till = min(t + pd.Timedelta(hours=h), bell)
+        if out and (till - out[-1]["till"]).total_seconds() < 1200:       # the two would be one
+            break
+        w = s * np.sqrt((till - t).total_seconds() / 300 / 75)
+        out.append({"till": till, "bell": till == bell, "lo": u * (1 - HRS80 * w), "hi": u * (1 + HRS80 * w),
+                    "lo5": u * (1 - HRS50 * w), "hi5": u * (1 + HRS50 * w)})
+    return {"u": u, "t": t_u, "iv": iv, "spans": out}
+
+
 def for_page(code: str, day: dt.date, path: list, b, t, upto: str | None = None) -> dict:
-    """What the table's head shows at t. upto = the ⏱ timer: as it stood then, so without the official close."""
-    if pd.Timestamp(t).time() <= TILL:
+    """What the table's head shows at t: the morning's range until 10:30, the next 1–2 hours' until 15:00 ('hours'), and from
+    14:00 the next morning's. upto = the ⏱ timer: as it stood then, so without the official close."""
+    h = hours(path, b, day, t, _expires(code, day)) if HRS <= pd.Timestamp(t).time() < HRS_TO else {}
+    return {**_morning(code, day, path, b, t, upto), **({"hours": h} if h else {})}
+
+
+def _expires(code: str, day: dt.date) -> bool:
+    from . import index_fno as f
+    try:
+        return day.isoformat() in {str(e)[:10] for e in f.logged_expiries(code, day)}
+    except Exception:                                        # noqa: BLE001 - an unreadable log: an ordinary day
+        return False
+
+
+def _morning(code: str, day: dt.date, path: list, b, t, upto: str | None) -> dict:
+    if pd.Timestamp(t).time() < TILL:
         r = at_close(code, day)
         if "lo" in r:
             fresh = live(r, path, t)
@@ -183,7 +244,7 @@ def _over(day: dt.date) -> bool:
 def line(r: dict, index: str = "") -> str:
     """'Likely range next morning, till 10:30 (Thu 31 Dec): 24,943 – 25,214 50 in 100 · 24,856 – 25,301 80 in 100'; '' when there is nothing to say.
     index = its name, for a table that is not the index's own."""
-    if not r:
+    if "day" not in r:
         return ""
     name = f"{index + ' likely' if index else 'Likely'} range {'this' if r.get('now') else 'next'} morning, till {TILL:%H:%M} ({r['day']:%a %d %b})"
     if r.get("live"):
@@ -196,10 +257,34 @@ def line(r: dict, index: str = "") -> str:
             + (" · <b style='color:#ffb74d'>already went outside</b>" if r.get("left") else ""))
 
 
+def hours_line(h: dict, index: str = "") -> str:
+    """'Likely range from now (13:37), next hour: 25,110 – 25,200 · to 15:30: 25,090 – 25,220 50 in 100'."""
+    if not h:
+        return ""
+    name = f"{index + ' likely' if index else 'Likely'} range"
+    if "why" in h:
+        return f"{name}, next 1–2 hours: not shown, {h['why']}"
+    part = [f"till {x['till']:%H:%M}: <b style='{'font-size:1.05rem;' if not i else ''}white-space:nowrap'>{x['lo5']:,.0f} – {x['hi5']:,.0f}</b>"
+            for i, x in enumerate(h["spans"])]
+    return f"{name} from now ({h['t']:%H:%M}) " + " · ".join(part) + " <span style='opacity:.75;white-space:nowrap'>50 in 100</span>"
+
+
+def hours_card(h: dict) -> str:
+    if "spans" not in h:
+        return ""
+    wide = "".join(f"<div>Till {x['till']:%H:%M}: {x['lo']:,.0f} – {x['hi']:,.0f} (80 in 100).</div>" for x in h["spans"])
+    return (f"<div>From {h['u']:,.0f} at {h['t']:%H:%M}: the index stays inside about half the time, so a break is common.</div>"
+            f"{wide}<div>It moves with the index at every reading.</div>"
+            f"<div>From option volatility ({h['iv']:.1f}%) and today's own swings.</div><div>No side: up and down are equally likely.</div>")
+
+
 def head(r: dict, index: str = "") -> str:
-    """The line with its hover box, for horizon_ladder.table(top_line=)."""
+    """The line (from 14:00 to 15:00 two) with its hover box, for horizon_ladder.table(top_line=)."""
     from . import horizon_ladder as hl
-    return hl.tip_box(line(r, index) + (hl.IC if "lo" in r else ""), card(r)) if r else ""
+    h = r.get("hours") or {}
+    return ((hl.tip_box(hours_line(h, index) + (hl.IC if "spans" in h else ""), hours_card(h)) if h else "")
+            + ("<div style='height:5px'></div>" if h and "day" in r else "")
+            + (hl.tip_box(line(r, index) + (hl.IC if "lo" in r else ""), card(r)) if "day" in r else ""))
 
 
 def card(r: dict) -> str:

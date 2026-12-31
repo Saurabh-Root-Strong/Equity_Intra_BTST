@@ -80,7 +80,8 @@ def test_the_morning_itself_keeps_last_nights_range_until_10_30(monkeypatch):
     assert "this morning" in mr.line(r) and "outside" not in mr.line(r)
     out = mr.for_page("NIFTY", NXT, p + [(T("09:40", NXT), 25900.0), (T("10:20", NXT), 25000.0)], None, T("10:20", NXT))
     assert "already went outside" in mr.line(out)
-    assert mr.for_page("NIFTY", NXT, p, None, T("10:31", NXT)) == {}
+    for hm in ("10:30", "10:31"):                                              # last night's range is over
+        assert "day" not in mr.for_page("NIFTY", NXT, p, None, T(hm, NXT))
     monkeypatch.setattr(mr, "at_close", lambda code, day: {})
     assert mr.for_page("NIFTY", NXT, p, None, T("09:20", NXT)) == {}
 
@@ -103,7 +104,7 @@ def test_index_management_shows_the_same_range_with_the_index_name(monkeypatch):
     h = mr.head(r, "Nifty 50")
     assert h.count("Nifty 50 likely range next morning") == 1 and "ldtip" in h and mr.head({}) == ""
     asked.clear()
-    assert mr.for_buckets("NIFTY", DAY, None, T("12:00")) == {} == mr.for_buckets("NIFTY", DAY, None, None) and not asked
+    assert mr.for_buckets("NIFTY", DAY, None, None) == {} and not asked
 
 
 def test_only_the_first_bucket_table_carries_it(monkeypatch):
@@ -223,3 +224,72 @@ def test_live_needs_a_fresh_and_long_enough_log(monkeypatch):
     assert mr.live({}, _walk(), T("09:52", NXT)) == {} == mr.live(_r(), [], T("09:52", NXT))
     assert mr.live(_r(), _walk("10:20"), T("09:50", NXT))["t"] == T("09:50", NXT)            # nothing later is used
     assert mr.for_page("NIFTY", NXT, _walk("09:40"), None, T("10:00", NXT))["hi"] == _r()["hi"]
+
+
+# ── the next 1–2 hours, 10:30–15:00 ──────────────────────────────────────────────────────
+def _day(hm, step=5.0, start="09:15", last=None):
+    """An index path that swings `step` points every 5 minutes, one reading a minute."""
+    ts = pd.date_range(T(start), T(last or hm), freq="1min")
+    return [(t, 25000.0 + step * ((t.hour * 60 + t.minute) // 5 % 2)) for t in ts]
+
+
+def _h(hm="12:00", path=None, b=None, **k):
+    return mr.hours(_day(hm) if path is None else path, _b(hm) if b is None else b, DAY, T(hm), **k)
+
+
+def test_hours_two_ranges_around_the_index_the_second_wider():
+    a, b = _h()["spans"]
+    assert (a["till"], b["till"]) == (T("13:00"), T("14:00")) and not a["bell"] and not b["bell"]
+    for x in (a, b):
+        assert x["lo"] < x["lo5"] < _h()["u"] < x["hi5"] < x["hi"]
+    assert np.isclose((b["hi5"] - b["lo5"]) / (a["hi5"] - a["lo5"]), np.sqrt(2))
+    # narrow: at 12% volatility the hour's first range is well under half a per cent of the index
+    assert (a["hi5"] - a["lo5"]) / 25000 < 0.005
+
+
+def test_hours_only_from_10_30_to_15_00_and_never_past_the_bell():
+    assert _h("10:29") == {} == _h("15:00") == _h("09:30") == _h("15:29")
+    assert "spans" in _h("10:30") and "spans" in _h("14:59")
+    assert [x["till"] for x in _h("14:00")["spans"]] == [T("15:00"), T("15:30")]
+    for hm in ("14:15", "14:45"):                                              # the two would be nearly the same
+        assert [x["till"] for x in _h(hm)["spans"]] == [min(T(hm) + pd.Timedelta(hours=1), T("15:30"))]
+
+
+def test_hours_follow_the_days_own_swings_within_limits():
+    w = lambda step, **k: (lambda x: x["hi5"] - x["lo5"])(_h(path=_day("12:00", step), **k)["spans"][0])     # noqa: E731
+    assert w(2) < w(25) < w(60) and np.isclose(w(2), w(0)) and np.isclose(w(900), w(2000), rtol=.1)
+    assert np.isclose(w(25, expiry=True) / w(25), mr.HRS_EXP)
+
+
+def test_hours_a_late_log_uses_the_usual_swing_and_a_hole_is_not_a_swing():
+    late = _h(path=_day("12:00", 60, start="11:45"))["spans"][0]
+    s = 0.12 / np.sqrt(252) * np.sqrt(mr.OWN_USUAL) * np.sqrt(12 / 75)
+    assert np.isclose(late["hi5"] / 25000 - 1, mr.HRS50 * s, rtol=.05)
+    p = [(t, u) for t, u in _day("12:00", 25) if not T("10:30") <= t < T("11:00")]
+    jump = [(t, u + (400 if t >= T("11:00") else 0)) for t, u in p]            # moved while nothing was logged
+    a, b = _h(path=p)["spans"][0], _h(path=jump)["spans"][0]
+    assert np.isclose((a["hi5"] - a["lo5"]), (b["hi5"] - b["lo5"]), rtol=.03)
+
+
+def test_hours_say_why_when_they_cannot_be_read():
+    assert "fresh" in _h(path=[])["why"] and "fresh" in _h(path=_day("12:00", last="11:00"))["why"]
+    assert "volatility" in _h(b=_b("12:00", n=3))["why"] and "volatility" in _h(b=_b("11:00"))["why"]
+    assert "volatility" in _h(b=pd.DataFrame())["why"] == mr.hours(_day("12:00"), None, DAY, T("12:00"))["why"]
+    h = mr.head({"hours": {"why": "no fresh index reading"}})
+    assert "next 1–2 hours: not shown, no fresh index reading" in h and "ldtip" not in h
+
+
+def test_hours_never_read_past_the_clock():
+    more = _day("12:00") + [(T("12:30"), 26000.0)]
+    assert _h(path=more) == _h()
+
+
+def test_the_head_shows_both_lines_from_14_00_and_one_before(monkeypatch):
+    monkeypatch.setattr(mr, "next_session", lambda d: NXT)
+    monkeypatch.setattr(mr, "_expires", lambda c, d: False)
+    page = lambda hm: mr.head(mr.for_page("NIFTY", DAY, _day(hm), _b(hm), T(hm)), "Nifty 50")               # noqa: E731
+    noon, two, late = page("12:00"), page("14:05"), page("15:10")
+    assert "from now (12:00) till 13:00" in noon and "till 14:00" in noon and "morning" not in noon
+    assert two.index("from now (14:05)") < two.index("next morning") and two.count("ldtip") == 2
+    assert "from now" not in late and "next morning" in late
+    assert noon.count("80 in 100") == 2 and "80 in 100" in noon.split("ldtip")[1]                           # on hover only
