@@ -11,6 +11,10 @@ furthest the index went from there, either way, by 10:30 next session. Re-fitted
 (65 dates): held 82 in 100 (± 4 over dates), 79–84 by the hour, Bank Nifty 79, Midcap 88. Without the 1.2, mornings
 after a weekend held only 75. On the contract's last day it is too wide (92).
 Read at 14:00 the same rule held 80 (Nifty 76, the others 80–83).
+THE BASE is the index until the bell, then NSE's official close (user, 31 Dec 2026: 30 Dec closed 25,078.65, the 15:29
+index was 25,148). 87 dates since the closing auction: both bases held 84; where the two were far apart 89 against 78
+(9 cases, 5 dates: a lean). The next open keeps the auction's jump. Stored prints from 15:37 on equalled NSE's final
+figure 272 times in 272.
 Tried and left out, no better on unseen days: the range of the last 1 h, last 2 h or the day, the last 20 mornings' size.
 It names NO side: puts − calls added in the last hour (total, ATM, OTM) picked the morning's side 46–52 in 100; the
 index's own last 1–2 hours 50–53.
@@ -30,7 +34,9 @@ K80, GAP_K = 1.15, 1.2
 USUAL = 0.36                                 # median reach up, and down, in the same unit
 LOOK, MIN_BARS = pd.Timedelta(hours=2), 6    # of 5-minute IV reads
 IV_AGE = pd.Timedelta(minutes=30)
-_LAST: dict = {}                             # (index, session) -> its range as at the close
+FINAL = "15:37"                              # earliest stamp of a print that carries the official close
+JUMP_OK = 0.02                               # further than this from the last reading = a bad print
+_LAST: dict = {}                             # (index, session) -> its range from the official close
 
 
 def next_session(day: dt.date) -> dt.date | None:
@@ -62,6 +68,36 @@ def read(path: list, b: pd.DataFrame | None, day: dt.date, nxt: dt.date | None, 
     return {"u": u, "t": t_u, "lo": u * (1 - K80 * s), "hi": u * (1 + K80 * s), "usual": USUAL * s * u, "iv": iv, "day": nxt}
 
 
+def official(code: str, day: dt.date) -> float | None:
+    """The session's official close: the after-bell print, else DCM's row of that very date (never an older one)."""
+    from . import index_fno as f
+    try:
+        L = f.load_close(code, day) or {}
+        seen = [(str(x.get("t", "")), x.get(k)) for x, k in
+                [(c, "u") for c in (L.get("chain") or {}).values()] + [(L.get("fut") or {}, "s")]]
+        seen = [(t, float(v)) for t, v in seen if v and t[:10] == day.isoformat() and t[11:16] >= FINAL]
+        if seen:
+            return max(seen)[1]
+    except (AttributeError, TypeError, ValueError):
+        pass
+    try:
+        from . import data
+        with data._connect() as c:
+            r = c.execute("select close_val from index_data where trade_date = ? and index_name = ?",
+                          [day, f.DCM_INDEX_NAME[code]]).fetchone()
+        return float(r[0]) if r and r[0] else None
+    except Exception:                                        # noqa: BLE001 - locked archive: the 15:29 index stays the base
+        return None
+
+
+def rebase(r: dict, close: float | None) -> dict:
+    """The same width around the official close. Unchanged without one, or when it is too far off to be true."""
+    if "lo" not in r or not close or not abs(close / r["u"] - 1) <= JUMP_OK:
+        return r
+    k = close / r["u"]
+    return {**r, "u": close, "lo": r["lo"] * k, "hi": r["hi"] * k, "usual": r["usual"] * k, "bell": r["u"]}
+
+
 def from_logs(code: str, day: dt.date, upto: str | None = None) -> tuple:
     """(index path, options bars) of a session, the same logs the Index F&O page reads, cut at `upto` ('HH:MM')."""
     from . import fno_master as fm
@@ -78,32 +114,41 @@ def for_buckets(code: str, day: dt.date, upto: str | None, now) -> dict:
     if now is None or TILL < pd.Timestamp(now).time() < FROM:
         return {}
     path, b = from_logs(code, day, upto)
-    return for_page(code, day, path, b, max(pd.Timestamp(now), path[-1][0]) if path else now)
+    return for_page(code, day, path, b, max(pd.Timestamp(now), path[-1][0]) if path else now, upto)
 
 
 def at_close(code: str, day: dt.date) -> dict:
-    """The range for the morning of `day`, as it stood at the end of the session before. {} when that one is not logged."""
+    """The range for the morning of `day`, as it stood after the session before. {} when that one is not logged."""
     from . import index_mgmt as im
     im._dcm()
     prev = im._prev_session(day)
     if (code, prev) not in _LAST:
         path, b = from_logs(code, prev)
         r = read(path, b, prev, day, path[-1][0]) if path else {}
-        if "lo" not in r:
-            return {}                                        # not kept: the log may still be loading
+        r = rebase(r, official(code, prev) if prev >= cr.SINCE else None)
+        if "bell" not in r:
+            return r if "lo" in r else {}                    # not kept: a log or the close may still come in
         _LAST[(code, prev)] = r
     return _LAST[(code, prev)]
 
 
-def for_page(code: str, day: dt.date, path: list, b, t) -> dict:
-    """What the table's head shows at t."""
+def for_page(code: str, day: dt.date, path: list, b, t, upto: str | None = None) -> dict:
+    """What the table's head shows at t. upto = the ⏱ timer: as it stood then, so without the official close."""
     if pd.Timestamp(t).time() <= TILL:
         r = at_close(code, day)
         if "lo" in r:
             us = [u for x, u in path if x.time() <= TILL]
             r = {**r, "now": True, "left": bool(us) and (max(us) > r["hi"] or min(us) < r["lo"])}
         return r
-    return read(path, b, day, next_session(day), t) if pd.Timestamp(t).time() >= FROM else {}
+    if pd.Timestamp(t).time() < FROM:
+        return {}
+    r = read(path, b, day, next_session(day), t)
+    return r if upto or day < cr.SINCE or "lo" not in r else rebase(r, official(code, day) if _over(day) else None)
+
+
+def _over(day: dt.date) -> bool:
+    now = dt.datetime.now()
+    return day < now.date() or (day == now.date() and now.time() >= dt.time(15, 30))
 
 
 def line(r: dict, index: str = "") -> str:
@@ -131,5 +176,6 @@ def card(r: dict) -> str:
         return ""
     return (f"<div>About 80 mornings in 100 stay inside; 1 in 5 goes outside.</div>"
             f"<div>Usual morning: up {r['usual']:,.0f} and down {r['usual']:,.0f} points from {r['u']:,.0f}.</div>"
-            f"<div>From the index at {r['t']:%H:%M} and option volatility of the last 2 hours ({r['iv']:.1f}%).</div>"
+            + (f"<div>From the official close {r['u']:,.2f} (the index was {r['bell']:,.2f} at {r['t']:%H:%M})" if "bell" in r
+               else f"<div>From the index at {r['t']:%H:%M}") + f" and option volatility of the last 2 hours ({r['iv']:.1f}%).</div>"
             "<div>No side: calls and puts added in the last hour did not tell up or down.</div>")

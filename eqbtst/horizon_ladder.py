@@ -736,7 +736,7 @@ def render(st, code: str, day: dt.date, fut_rows: list | None, upto: str | None 
         st.caption(f"Rest of today, Tonight and Next 1–2 days not shown: {type(exc).__name__}")
     top = ""
     with contextlib.suppress(Exception):                     # the table draws without its head line
-        top = mr.head(mr.for_page(code, day, path, (OL or {}).get("b"), t))
+        top = mr.head(mr.for_page(code, day, path, (OL or {}).get("b"), t, upto))
     st.markdown(f"**Next 15 minutes to 1–2 days** · **{day:%a %d %b %Y}**, "
                 + (f"as it stood at **{upto}**" if upto else f"as of **{t:%H:%M}**"), help=HELP)
     quiet = dq.line(code, day, path)                         # 'Day so far: TRENDING DOWN …'

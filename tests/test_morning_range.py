@@ -97,6 +97,7 @@ def test_index_management_shows_the_same_range_with_the_index_name(monkeypatch):
     asked = []
     monkeypatch.setattr(mr, "from_logs", lambda c, d, upto=None: asked.append(upto) or ([(T("15:29"), 25000.0)], _b()))
     monkeypatch.setattr(mr, "next_session", lambda d: NXT)
+    monkeypatch.setattr(mr, "official", lambda c, d: None)
     r = mr.for_buckets("NIFTY", DAY, "15:29", T("15:28"))
     assert r == mr.for_page("NIFTY", DAY, [(T("15:29"), 25000.0)], _b(), T("15:29")) and asked == ["15:29"]
     h = mr.head(r, "Nifty 50")
@@ -125,3 +126,60 @@ def test_only_the_first_bucket_table_carries_it(monkeypatch):
     tops.clear()
     bh.render(st, snap, names, {k: ["A", "B"] for k in names})
     assert tops == ["", "", ""]
+
+
+# ── the official close as the base (user, 31 Dec 2026) ──────────────────────────────────────
+def _close_file(monkeypatch, u=25078.65, t="15:45", day=DAY, dcm=None):
+    from eqbtst import data, index_fno as f
+    got = {"chain": {"x": {"t": f"{day}T{t}:00", "u": u}}} if u else {}
+    monkeypatch.setattr(f, "load_close", lambda c, d: got if d == day else {})
+
+    class Con:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, q, a):
+            assert "trade_date = ?" in q                                       # never an older session's close
+            return type("R", (), {"fetchone": lambda s: (dcm,) if dcm else None})()
+    monkeypatch.setattr(data, "_connect", Con)
+
+
+def test_after_the_bell_the_range_moves_to_the_official_close(monkeypatch):
+    monkeypatch.setattr(mr, "next_session", lambda d: NXT)
+    p = [(T("15:29"), 25148.15)]
+    _close_file(monkeypatch)
+    a, r = mr.read(p, _b(), DAY, NXT, T("15:29")), mr.for_page("NIFTY", DAY, p, _b(), T("15:29"))
+    assert r["u"] == 25078.65 and r["bell"] == 25148.15
+    assert np.isclose(r["hi"] / r["u"], a["hi"] / a["u"]) and np.isclose(r["lo"] / r["u"], a["lo"] / a["u"])
+    assert "official close 25,078.65 (the index was 25,148.15 at 15:29)" in mr.card(r)
+    assert mr.for_page("NIFTY", DAY, p, _b(), T("15:29"), "15:29") == a         # the timer: not known then
+    monkeypatch.setattr(mr, "_over", lambda d: False)
+    assert mr.for_page("NIFTY", DAY, p, _b(), T("15:29")) == a
+
+
+@pytest.mark.parametrize("kw", [dict(u=None), dict(t="15:31"), dict(u=26000.0), dict(u=float("nan"))])
+def test_no_official_close_yet_or_a_bad_one_keeps_the_last_index(monkeypatch, kw):
+    monkeypatch.setattr(mr, "next_session", lambda d: NXT)
+    _close_file(monkeypatch, **kw)
+    r = mr.for_page("NIFTY", DAY, [(T("15:29"), 25148.15)], _b(), T("15:29"))
+    assert r["u"] == 25148.15 and "bell" not in r and "From the index at 15:29" in mr.card(r)
+
+
+def test_dcm_stands_in_for_a_missing_print(monkeypatch):
+    _close_file(monkeypatch, u=None, dcm=25078.65)
+    assert mr.official("NIFTY", DAY) == 25078.65
+
+
+def test_the_morning_keeps_asking_until_the_official_close_is_in(monkeypatch):
+    from eqbtst import index_mgmt as im
+    monkeypatch.setattr(mr, "_LAST", {})
+    monkeypatch.setattr(im, "_dcm", lambda: None)
+    monkeypatch.setattr(im, "_prev_session", lambda d: DAY)
+    monkeypatch.setattr(mr, "from_logs", lambda c, d, upto=None: ([(T("15:29"), 25148.15)], _b()))
+    _close_file(monkeypatch, u=None)
+    assert mr.at_close("NIFTY", NXT)["u"] == 25148.15 and not mr._LAST
+    _close_file(monkeypatch)
+    assert mr.at_close("NIFTY", NXT)["u"] == 25078.65 and mr._LAST
