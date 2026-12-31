@@ -7875,15 +7875,23 @@ def _bucket_drill(st, code: str, pick: str, latest: dict, df: pd.DataFrame, bmap
                 _driver_window(st, code, latest, df, ks, center, mins, running_b, px, tags, dwin,
                                blk_where=dcb)
         _own_fragment(st, _drv_section)
-        net = strike_panels(df, ks, "OI change since yesterday", mins)
-        if not net.empty:
-            net = (net.pivot_table(index=["t", "K"], columns="side", values="v")
-                   .reindex(columns=["CE", "PE"]))
-            net = (net["CE"] - net["PE"]).rename("v").reset_index().dropna()
-            net["side"] = "CE"                                    # one line per panel
-            st.markdown("**Each strike — calls − puts OI change** (above 0 = more calls added)"
-                        + px)
-            _net_panels(st, net, ks, center, mins, tags)
+
+        def _net_section():                                  # closed dropdown (user, 30 Dec 2026)
+            box, op = _lazy(st, "📊 Each strike — calls − puts OI change, small charts", f"if_lazy_net_{code}")
+            if not op:
+                return
+            with box:
+                net = strike_panels(df, ks, "OI change since yesterday", mins)
+                if net.empty:
+                    st.caption("The charts appear once a few readings are logged.")
+                    return
+                net = (net.pivot_table(index=["t", "K"], columns="side", values="v")
+                       .reindex(columns=["CE", "PE"]))
+                net = (net["CE"] - net["PE"]).rename("v").reset_index().dropna()
+                net["side"] = "CE"                           # one line per panel
+                st.markdown("**Each strike — calls − puts OI change** (above 0 = more calls added)" + px)
+                _net_panels(st, net, ks, center, mins, tags)
+        _own_fragment(st, _net_section)
         st.caption(
             "⚠️ **Buying or writing — what this data can and cannot tell.** **Premium:** on 9 "
             "Nov 2026 the colour matched the SAME block's index move 91% (Nifty) / 97% (Bank) "

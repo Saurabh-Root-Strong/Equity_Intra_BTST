@@ -227,7 +227,7 @@ def test_stance_cell_is_short_and_the_rest_is_on_hover():
     assert not any(x in text for x in ("irst read", "confirmed", "urned")) and "the day, bar by bar" not in c
     assert "title=" not in c
     box = hl.table([(G[3], r, hl._blank("x"))], T("11:20"), [], {}).split("class='ldtip'>")[1]
-    assert "First read " in box and ", confirmed " in box and "Turned 1× today (a turn counts after 10 min)." in box
+    assert "First read " in box and ", confirmed " in box and "Turned 1× today." in box and box.count("one after the other, before the stance changes (a check every 5 min)") == 1
     full = fo.stance_html(r)                                                      # the outlook tables keep all of it
     assert all(x in full for x in ("first read", "turned 1× today", "the day, bar by bar"))
     assert hl.track_tip(None) == "" == hl.track_tip({"daily": True, "since": 1}) == hl.track_tip({"since": None})
@@ -415,6 +415,23 @@ def test_a_turn_first_read_at_the_close_is_pale_and_names_the_confirmed_one():
     assert "against the SHORT call" in hl.since_cell(r, path, True)
     for sides, name in (([1, 1, 1, 1, 1, -1], "SHORT"), ([1, 1, 1, 1, 1, 0], "FLAT")):
         assert fo.last_only(_late(sides, "15:30"), True) == name
+
+
+def test_the_box_of_a_light_badge_says_what_the_light_colour_means():
+    """User, 30 Dec 2026: 'its a light green, not proper green as usual, so mention in tooltip'."""
+    own = "X" + hl.hh.note(hl.hh.waits(0, -1) + " Stance held.")
+    assert "Stance still" in own
+    for sides, col, name, conf in (([-1, -1, -1, -1, 0, 1], "Light green", "LONG", "SHORT"),
+                                   ([1, 1, 1, 1, 1, -1], "Light red", "SHORT", "LONG"),
+                                   ([1, 1, 1, 1, 1, 0], "Light grey", "FLAT", "LONG")):
+        r = _late(sides, "15:30")
+        b = hl.light_box(r, True, own)
+        assert f"{col}</span> = {name} on the last check only" in b and f"Confirmed stance: <b>{conf}</b>" in b
+        assert "Stance still" not in b and "Stance held." in b and b.index(col) < b.index("X")
+        h = hl.table([(G[3], r, hl._blank("x"))], T("15:30"), [], {G[3].name: {"fut": own}}, shut=True)
+        assert h.count(f"{col}</span>") == 2 and "\n" not in h             # the stance cell's box and the Now cell's
+    solid = _late([-1, -1, 1, 1], "15:30", "15:15")
+    assert hl.light_box(solid, True, own) == own
 
 
 def test_pale_only_when_the_second_check_cannot_come():

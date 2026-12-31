@@ -531,7 +531,22 @@ def track_tip(tr: dict | None) -> str:
         return ""
     a = tr.get("read_from")
     first = f"First read {a:%H:%M}, confirmed {tr['since']:%H:%M}. " if a is not None else ""
-    return f"{first}Turned {tr.get('flips', 0)}× today (a turn counts after {fo.SETTLE * fo.BAR} min)."
+    return (f"{first}Turned {tr.get('flips', 0)}× today.<br><b>{fo.SETTLE} checks in a row</b> = the new side must show up twice, "
+            f"one after the other, before the stance changes (a check every {fo.BAR} min).")
+
+
+def light_box(r: dict, over: bool, box: str) -> str:
+    """The hover box of a light, dashed badge opens with what the light colour means (user, 30 Dec 2026). It replaces the
+    box's own 'Stance still …' note, which says the same. Any other badge: the box unchanged."""
+    lite = fo.last_only(r, over)
+    if not lite:
+        return box
+    bg_, fg = fo.LIGHT_CSS[lite]
+    col = {"LONG": "green", "SHORT": "red", "FLAT": "grey"}
+    box = re.sub(r"Stance still <b[^>]*>\w+</b>: a turn needs 2 checks in a row\.\s*", "", box)
+    return (f"<div style='margin-bottom:8px'><span style='background:{bg_};color:{fg};font-weight:700;padding:1px 7px;"
+            f"border-radius:4px;border:1px dashed {fg}'>Light {col[lite]}</span> = {lite} on the last check only, not confirmed. "
+            f"It needs 2 checks in a row and none was left. Confirmed stance: <b>{r['stance']}</b>.</div>{box}")
 
 
 def zones_part(r: dict) -> str:
@@ -628,6 +643,7 @@ def table(rows: list, t, path: list, cards: dict, far: list = (), first: str = "
         lab = f"<div class='ldc{up}' tabindex='0'>{lab}<div class='ldcard'>{own}</div></div>" if own else lab
         fb, ob = (c.get(k, "") + hh.note(track_tip(r.get("track")) if r["stance"] and not r.get("raw") else "") + hh.signs(c.get(k, ""))
                   for k, r in (("fut", fr), ("opt", op)))
+        fb, ob = light_box(fr, over, fb), light_box(op, over, ob)
         s = td + top
         return (f"<tr{LOW if at > 2 else ''}><td style='{s}'>{lab}</td><td style='{s}'>{tip_box(stance_cell(fr, over), fb)}</td>"
                 f"<td style='{s}'>{since_cell(fr, path, over, fb)}</td>"

@@ -902,6 +902,7 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
             # closed since 30 Dec 2026 (user)
             "📋 Strike table — who is in calls and puts at each strike",
             "🟩🟥 Index futures — who did what, block by block",
+            "📊 Each strike — calls − puts OI change, small charts",
             "📊 Open interest now — calls and puts at each strike",
             "🌊 Volatility — IV, straddle, PCR and max pain",
             "📉 Futures premium and OI change through the session"} <= held
@@ -911,6 +912,7 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
     assert any(x in held for x in ("🏆 Biggest blocks since the last expiry — cycle record",
                                    "📊 Rank every block today — top 5 / 10 / 20 / 50, whole day or hour by hour · 🏆 cycle record"))
     said = " ".join(m.value for m in at.markdown)
+    assert "above 0 = more calls added" not in said
     assert "Tug of war" not in said and "who moved it" not in said and "Day total per strike" not in said
     # closed = nothing inside was built: none of their charts' captions is on the page
     assert not any("Each cell = contracts opened" in c.value for c in at.caption)
@@ -920,6 +922,7 @@ def test_page_renders_live_and_past(tmpdir_fno, monkeypatch):
     assert not at.exception, at.exception
     assert any("Each cell = contracts opened" in c.value for c in at.caption)   # built now
     assert any("Max pain vs the index" in c.value for c in at.caption)
+    assert "above 0 = more calls added" in " ".join(m.value for m in at.markdown)
     assert any("Strike says" in d.value.columns for d in at.dataframe)
     said = " ".join(m.value for m in at.markdown)
     assert "Tug of war" in said and "who moved it" in said and "Day total per strike" in said
