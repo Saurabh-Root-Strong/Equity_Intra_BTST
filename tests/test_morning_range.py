@@ -183,3 +183,43 @@ def test_the_morning_keeps_asking_until_the_official_close_is_in(monkeypatch):
     assert mr.at_close("NIFTY", NXT)["u"] == 25148.15 and not mr._LAST
     _close_file(monkeypatch)
     assert mr.at_close("NIFTY", NXT)["u"] == 25078.65 and mr._LAST
+
+
+# ── two widths, and live from 09:45 (user, 31 Dec 2026: 'you give much wider range') ─────────
+def _walk(end="09:52", swing=6.0, start="09:15"):
+    t = pd.date_range(T(start, NXT), T(end, NXT), freq="1min")
+    return [(x, 25000.0 + swing * ((i % 4) - 1.5)) for i, x in enumerate(t)]
+
+
+def test_the_line_leads_with_the_narrower_range():
+    r = _r()
+    assert r["lo"] < r["lo5"] < r["u"] < r["hi5"] < r["hi"]
+    h = mr.line(r)
+    assert h.index("50 in 100") < h.index("80 in 100") and f"{r['lo5']:,.0f} – {r['hi5']:,.0f}</b>" in h
+
+
+def test_from_09_45_it_is_read_from_now_and_narrows(monkeypatch):
+    night = _r()
+    monkeypatch.setattr(mr, "at_close", lambda c, d: night)
+    page = lambda hm, **k: mr.for_page("NIFTY", NXT, _walk(hm, **k), None, T(hm, NXT))      # noqa: E731
+    assert not page("09:44").get("live") and page("09:44")["hi"] == night["hi"]
+    w = [r["hi"] - r["lo"] for r in (page(x) for x in ("09:45", "10:00", "10:15", "10:29"))]
+    assert all(a > b for a, b in zip(w, w[1:])) and w[0] < (night["hi"] - night["lo"]) / 2 and w[-1] > 0
+    r = page("09:52")
+    assert "from now (09:52) till 10:30" in mr.line(r) and r["lo"] < r["lo5"] < r["u"] < r["hi5"] < r["hi"]
+    assert not page("10:30").get("live")
+
+
+def test_a_wild_morning_is_wider_and_a_quiet_one_is_not_narrower_than_the_volatility_says():
+    f = lambda sw: mr.live(_r(), _walk(swing=sw), T("09:52", NXT))                            # noqa: E731
+    w = lambda r: (r["hi"] - r["lo"]) / r["u"]                                                # noqa: E731
+    assert np.isclose(w(f(0.5)), w(f(2.0)), rtol=1e-3) and w(f(60.0)) > 1.3 * w(f(2.0))
+
+
+def test_live_needs_a_fresh_and_long_enough_log(monkeypatch):
+    monkeypatch.setattr(mr, "at_close", lambda c, d: _r())
+    assert mr.live(_r(), _walk("09:40"), T("10:00", NXT)) == {}                              # the feed stopped
+    assert mr.live(_r(), _walk("09:52", start="09:44"), T("09:52", NXT)) == {}               # the log started late
+    assert mr.live({}, _walk(), T("09:52", NXT)) == {} == mr.live(_r(), [], T("09:52", NXT))
+    assert mr.live(_r(), _walk("10:20"), T("09:50", NXT))["t"] == T("09:50", NXT)            # nothing later is used
+    assert mr.for_page("NIFTY", NXT, _walk("09:40"), None, T("10:00", NXT))["hi"] == _r()["hi"]

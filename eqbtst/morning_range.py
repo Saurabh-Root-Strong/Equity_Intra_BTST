@@ -11,6 +11,10 @@ furthest the index went from there, either way, by 10:30 next session. Re-fitted
 (65 dates): held 82 in 100 (± 4 over dates), 79–84 by the hour, Bank Nifty 79, Midcap 88. Without the 1.2, mornings
 after a weekend held only 75. On the contract's last day it is too wide (92).
 Read at 14:00 the same rule held 80 (Nifty 76, the others 80–83).
+TWO WIDTHS, AND LIVE FROM 09:45 (user, 31 Dec 2026: "you give much wider range"). A morning's own high to low is
+only about 30% of the 80-in-100 band, so the line leads with the narrower 0.70 band: half of mornings stay in it (48 / 51
+by halves of the dates; 1.15: 80 / 84). From 09:45 the range is read again from the index now and the time left to
+10:30 (live()); the yardstick is the option volatility, raised when the morning's own 5-minute swings are larger.
 THE BASE is the index until the bell, then NSE's official close (user, 31 Dec 2026: 30 Dec closed 25,078.65, the 15:29
 index was 25,148). 87 dates since the closing auction: both bases held 84; where the two were far apart 89 against 78
 (9 cases, 5 dates: a lean). The next open keeps the auction's jump. Stored prints from 15:37 on equalled NSE's final
@@ -30,7 +34,9 @@ from . import close_range as cr
 from . import fut_outlook as fo
 
 FROM, TILL = dt.time(14, 0), dt.time(10, 30)
-K80, GAP_K = 1.15, 1.2
+K80, K50, GAP_K = 1.15, 0.70, 1.2
+# replayed on 115 mornings (Dec 2026): the narrow live band held 53 in 100, the wide one 84
+LIVE_FROM, LIVE80, LIVE50 = dt.time(9, 45), 1.18, 0.78
 USUAL = 0.36                                 # median reach up, and down, in the same unit
 LOOK, MIN_BARS = pd.Timedelta(hours=2), 6    # of 5-minute IV reads
 IV_AGE = pd.Timedelta(minutes=30)
@@ -65,7 +71,8 @@ def read(path: list, b: pd.DataFrame | None, day: dt.date, nxt: dt.date | None, 
         return {"why": "too few option volatility readings", "day": nxt}
     iv = float(x["atm_iv"].median())
     s = iv / 100 / np.sqrt(252) * (GAP_K if (nxt - day).days > 1 else 1.0)
-    return {"u": u, "t": t_u, "lo": u * (1 - K80 * s), "hi": u * (1 + K80 * s), "usual": USUAL * s * u, "iv": iv, "day": nxt}
+    return {"u": u, "t": t_u, "lo": u * (1 - K80 * s), "hi": u * (1 + K80 * s), "lo5": u * (1 - K50 * s),
+            "hi5": u * (1 + K50 * s), "usual": USUAL * s * u, "iv": iv, "day": nxt}
 
 
 def official(code: str, day: dt.date) -> float | None:
@@ -95,7 +102,8 @@ def rebase(r: dict, close: float | None) -> dict:
     if "lo" not in r or not close or not abs(close / r["u"] - 1) <= JUMP_OK:
         return r
     k = close / r["u"]
-    return {**r, "u": close, "lo": r["lo"] * k, "hi": r["hi"] * k, "usual": r["usual"] * k, "bell": r["u"]}
+    return {**r, "u": close, "lo": r["lo"] * k, "hi": r["hi"] * k, "lo5": r["lo5"] * k, "hi5": r["hi5"] * k,
+            "usual": r["usual"] * k, "bell": r["u"]}
 
 
 def from_logs(code: str, day: dt.date, upto: str | None = None) -> tuple:
@@ -132,11 +140,32 @@ def at_close(code: str, day: dt.date) -> dict:
     return _LAST[(code, prev)]
 
 
+def live(r: dict, path: list, t) -> dict:
+    """The range from the index now to 10:30. {} before 09:45, at 10:30, or when the morning's readings do not carry it."""
+    t = pd.Timestamp(t)
+    p = [(x, u) for x, u in path if x <= t]
+    if "iv" not in r or not LIVE_FROM <= t.time() < TILL or not p or (t - p[-1][0]).total_seconds() / 60 >= fo.STALE_MIN:
+        return {}
+    b = pd.Series([u for _, u in p], index=pd.DatetimeIndex([x for x, _ in p])).resample("5min").ohlc().dropna()
+    if len(b) < MIN_BARS - 1:                                # the log started late: too little of the morning seen
+        return {}
+    left = max((dt.datetime.combine(t.date(), TILL) - t).total_seconds() / 60, 5.0) / 5
+    s = r["iv"] / 100 / np.sqrt(252) * np.sqrt(left / 75)
+    own = np.sqrt((np.log(b["high"] / b["low"]) ** 2).mean() / (4 * np.log(2)) * left)     # Parkinson, from its 5-minute bars
+    s = float(np.sqrt(s * own)) if own > s else float(s)
+    t_u, u = p[-1]
+    return {"u": u, "t": t_u, "lo": u * (1 - LIVE80 * s), "hi": u * (1 + LIVE80 * s), "lo5": u * (1 - LIVE50 * s),
+            "hi5": u * (1 + LIVE50 * s), "iv": r["iv"], "day": r["day"], "live": True, "wild": bool(own > s)}
+
+
 def for_page(code: str, day: dt.date, path: list, b, t, upto: str | None = None) -> dict:
     """What the table's head shows at t. upto = the ⏱ timer: as it stood then, so without the official close."""
     if pd.Timestamp(t).time() <= TILL:
         r = at_close(code, day)
         if "lo" in r:
+            fresh = live(r, path, t)
+            if fresh:
+                return fresh
             us = [u for x, u in path if x.time() <= TILL]
             r = {**r, "now": True, "left": bool(us) and (max(us) > r["hi"] or min(us) < r["lo"])}
         return r
@@ -152,15 +181,18 @@ def _over(day: dt.date) -> bool:
 
 
 def line(r: dict, index: str = "") -> str:
-    """'Likely range next morning, till 10:30 (Thu 31 Dec): 24,932 – 25,364 · 80 in 100'; '' when there is nothing to say.
+    """'Likely range next morning, till 10:30 (Thu 31 Dec): 24,943 – 25,214 50 in 100 · 24,856 – 25,301 80 in 100'; '' when there is nothing to say.
     index = its name, for a table that is not the index's own."""
     if not r:
         return ""
     name = f"{index + ' likely' if index else 'Likely'} range {'this' if r.get('now') else 'next'} morning, till {TILL:%H:%M} ({r['day']:%a %d %b})"
+    if r.get("live"):
+        name = f"{index + ' likely' if index else 'Likely'} range from now ({r['t']:%H:%M}) till {TILL:%H:%M}"
     if "why" in r:
         return f"{name}: not shown, {r['why']}"
-    return (f"{name}: <b style='font-size:1.05rem;white-space:nowrap'>{r['lo']:,.0f} – {r['hi']:,.0f}</b> "
-            f"<span style='opacity:.75;white-space:nowrap'>80 in 100</span>"
+    return (f"{name}: <b style='font-size:1.05rem;white-space:nowrap'>{r['lo5']:,.0f} – {r['hi5']:,.0f}</b> "
+            f"<span style='opacity:.75;white-space:nowrap'>50 in 100</span> · <span style='white-space:nowrap'>{r['lo']:,.0f} – "
+            f"{r['hi']:,.0f}</span> <span style='opacity:.75;white-space:nowrap'>80 in 100</span>"
             + (" · <b style='color:#ffb74d'>already went outside</b>" if r.get("left") else ""))
 
 
@@ -174,7 +206,11 @@ def card(r: dict) -> str:
     """Its hover box."""
     if "lo" not in r:
         return ""
-    return (f"<div>About 80 mornings in 100 stay inside; 1 in 5 goes outside.</div>"
+    if r.get("live"):
+        return (f"<div>From {r['u']:,.0f} at {r['t']:%H:%M}: until {TILL:%H:%M} the index stays in the first range about 50 times "
+                "in 100, in the second about 80.</div><div>It narrows as the time left runs out.</div>"
+                f"<div>From option volatility ({r['iv']:.1f}%) and this morning's own swings.</div><div>No side: up and down are equally likely.</div>")
+    return (f"<div>Half of mornings stay in the first range, about 80 in 100 in the second.</div>"
             f"<div>Usual morning: up {r['usual']:,.0f} and down {r['usual']:,.0f} points from {r['u']:,.0f}.</div>"
             + (f"<div>From the official close {r['u']:,.2f} (the index was {r['bell']:,.2f} at {r['t']:%H:%M})" if "bell" in r
                else f"<div>From the index at {r['t']:%H:%M}") + f" and option volatility of the last 2 hours ({r['iv']:.1f}%).</div>"
