@@ -4592,7 +4592,7 @@ TIP_MAIN = {
         "Early in the day you will often see 'mixed' or a dash. That is normal: a stock "
         "votes only after its open contracts have changed by more than 0.5%.\n\n"
         "This compares NOW with YESTERDAY'S CLOSE. For what is happening in the last few "
-        "minutes, use the **Fresh positioning** table lower down.\n\n"
+        "minutes, open **Fresh positioning** lower down.\n\n"
         "Keep in mind: this is the market's usual way of reading it. Every contract has "
         "both a buyer and a seller, so it is a reading, not a proven fact."),
     "Stock votes": (None,
@@ -5168,11 +5168,29 @@ _Q_LABEL = {"long build": "long build — fresh buying", "short covering": "shor
             "short build": "short build — fresh selling", "long unwind": "long unwind — longs exiting"}
 
 
+def _shut(st, label: str, key: str, draw) -> None:
+    """A section in a dropdown that starts CLOSED and works nothing out until opened (user,
+    31 Dec 2026). Its own fragment, so a click draws this section only. A past day is drawn
+    under _replay(); a click runs after that has ended, so it is entered again here."""
+    from .index_fno import _lazy, _own_fragment
+    past = getattr(_REPLAY_TLS, "on", False)
+
+    def section():
+        box, op = _lazy(st, label, key)
+        if op:
+            with (_replay() if past else contextlib.nullcontext()), box:
+                draw()
+    section.__name__ = key                                   # the name in draw_times.log
+    _own_fragment(st, section)
+
+
 def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
     """Price on top, rupees of futures positions added / closed per block underneath."""
     import altair as alt
     syms = tuple(sorted(snap["stocks"]["symbol"]))
-    _pressure_chart(st, snap, labels, buckets)
+    code = snap["code"]
+    _shut(st, "📈 Futures pressure through the session — bullish minus bearish, by bucket",
+          f"im_lazy_press_{code}", lambda: _pressure_chart(st, snap, labels, buckets))
     st.markdown("**Who is doing what, block by block — futures price and positions**")
     c1, c2 = st.columns([3, 1])
     bk = c1.segmented_control("Bucket", labels, default=labels[0],
@@ -5261,7 +5279,7 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
     with st.expander(f"{bk} detail — the four kinds of trading behind each block"):
         _quadrant_bars(st, g, top, x, mins, unchanged, bk)
     sh = [r for r in res["sharp"] if r["bucket"] == bk]
-    _flow_rank(st, snap, res, bk, mins, quiet=not sh, buckets=buckets)
+    _flow_rank(st, snap, res, bk, mins, buckets)
     if sh:
         st.markdown(f"**⚡ Unusual blocks today — {bk}, newest first**")
         for r in reversed(sh[-8:]):
@@ -5282,8 +5300,12 @@ def _flow_chart(st, snap: dict, labels: list, buckets: dict) -> None:
     else:
         st.caption(f"No unusual block in {bk} in this session (none at {FLOW_SHARP_X:.0f}× the "
                    "session's typical block).")
-    _call_put_chart(st, snap, labels, buckets, res["price"])
-    _option_positioning_view(st, snap, labels, buckets, res["price"])
+    _shut(st, "⚖️ Call side vs put side through the session — calls minus puts, by bucket",
+          f"im_lazy_cp_{code}",
+          lambda: _call_put_chart(st, snap, labels, buckets, res["price"]))
+    _shut(st, "🧾 Who is doing what in options — buyers and writers, calls and puts, by bucket",
+          f"im_lazy_opt_{code}",
+          lambda: _option_positioning_view(st, snap, labels, buckets, res["price"]))
     _option_rank(st, snap, res, bk, mins, buckets)
     with st.expander("Calls and puts block by block (detail behind the line above)"):
         _options_flow_chart(st, snap, res, bk, mins, labels, buckets)
@@ -5300,82 +5322,87 @@ def _running_end(snap: dict, flow_end: pd.Series, mins: int):
             and now < last_end.floor(f"{mins}min") + pd.Timedelta(minutes=mins) else None)
 
 
-def _rank_box(st, *, code: str, kp: str, title: str, choices: list, bk: str, bk_help: str,
-              quiet: bool, running, mins: int, by_opts: dict, by_help: str, side_opts: dict,
+def _rank_box(st, *, code: str, kp: str, choices: list, bk: str, bk_help: str,
+              running, mins: int, by_opts: dict, by_help: str, side_opts: dict,
               side_help: str, side_word: dict, unit: str, rank_fn, lines_fn,
               note_fn) -> None:
-    """The ranked-blocks box shared by the futures and the options rankings: bucket pick
+    """What the ranked-blocks box holds, shared by the futures and the options rankings: bucket pick
     (starts on the chart's; its key carries that bucket, so changing the chart brings it
     back in step), top 5/10/20/50, rank by, side, whole day / hour by hour / one hour.
     rank_fn(bk, by, side) -> ranked frame (with 'hour', 'end'); lines_fn(rows, bk) -> lines;
     note_fn(by, side, hsel) -> the caption after the shared opening."""
     from .index_fno import TOP_N, TOP_SHOW, TIP_CSS, _pick, hour_label, session_hour, tip_line
-    with st.expander(title, expanded=quiet):
-        bk = _pick(st, st, "seg", f"{kp}_bk_{code}_{bk}", "Bucket", choices,
-                   bk if bk in choices else choices[0], help=bk_help) or bk
-        c1, c2, c3, c4 = st.columns([2, 3, 2, 2])
-        n = _pick(st, c1, "seg", f"{kp}_n_{code}", "Show top", list(TOP_N), TOP_SHOW) \
-            or TOP_SHOW
-        by = _pick(st, c2, "seg", f"{kp}_by_{code}", "Rank by", list(by_opts), "x",
-                   format_func=by_opts.get, help=by_help) or "x"
-        side = _pick(st, c3, "seg", f"{kp}_side_{code}", "Side", list(side_opts), "both",
-                     format_func=side_opts.get, help=side_help) or "both"
-        allr = rank_fn(bk, by, side)
-        hours = sorted(set(allr["hour"]), reverse=True)
-        hsel = _pick(st, c4, "box", f"{kp}_h_{code}", "Hours", ["day", "each"] + hours, "day",
-                     format_func=lambda h: ("Whole day" if h == "day" else "Hour by hour"
-                                            if h == "each" else hour_label(h)))
-        sw = side_word[side]
-        what = (f"most unusual {mins} min {sw}{unit}" if by == "x" else
-                f"biggest {mins} min {sw}{unit} by rupees")
-        if allr.empty:
-            st.markdown(f"**📊 No {mins} min {sw}{unit} ranked yet in {bk}**")
-            st.caption(("× needs "
-                        f"{FLOW_SHARP_MIN} earlier blocks first — pick 'most rupees', or wait. "
-                        if by == "x" else "") + "Or pick another side.")
-            return
-        st.markdown(TIP_CSS, unsafe_allow_html=True)
+    bk = _pick(st, st, "seg", f"{kp}_bk_{code}_{bk}", "Bucket", choices,
+               bk if bk in choices else choices[0], help=bk_help) or bk
+    c1, c2, c3, c4 = st.columns([2, 3, 2, 2])
+    n = _pick(st, c1, "seg", f"{kp}_n_{code}", "Show top", list(TOP_N), TOP_SHOW) \
+        or TOP_SHOW
+    by = _pick(st, c2, "seg", f"{kp}_by_{code}", "Rank by", list(by_opts), "x",
+               format_func=by_opts.get, help=by_help) or "x"
+    side = _pick(st, c3, "seg", f"{kp}_side_{code}", "Side", list(side_opts), "both",
+                 format_func=side_opts.get, help=side_help) or "both"
+    allr = rank_fn(bk, by, side)
+    hours = sorted(set(allr["hour"]), reverse=True)
+    hsel = _pick(st, c4, "box", f"{kp}_h_{code}", "Hours", ["day", "each"] + hours, "day",
+                 format_func=lambda h: ("Whole day" if h == "day" else "Hour by hour"
+                                        if h == "each" else hour_label(h)))
+    sw = side_word[side]
+    what = (f"most unusual {mins} min {sw}{unit}" if by == "x" else
+            f"biggest {mins} min {sw}{unit} by rupees")
+    if allr.empty:
+        st.markdown(f"**📊 No {mins} min {sw}{unit} ranked yet in {bk}**")
+        st.caption(("× needs "
+                    f"{FLOW_SHARP_MIN} earlier blocks first — pick 'most rupees', or wait. "
+                    if by == "x" else "") + "Or pick another side.")
+        return
+    st.markdown(TIP_CSS, unsafe_allow_html=True)
 
-        def show(rows: pd.DataFrame) -> None:
-            for ln in lines_fn(rows, bk):
-                tip_line(st, ln)
+    def show(rows: pd.DataFrame) -> None:
+        for ln in lines_fn(rows, bk):
+            tip_line(st, ln)
 
-        if hsel == "each":
-            st.markdown(f"**📊 The {what} in {bk}, top {n} in each hour**")
-            for h in hours:
-                g = allr[allr["hour"] == h]
-                st.markdown(f"**{hour_label(h)}** · :gray[top {min(n, len(g))} of {len(g)}"
-                            + (" · hour still running" if running is not None
-                               and session_hour(running.floor(f"{mins}min")) == h
-                               else "") + "]")
-                show(g.head(n).assign(rank=range(1, min(n, len(g)) + 1)))
-        else:
-            pool = allr if hsel == "day" else allr[allr["hour"] == hsel]
-            rows = pool.head(n).assign(rank=range(1, min(n, len(pool)) + 1))
-            st.markdown(f"**📊 The {len(rows)} {what} in {bk} "
-                        + ("so far" if hsel == "day" else f"in {hour_label(hsel)}") + "**")
-            show(rows)
-            if len(pool) > len(rows):
-                st.caption(f":gray[{len(pool) - len(rows)} more ranked below these — pick a "
-                           "bigger top.]")
-        st.caption(
-            "Newest first; the number before → is the rank, 1 = the top of the "
-            f"{'whole day' if hsel == 'day' else 'hour'} (ties go to the newer block)"
-            + (f", among {side_opts[side]} only" if side != "both" else "") + ". "
-            + note_fn(by, side, hsel) + " The time span runs from the reading before the "
-            "block to its last reading; a block after a logging hole is left out, as in the "
-            "chart; the day's first reading is the baseline, so overnight positioning is "
-            f"never a block. Blocks under ₹{FLOW_TOP_MIN_CR:.0f} Cr are not listed. "
-            "'Futures' = the bucket's weighted futures move in the same block. Never a "
-            "forecast: on this app's tests, positioning followed the price rather than "
-            "led it.")
+    if hsel == "each":
+        st.markdown(f"**📊 The {what} in {bk}, top {n} in each hour**")
+        for h in hours:
+            g = allr[allr["hour"] == h]
+            st.markdown(f"**{hour_label(h)}** · :gray[top {min(n, len(g))} of {len(g)}"
+                        + (" · hour still running" if running is not None
+                           and session_hour(running.floor(f"{mins}min")) == h
+                           else "") + "]")
+            show(g.head(n).assign(rank=range(1, min(n, len(g)) + 1)))
+    else:
+        pool = allr if hsel == "day" else allr[allr["hour"] == hsel]
+        rows = pool.head(n).assign(rank=range(1, min(n, len(pool)) + 1))
+        st.markdown(f"**📊 The {len(rows)} {what} in {bk} "
+                    + ("so far" if hsel == "day" else f"in {hour_label(hsel)}") + "**")
+        show(rows)
+        if len(pool) > len(rows):
+            st.caption(f":gray[{len(pool) - len(rows)} more ranked below these — pick a "
+                       "bigger top.]")
+    st.caption(
+        "Newest first; the number before → is the rank, 1 = the top of the "
+        f"{'whole day' if hsel == 'day' else 'hour'} (ties go to the newer block)"
+        + (f", among {side_opts[side]} only" if side != "both" else "") + ". "
+        + note_fn(by, side, hsel) + " The time span runs from the reading before the "
+        "block to its last reading; a block after a logging hole is left out, as in the "
+        "chart; the day's first reading is the baseline, so overnight positioning is "
+        f"never a block. Blocks under ₹{FLOW_TOP_MIN_CR:.0f} Cr are not listed. "
+        "'Futures' = the bucket's weighted futures move in the same block. Never a "
+        "forecast: on this app's tests, positioning followed the price rather than "
+        "led it.")
 
 
-def _flow_rank(st, snap: dict, res: dict, bk: str, mins: int, quiet: bool,
+def _flow_rank(st, snap: dict, res: dict, bk: str, mins: int,
                buckets: dict | None = None) -> None:
     """📊 every futures block of a bucket or the whole index ranked, like the Index F&O
-    page's box. Folded on a day with unusual blocks (the ⚡ list below says it), open on a
-    quiet one, where it stands in for that list."""
+    page's box. Closed until opened."""
+    _shut(st, "📊 Rank every block today — any bucket or the whole index, top 5 / 10 / 20 / "
+              "50, whole day or hour by hour", f"im_lazy_rank_{snap['code']}",
+          lambda: _flow_rank_body(st, snap, res, bk, mins, buckets))
+
+
+def _flow_rank_body(st, snap: dict, res: dict, bk: str, mins: int,
+                    buckets: dict | None) -> None:
     buckets = buckets or {bk: []}
     all_lbl = f"All {sum(len(m) for m in buckets.values())}"
     flow, price = res["flow"], res["price"]
@@ -5384,6 +5411,7 @@ def _flow_rank(st, snap: dict, res: dict, bk: str, mins: int, quiet: bool,
     cand = list(buckets) + ([all_lbl] if len(buckets) > 1 else [])
     choices = [b for b in cand if not ranked_flow_blocks(flow, price, b, mins, "cr").empty]
     if not choices:
+        st.caption(f"No block of ₹{FLOW_TOP_MIN_CR:.0f} Cr or more yet in this session.")
         return
     running = _running_end(snap, res["flow"]["end"], mins)
     split = bucket_split(res["flow"], list(buckets)) if len(buckets) > 1 else None
@@ -5406,9 +5434,7 @@ def _flow_rank(st, snap: dict, res: dict, bk: str, mins: int, quiet: bool,
 
     _rank_box(
         st, code=snap["code"], kp="im_top",
-        title=("📊 Rank every block today — any bucket or the whole index, top 5 / 10 / 20 / "
-               "50, whole day or hour by hour"),
-        choices=choices, bk=bk, quiet=quiet, running=running, mins=mins,
+        choices=choices, bk=bk, running=running, mins=mins,
         bk_help=(f"{all_lbl} = every stock's blocks added together, judged against the whole "
                  "index's own earlier blocks, so it is NOT the three buckets' lists merged: a "
                  "block can be ordinary for Top 10 and unusual for the index, or the "
@@ -5440,6 +5466,14 @@ def _option_rank(st, snap: dict, res: dict, bk: str, mins: int,
             st.caption("📊 Option block ranking: this session's log has no option open "
                        "interest per stock (it starts 3 Nov 2026).")
         return
+    _shut(st, "📊 Rank every option block today — calls and puts, any bucket or the whole "
+              "index, top 5 / 10 / 20 / 50", f"im_lazy_orank_{snap['code']}",
+          lambda: _option_rank_body(st, snap, res, bk, mins, buckets))
+
+
+def _option_rank_body(st, snap: dict, res: dict, bk: str, mins: int,
+                      buckets: dict | None) -> None:
+    opts = res["options"]
     buckets = buckets or {bk: []}
     all_lbl = f"All {sum(len(m) for m in buckets.values())}"
     price = res["price"]
@@ -5450,10 +5484,10 @@ def _option_rank(st, snap: dict, res: dict, bk: str, mins: int,
     cand = list(buckets) + ([all_lbl] if len(buckets) > 1 else [])
     choices = [b for b in cand if not ranked_option_blocks(opts, price, b, mins, "cr").empty]
     if not choices:
+        st.caption(f"No block of ₹{FLOW_TOP_MIN_CR:.0f} Cr or more yet in this session.")
         return
     running = _running_end(snap, res["options"]["end"], mins)
     split = option_bucket_split(res["options"], list(buckets)) if len(buckets) > 1 else None
-    quiet = not any(r["bucket"] == bk for r in res.get("osharp") or [])
 
     def note(by, side, hsel):
         rule = (f"× ranks each block against the median block of the SAME leg before it "
@@ -5474,9 +5508,7 @@ def _option_rank(st, snap: dict, res: dict, bk: str, mins: int,
 
     _rank_box(
         st, code=snap["code"], kp="im_otop",
-        title=("📊 Rank every option block today — calls and puts, any bucket or the whole "
-               "index, top 5 / 10 / 20 / 50"),
-        choices=choices, bk=bk, quiet=quiet, running=running, mins=mins,
+        choices=choices, bk=bk, running=running, mins=mins,
         bk_help=(f"{all_lbl} = every stock's options added together, judged on the whole "
                  "index's own earlier blocks; the hover box says which bucket gave most."),
         by_opts=FLOW_RANK_BY,
@@ -5497,8 +5529,6 @@ def _option_positioning_view(st, snap: dict, labels: list, buckets: dict,
     """Calls and puts split into long build / writing / short covering / long unwind, per
     bucket, in rupees — the options twin of the futures pressure table."""
     import altair as alt
-    st.markdown("**Who is doing what in options — buyers and writers, calls and puts, by "
-                "bucket**")
     if snap.get("is_expiry"):
         st.caption("Off on the monthly expiry day: expiring options are settled through the "
                    "session, so their open interest and prices move on schedule, not on views.")
@@ -6504,7 +6534,6 @@ def _pressure_chart(st, snap: dict, labels: list, buckets: dict) -> None:
     """All buckets: futures price on top, bullish - bearish rupees underneath (block-free)."""
     import altair as alt
     syms = tuple(sorted(snap["stocks"]["symbol"]))
-    st.markdown("**Futures pressure through the session — bullish minus bearish, by bucket**")
     r1, r2 = st.columns([3, 1])
     since = r1.segmented_control("Counted from", ["close", "open"], default="close",
                                  format_func=lambda v: ("since yesterday's close" if v == "close"
@@ -6628,7 +6657,6 @@ def _pressure_table(st, parts: pd.DataFrame, net: pd.DataFrame, labels: list,
 def _call_put_chart(st, snap: dict, labels: list, buckets: dict, price: pd.DataFrame) -> None:
     """Calls minus puts through the session, every bucket, under the buckets' price lines."""
     import altair as alt
-    st.markdown("**Call side vs put side through the session — calls minus puts, by bucket**")
     if snap.get("is_expiry"):
         st.caption("Off on the monthly expiry day: expiring options are settled through the "
                    "session and their open interest collapses on schedule.")
@@ -7307,23 +7335,26 @@ def _draw(st, code: str, snap: dict | None = None, expiry: str | None = None) ->
         st.caption(f"Log holds {len(fr)} polls from {fr.index[0]:%H:%M} to "
                    f"{fr.index[-1]:%H:%M}. A straight segment across a gap means the "
                    "dashboard was not running then.")
-    rf = recent_flow(snap["oi_tape"], snap["tape"], buckets, _dcm())
-    st.markdown("**Fresh positioning — futures build-up inside the last 15 / 30 / 60 minutes**")
-    if rf:
-        st.dataframe(_blank(pd.DataFrame([{
-            "Window": f"{r['window']} (from {r['since']})", "Bucket": r["bucket"],
-            "Price %": r["price"], "Futures OI %": r["oi"],
-            "Futures in this window": _FUT.get(r["read"], "—"),
-            "Stock votes": r["votes"], "Names": r["names"]} for r in rf]),
-            ["Price %", "Futures OI %"]), hide_index=True, width="stretch",
-            column_config=_cfg(cc, TIP_FRESH))
-        st.caption("The main table says what the day has added up to since yesterday's "
-                   "close. This says what is being done **now**. Example: main table "
-                   "'long build', this table 'short build' = the day's longs are in place "
-                   "but the last half hour is fresh selling.")
-    else:
-        st.caption("Needs at least two open-interest sweeps 15 minutes apart, logged while "
-                   "the market is open and this page is on screen. Nothing is back-filled.")
+    def _fresh_positioning():
+        rf = recent_flow(snap["oi_tape"], snap["tape"], buckets, _dcm())
+        if rf:
+            st.dataframe(_blank(pd.DataFrame([{
+                "Window": f"{r['window']} (from {r['since']})", "Bucket": r["bucket"],
+                "Price %": r["price"], "Futures OI %": r["oi"],
+                "Futures in this window": _FUT.get(r["read"], "—"),
+                "Stock votes": r["votes"], "Names": r["names"]} for r in rf]),
+                ["Price %", "Futures OI %"]), hide_index=True, width="stretch",
+                column_config=_cfg(cc, TIP_FRESH))
+            st.caption("The main table says what the day has added up to since yesterday's "
+                       "close. This says what is being done **now**. Example: main table "
+                       "'long build', this table 'short build' = the day's longs are in place "
+                       "but the last half hour is fresh selling.")
+        else:
+            st.caption("Needs at least two open-interest sweeps 15 minutes apart, logged while "
+                       "the market is open and this page is on screen. Nothing is back-filled.")
+
+    _shut(st, "🕒 Fresh positioning — futures build-up inside the last 15 / 30 / 60 minutes",
+          f"im_lazy_fresh_{code}", _fresh_positioning)
     # the charts leave out the same stocks the table withholds (F&O ban: positions can only
     # close; corporate action: OI re-based) — otherwise a banned name paints every block
     # "covering/unwind" for a rule, not a view

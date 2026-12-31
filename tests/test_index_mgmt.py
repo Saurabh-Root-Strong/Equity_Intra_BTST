@@ -989,11 +989,17 @@ def test_block_ranking_box_renders_and_its_controls_work():
         res = im.oi_flow_blocks(tape, {"Top": ["A"]}, {"A": 100.0}, base, {},
                                 dt.date(2026, 10, 16), minutes=5)
         snap = dict(code="NIFTY", day=dt.date(2026, 10, 16), live=False)
-        im._flow_rank(st, snap, res, "Top", 5, quiet=True, buckets={"Top": ["A"], "Rest": ["B"]})
+        # the test browser forgets an opened box on the next run; a real one keeps it
+        st.session_state["im_lazy_rank_NIFTY"] = st.session_state.get("opened", False)
+        im._flow_rank(st, snap, res, "Top", 5, {"Top": ["A"], "Rest": ["B"]})
 
     at = AppTest.from_function(app, default_timeout=60).run()
     assert not at.exception
     assert any("Rank every block today" in e.label for e in at.expander)
+    assert not at.segmented_control and not at.selectbox      # closed: nothing worked out
+    at.session_state["opened"] = True             # opened
+    at.run()
+    assert not at.exception
     md = " ".join(m.value for m in at.markdown)
     assert "→" in md and "long unwind" in md and "still running" not in md
     at.selectbox(key="im_top_h_NIFTY").set_value("each").run()
@@ -1049,6 +1055,30 @@ def test_option_reading_names_only_the_two_fairly_clear_cases():
     assert im.opt_reading("Calls", 0.0, {m: 0.0 for m in im.OPT_MOVES})[0] is None
     # every (leg, opened, rise/fall) has a reading
     assert len(im.OPT_READ) == 8
+
+
+def test_a_shut_section_draws_only_when_open_and_a_past_day_stays_a_replay(monkeypatch):
+    from eqbtst import index_fno
+    late, seen, is_open = [], [], [False]
+    monkeypatch.setattr(index_fno, "_lazy", lambda st, l, k: (contextlib.nullcontext(), is_open[0]))
+    monkeypatch.setattr(index_fno, "_own_fragment", lambda st, fn: late.append(fn))
+    draw = lambda: seen.append(getattr(im._REPLAY_TLS, "on", False))
+    with im._replay():
+        im._shut(None, "past", "k1", draw)
+    im._shut(None, "live", "k2", draw)
+    for fn in late:
+        fn()
+    assert seen == []                                         # closed: not drawn at all
+    is_open[0] = True
+    for fn in late:                                           # clicked after _replay() ended
+        fn()
+    assert seen == [True, False] and not getattr(im._REPLAY_TLS, "on", False)
+
+
+def test_the_six_sections_start_closed_on_the_page():
+    src = pathlib.Path(im.__file__).read_text(encoding="utf-8")
+    for k in ("press", "rank", "cp", "opt", "orank", "fresh"):
+        assert src.count(f'f"im_lazy_{k}_{{') == 1, k
 
 
 def test_option_blocks_rank_each_leg_on_its_own_yardstick():
@@ -1114,11 +1144,17 @@ def test_option_ranking_box_renders_switches_and_stays_off_on_expiry():
                                 dt.date(2026, 10, 16), minutes=5)
         snap = dict(code="NIFTY", day=dt.date(2026, 10, 16), live=False,
                     is_expiry=st.session_state.get("exp", False))
+        # the test browser forgets an opened box on the next run; a real one keeps it
+        st.session_state["im_lazy_orank_NIFTY"] = st.session_state.get("opened", False)
         im._option_rank(st, snap, res, "Top", 5, bk)
 
     at = AppTest.from_function(app, default_timeout=60).run()
     assert not at.exception
     assert any("Rank every option block" in e.label for e in at.expander)
+    assert not at.segmented_control and not at.selectbox      # closed: nothing worked out
+    at.session_state["opened"] = True            # opened
+    at.run()
+    assert not at.exception
     md = " ".join(m.value for m in at.markdown)
     assert "Calls" in md and "call writing" in md and "→" in md
     at.segmented_control(key="im_otop_side_NIFTY").set_value("Puts").run()
